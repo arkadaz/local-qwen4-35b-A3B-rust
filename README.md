@@ -2,7 +2,40 @@
 
 A from-scratch Rust inference engine and OpenAI-compatible local API for **Qwen4-35B-A3B** (4-bit NVFP4 experts, hybrid DeltaNet + sparse attention) running on an RTX 5070 Ti 16 GB under WSL2 Ubuntu 24.04.
 
-**Current status: v28 complete** — long-context KV stays in VRAM, Tensor-Core chunk prefill, resilient multi-point prefix cache, live API + Pi integration verified.
+**Current status: v29 complete** — tiled Tensor-Core prefill attention, fused elementwise+quantize kernels, full-chunk CUDA graph, long-context KV in VRAM (104K verified), persistent disk session/static prefix cache, and live Pi API integration.
+
+## Optimization Techniques
+
+Every layer of the engine is tuned for a 16 GB RTX 5070 Ti (sm_120a) paired with pinned host RAM:
+
+1. **Model Quantization & Placement (`v3`, `v13`, `v14`, `v28`)**
+   - **4-bit NVFP4 MoE experts** (`47.5 GB` model on disk vs `113.6 GB` BF16) with per-expert tensor scales.
+   - **INT8 dense weights** quantized at open (`multiply_dense` / `dp4a` / INT8 Tensor Cores), freeing VRAM for experts and KV.
+   - **Profile-guided hot expert placement** (`expert-use.txt` via `record_expert_use`): hot experts (`5,234`) stay in VRAM (`8,832 MiB`) while cold experts (`5,006`) live in pinned host RAM and are read directly in-place over PCIe (`pinned-experts-are-read-in-place`) without device staging copies.
+   - **Startup page-cache prewarming** (`v24`): advises `ngram_embedding` and drafter tables (`1.91 GB`) into OS cache at open.
+
+2. **Speculative Decoding (`v16`–`v18`, `v25`)**
+   - **DFlash 2 drafter** (5-layer model predicting 7 draft tokens verified in one 8-column `ROUND_WIDTH` pass) with lossless greedy and stochastic verification; falls back to native MTP drafter if DFlash is absent, or `--draft N` to tune width.
+
+3. **CUDA Graphs & Launch Reduction (`v12`, `v26`, `v29`)**
+   - **Decode round CUDA graphs** (`capture_round` / `feed_overlapped`): captures an entire 8-token decode/verify pass (all 40 layers + head) into a single CUDA graph.
+   - **Full-chunk prefill CUDA graph (`v29`)**: `ChunkScratch.full_graph` captures all 40 layers of a `PREFILL_CHUNK = 3072` chunk (`48` micro-batches of 64 columns + routed experts + post-inject) into one graph when `!run_dflash`.
+   - **DeltaNet window/commit pooling** (`v26`) and **concurrent n-gram row staging** across CPU threads (`v12`).
+
+4. **Tensor-Core Kernels & Elementwise Fusion (`v20`–`v22`, `v27`–`v29`)**
+   - **INT8 Tensor-Core dense matmuls** (`dense_matmul_tiles` / `dense_matmul_pair_tiles` / split-column occupancy variants `dense_matmul_split_tiles` & `dense_matmul_pair_split_tiles`) using `mma_m16n8k32_s32_s8` on `CHUNK_COLUMNS = 64` micro-batches.
+   - **WMMA FP16 MoE expert chunking** (`experts_gate_up_chunk_tiles` with `GATE_UP_TOKEN_GROUPS = 4` / 32 slots per pass at `188` regs, `experts_down_chunk_tiles` at `142` regs): batches all tokens per active expert across a 3,072-token chunk (`pick_experts_chunk`) so each pinned-RAM expert is read once per chunk instead of once per token.
+   - **Fused activation + INT8 quantization (`v29`)**: `scaled_silu_quantize`, `swiglu_quantize`, `rms_norm_groups_quantize`, and warp-parallel `gated_rms_norm_quantize` eliminate intermediate VRAM round-trips and thousands of kernel launches per chunk.
+
+5. **Paged FP16 KV Cache & Tiled Long-Context Attention (`v26`, `v28`, `v29`)**
+   - **FP16 paged KV in VRAM** (`src/gpu/kv.rs`): dynamically allocates `256`-token pages in VRAM until `VRAM_KV_MIN_FREE_BYTES = 64 MiB` with `VRAM_RESERVE_BYTES = 3456 MiB`, fitting **104K+** context in VRAM without PCIe host spill.
+   - **Split-K FlashDecoding for decode** (`attend_paged_gqa_split` with `#[launch_bounds(256, 3)]`, packed FP16 reads, `ATTN_SPLITS = 16`).
+   - **Tiled Tensor-Core prefill attention (`v29`)**: `attend_paged_gqa_prefill_split` processes `PREFILL_Q_COLS = 4` query columns per block (`256` threads, `18,176` B smem, `0` spills) using `mma_m16n8k16_f32_f16` for both `QK^T` and `PV` over shared `16`-token KV tiles, cutting prefill KV reads 4×.
+
+6. **Multi-Point & Disk-Persisted Prefix Caching (`v28`, `v29`)**
+   - **Live KV prefix match** (`live_lcp`): zero-copy continuation when extending the current conversation.
+   - **Strided checkpoint rings**: `48` delta/PLE/DFlash checkpoints every `3,072` tokens + `8` KV-snapshot checkpoints every `8,192` tokens, bounded by `MAX_KV_RING_BYTES = 4 GiB`.
+   - **Multi-session LRU + disk persistence (`v29`)**: keeps up to `4` distinct sessions (`MAX_SESSION_KV_BYTES = 6 GiB`) in RAM so side requests don't evict active sessions, and persists `static-prefix.ckpt` (protected against shorter unrelated overwrites) plus `session-kv.ckpt` to disk across server restarts.
 
 ## Quick start
 
@@ -10,7 +43,7 @@ A from-scratch Rust inference engine and OpenAI-compatible local API for **Qwen4
 # Build the release server (WSL2 Ubuntu 24.04)
 cd /mnt/d/Local-LLM
 source ~/.cargo/env
-cargo oxide build -- --release --bin serve
+cargo oxide build --arch sm_120a -- --release --bin serve
 
 # Run the API server
 LOCAL_LLM_STEPS=stage_rows,attention,delta,dense,expert_tiles \
@@ -23,8 +56,8 @@ Persistent launch (survives shell exit):
 cd /mnt/d/Local-LLM
 setsid nohup env LOCAL_LLM_STEPS=stage_rows,attention,delta,dense,expert_tiles \
   /home/user/target/local-llm/release/serve \
-  >> /home/user/serve-v28.log 2>&1 < /dev/null &
-echo $! > /home/user/serve-v28.pid
+  >> /home/user/serve-v29.log 2>&1 < /dev/null &
+echo $! > /home/user/serve-v29.pid
 ```
 
 Check health:
@@ -99,8 +132,8 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 | `src/gpu/dense.rs` | INT8 dense Tensor-Core matmul dispatch |
 | `src/answer.rs` | Sampling, decoding, prefix cache ring/session checkpoints |
 | `src/bin/serve.rs` | OpenAI-compatible HTTP server |
-| `docs/human/` | Thai user notes per version (`v28.md` latest, `README.md` changelog) |
-| `docs/agent/` | English technical notes, memory, architecture (`v28.md` latest) |
+| `docs/human/` | Thai user notes per version (`v29.md` latest, `README.md` changelog) |
+| `docs/agent/` | English technical notes, memory, architecture (`v29.md` latest) |
 | `PLAN.md` | Historical learning plan from 2026-12-10 (see `README.md` for current state) |
 | `scripts/`, `bench/`, `answer-key/` | Speed checks, benchmarks, reference tools |
 
@@ -111,7 +144,7 @@ cd /mnt/d/Local-LLM
 source ~/.cargo/env
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo oxide build -- --release --bin serve
+cargo oxide build --arch sm_120a -- --release --bin serve
 cargo oxide test --arch sm_120a -- feed_chunk_and_prefix_checkpoint_match_cold_round_prefill
 ```
 
