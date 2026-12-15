@@ -2586,6 +2586,9 @@ impl GpuModel {
 
     fn finish_round(&self, kept: &mut Kept, columns: usize) {
         self.gpu.stream.synchronize().expect("wait for the GPU");
+        if self.steps.swaps_on() {
+            self.gpu.swap_round(&kept.experts);
+        }
         kept.position += columns;
     }
 

@@ -2561,6 +2561,7 @@ pub struct Gpu {
     options: PlacementOptions,
     stand_in: DeviceBuffer<u32>,
     timer: RefCell<Option<Timer>>,
+    swaps: RefCell<swaps::Swaps>,
 }
 
 struct Matrix {
@@ -2832,6 +2833,10 @@ impl Gpu {
             Ok(buffer) => buffer,
             Err(error) => return Err(format!("allocate the stand-in records: {error:?}")),
         };
+        let copy = match ctx.new_stream() {
+            Ok(stream) => stream,
+            Err(error) => return Err(format!("make the copy stream: {error:?}")),
+        };
         Ok(Gpu {
             stream,
             module,
@@ -2841,6 +2846,7 @@ impl Gpu {
             options: PlacementOptions::default(),
             stand_in,
             timer: RefCell::new(None),
+            swaps: RefCell::new(swaps::Swaps::new(copy)),
         })
     }
 
@@ -3084,10 +3090,15 @@ impl Gpu {
         in_vram: &[bool],
     ) -> Result<(), String> {
         let (vram_numbers, pinned_numbers) = split_numbers(in_vram);
+        let spare_slots = if pinned_numbers.is_empty() || group.name.starts_with(MTP_PREFIX) {
+            0
+        } else {
+            self.options.spare_slots
+        };
         match self.upload_vram(&group, &vram_numbers) {
-            Ok(vram) => match self.pin_records(&group, &pinned_numbers) {
+            Ok(vram) => match self.pin_records(&group, &pinned_numbers, spare_slots) {
                 Ok(pinned) => {
-                    self.insert_layer(group, in_vram, vram, pinned);
+                    self.insert_layer(group, in_vram, vram, pinned, spare_slots);
                     weights.forget()
                 }
                 Err(reason) => Err(reason),
@@ -3120,11 +3131,12 @@ impl Gpu {
         &self,
         group: &ExpertGroup,
         numbers: &[usize],
+        spare_slots: usize,
     ) -> Result<Option<PinnedHostBuffer<u8>>, String> {
         if numbers.is_empty() {
             return Ok(None);
         }
-        let bytes = numbers.len() * group.record_bytes();
+        let bytes = (numbers.len() + spare_slots) * group.record_bytes();
         let mut records = match PinnedHostBuffer::<u8>::zeroed(self.stream.context(), bytes) {
             Ok(buffer) => buffer,
             Err(error) => return Err(format!("pin {bytes} bytes of {}: {error:?}", group.name)),
@@ -3139,10 +3151,12 @@ impl Gpu {
         in_vram: &[bool],
         vram: Option<DeviceBuffer<u32>>,
         pinned: Option<PinnedHostBuffer<u8>>,
+        spare_slots: usize,
     ) {
         let record_bytes = group.record_bytes();
         let vram_experts = in_vram.iter().filter(|is_in_vram| **is_in_vram).count();
         let pinned_experts = in_vram.len() - vram_experts;
+        let homes_host = homes_of(in_vram);
         if !group.name.starts_with(MTP_PREFIX) {
             self.placement.layers.push(LayerPlacement {
                 group: group.name.clone(),
@@ -3151,8 +3165,14 @@ impl Gpu {
             });
             self.placement.vram_bytes += vram_experts * record_bytes;
             self.placement.pinned_bytes += pinned_experts * record_bytes;
+            let spare = (pinned_experts..pinned_experts + spare_slots).collect();
+            self.swaps.get_mut().add_layer(swaps::SwapLayer::new(
+                group.name.clone(),
+                homes_host.clone(),
+                spare,
+            ));
         }
-        let homes = DeviceBuffer::from_host(&self.stream, homes_of(in_vram).as_slice())
+        let homes = DeviceBuffer::from_host(&self.stream, homes_host.as_slice())
             .expect("upload the expert homes");
         let gate_up_scales =
             DeviceBuffer::from_host(&self.stream, group.gate_up.tensor_scales.as_slice())
@@ -3462,6 +3482,7 @@ impl Gpu {
     }
 
     pub fn expert_work(&self, inner: usize, hidden: usize) -> Result<ExpertWork, String> {
+        self.swaps.borrow_mut().restart_counts();
         let plan = match DeviceBuffer::<u32>::zeroed(&self.stream, PLAN_LEN) {
             Ok(buffer) => buffer,
             Err(error) => return Err(format!("allocate the expert plan: {error:?}")),
