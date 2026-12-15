@@ -247,6 +247,8 @@ mod tests {
     const RECORD_BYTES: usize = REAL_INNER * REAL_HIDDEN * 27 / 16;
     const VRAM_EXPERTS: usize = 8;
     const PINNED_PICKS: usize = 3;
+    const RINGS_PER_GRAPH: usize = 2;
+    const RINGS_IN_TWO_LAUNCHES: u32 = 2 * RINGS_PER_GRAPH as u32;
 
     fn input() -> Vec<f32> {
         (0..REAL_HIDDEN)
@@ -264,6 +266,11 @@ mod tests {
 
     fn largest(values: &[f32]) -> f32 {
         values.iter().map(|value| value.abs()).fold(0.0, f32::max)
+    }
+
+    fn out_bits(gpu: &Gpu, out: &DeviceBuffer<f32>) -> Vec<u32> {
+        let values = out.to_host_vec(&gpu.stream).expect("copy the outputs back");
+        values.iter().map(|value| value.to_bits()).collect()
     }
 
     fn open_split(weights: &WeightSet) -> Gpu {
@@ -366,6 +373,57 @@ mod tests {
                 "output {index}: want {want}, got {value}, the int8 rounding allows {allowed}"
             );
         }
+        std::fs::remove_dir_all(&dir).expect("remove the test folder");
+    }
+
+    #[test]
+    fn the_cpu_experts_run_inside_a_captured_graph() {
+        let group = layer_group(2);
+        let tensors = group_tensors(&group, REAL_INNER, REAL_HIDDEN);
+        let (weights, dir) = expert_folder("local-llm-gpu-host-graph", ALL_EXPERTS, &tensors);
+        let gpu = open_split(&weights);
+        assert!(gpu.host().is_none());
+        let mut work = gpu
+            .expert_work(REAL_INNER, REAL_HIDDEN)
+            .expect("allocate the expert buffers");
+        let x_a = input();
+        let x_b: Vec<f32> = x_a.iter().map(|value| -value).collect();
+        let mut x_dev = DeviceBuffer::from_host(&gpu.stream, &x_a).expect("upload x to the GPU");
+        let router_dev =
+            DeviceBuffer::from_host(&gpu.stream, &router()).expect("upload the router's scores");
+        let capture = gpu.begin_capture();
+        for _ in 0..RINGS_PER_GRAPH {
+            gpu.choose_experts_split(&group, &router_dev, &x_dev, &mut work);
+            gpu.multiply_experts(&group, &x_dev, &mut work);
+            gpu.merge_host_experts(&mut work);
+        }
+        let graph = gpu.end_capture(capture).expect("end the capture");
+        gpu.launch_graph(&graph);
+        gpu.stream
+            .synchronize()
+            .expect("wait for the graph on input A");
+        let graph_a = out_bits(&gpu, &work.out);
+        x_dev
+            .copy_from_host(&gpu.stream, &x_b)
+            .expect("upload input B into the graph's input");
+        gpu.launch_graph(&graph);
+        gpu.stream
+            .synchronize()
+            .expect("wait for the graph on input B");
+        let graph_b = out_bits(&gpu, &work.out);
+        gpu.check_host_experts();
+        let host = gpu.host().expect("the CPU experts started in the capture");
+        assert_eq!(host.word(BOX_SEQUENCE), RINGS_IN_TWO_LAUNCHES);
+        assert_eq!(host.word(BOX_DONE), RINGS_IN_TWO_LAUNCHES);
+        let mut eager = gpu
+            .expert_work(REAL_INNER, REAL_HIDDEN)
+            .expect("allocate the expert buffers");
+        run_split(&gpu, &mut eager, &group, &x_a);
+        let eager_a = out_bits(&gpu, &eager.out);
+        run_split(&gpu, &mut eager, &group, &x_b);
+        let eager_b = out_bits(&gpu, &eager.out);
+        assert_eq!(graph_a, eager_a);
+        assert_eq!(graph_b, eager_b);
         std::fs::remove_dir_all(&dir).expect("remove the test folder");
     }
 }
