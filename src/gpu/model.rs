@@ -182,6 +182,7 @@ struct Block {
     norm_out: DeviceBuffer<f32>,
     logits: DeviceBuffer<f32>,
     projected: DeviceBuffer<f32>,
+    quantized: Quantized,
     graph: Option<TokenGraph>,
 }
 
@@ -245,6 +246,7 @@ struct DflashRound {
     key_normed: DeviceBuffer<f32>,
     key: DeviceBuffer<f32>,
     value: DeviceBuffer<f32>,
+    quantized: Quantized,
 }
 
 struct Inputs {
@@ -261,6 +263,7 @@ struct Fuse {
     embedding_fc: DeviceBuffer<f32>,
     normed_hidden: DeviceBuffer<f32>,
     hidden_fc: DeviceBuffer<f32>,
+    quantized: Quantized,
 }
 
 struct Check {
@@ -275,6 +278,7 @@ struct Mix {
     up: DeviceBuffer<f32>,
     mixed: DeviceBuffer<f32>,
     inject_logits: DeviceBuffer<f32>,
+    quantized: Quantized,
     normed_ready: bool,
 }
 
@@ -620,6 +624,7 @@ impl GpuModel {
                 up: self.zeroed(streams),
                 mixed: self.zeroed(hidden * columns),
                 inject_logits: self.zeroed(self.config.hc_count * columns),
+                quantized: self.gpu.quantized(streams),
                 normed_ready: false,
             },
             ple,
@@ -644,6 +649,7 @@ impl GpuModel {
             key_normed: self.zeroed(key_width * columns),
             key: self.zeroed(key_width * columns),
             value: self.zeroed(key_width * columns),
+            quantized: self.gpu.quantized(tap_width * columns),
         }
     }
 
@@ -656,6 +662,7 @@ impl GpuModel {
             embedding_fc: self.zeroed(streams),
             normed_hidden: self.zeroed(streams),
             hidden_fc: self.zeroed(streams),
+            quantized: self.gpu.quantized(self.streams_len()),
         }
     }
 
@@ -1067,18 +1074,31 @@ impl GpuModel {
         let down = format!("{prefix}.input_mix_weight_down.weight");
         let inject = format!("{prefix}.block_inject_weight.weight");
         self.read_normed(mix, &prefix, x);
-        if self.steps.mix {
-            self.gpu.multiply_pair(
-                &down,
-                &inject,
-                &mix.normed,
-                &mut mix.down,
-                &mut mix.inject_logits,
-            );
-        } else {
-            self.gpu.multiply(&down, &mix.normed, &mut mix.down);
-            self.gpu
-                .multiply(&inject, &mix.normed, &mut mix.inject_logits);
+        let quantized = self.quantized_input(&mix.normed, &mut mix.quantized);
+        match quantized {
+            Some(q) if self.gpu.is_dense(&down) && self.gpu.is_dense(&inject) => {
+                self.gpu.multiply_dense_pair(
+                    &down,
+                    &inject,
+                    q,
+                    &mut mix.down,
+                    &mut mix.inject_logits,
+                );
+            }
+            _ if self.steps.mix => {
+                self.gpu.multiply_pair(
+                    &down,
+                    &inject,
+                    &mix.normed,
+                    &mut mix.down,
+                    &mut mix.inject_logits,
+                );
+            }
+            _ => {
+                self.gpu.multiply(&down, &mix.normed, &mut mix.down);
+                self.gpu
+                    .multiply(&inject, &mix.normed, &mut mix.inject_logits);
+            }
         }
         self.finish_mix(mix, columns, &prefix);
     }
@@ -1090,8 +1110,7 @@ impl GpuModel {
     pub fn scores(&self, state: &mut GpuState) -> Vec<f32> {
         self.gpu.host_time(Part::Scores, || {
             self.final_mix(state);
-            self.gpu
-                .multiply(LM_HEAD, &state.round.mix.mixed, &mut state.logits);
+            self.lm_head(&mut state.round.mix, &mut state.logits);
             state
                 .logits
                 .to_host_vec(&self.gpu.stream)
@@ -1099,11 +1118,19 @@ impl GpuModel {
         })
     }
 
+    fn lm_head(&self, mix: &mut Mix, logits: &mut DeviceBuffer<f32>) {
+        let quantized = self.quantized_input(&mix.mixed, &mut mix.quantized);
+        self.gpu
+            .multiply_read(LM_HEAD, &mix.mixed, quantized, logits);
+    }
+
     fn mix(&self, mix: &mut Mix, columns: usize, prefix: &str, x: &DeviceBuffer<f32>) {
         self.read_normed(mix, prefix, x);
-        self.gpu.multiply(
+        let quantized = self.quantized_input(&mix.normed, &mut mix.quantized);
+        self.gpu.multiply_read(
             &format!("{prefix}.input_mix_weight_down.weight"),
             &mix.normed,
+            quantized,
             &mut mix.down,
         );
         self.finish_mix(mix, columns, prefix);
@@ -2277,9 +2304,11 @@ impl GpuModel {
     }
 
     fn fill_context(&self, drafter: &Dflash, fill: &mut DflashRound) {
-        self.gpu.multiply(
+        let quantized = self.quantized_input(&fill.taps, &mut fill.quantized);
+        self.gpu.multiply_read(
             &format!("{DFLASH_PREFIX}fc.weight"),
             &fill.taps,
+            quantized,
             &mut fill.context,
         );
         self.rms_norm_with(
@@ -2303,10 +2332,12 @@ impl GpuModel {
         let positions = &round.attention.positions;
         let config = &drafter.config;
         self.fill_context(drafter, fill);
+        let quantized = self.quantized_input(&fill.normed, &mut fill.quantized);
         for (layer, cache) in kept.dflash.iter_mut().enumerate() {
-            self.gpu.multiply(
+            self.gpu.multiply_read(
                 &dflash_layer_name(layer, "self_attn.k_proj.weight"),
                 &fill.normed,
+                quantized,
                 &mut fill.key_raw,
             );
             self.rms_norm_with(
@@ -2315,9 +2346,10 @@ impl GpuModel {
                 config.head_dim,
                 &mut fill.key_normed,
             );
-            self.gpu.multiply(
+            self.gpu.multiply_read(
                 &dflash_layer_name(layer, "self_attn.v_proj.weight"),
                 &fill.normed,
+                quantized,
                 &mut fill.value,
             );
             if self.steps.attention {
@@ -2358,8 +2390,7 @@ impl GpuModel {
         };
         self.copy_back(&round.streams, &mut check.finals);
         self.mix(&mut round.mix, round.columns, FINAL_MIXER, &round.streams);
-        self.gpu
-            .multiply(LM_HEAD, &round.mix.mixed, &mut check.logits);
+        self.lm_head(&mut round.mix, &mut check.logits);
         self.gpu.mark(Part::Head);
     }
 
@@ -2401,13 +2432,19 @@ impl GpuModel {
         );
         for index in 0..columns {
             let normed = self.column(&fuse.normed_embedding, index, columns);
+            let quantized = self.quantized_input(&normed, &mut fuse.quantized);
             let mut embedding = self.column(&fuse.embedding_fc, index, columns);
-            self.gpu
-                .multiply("mtp.fc_embedding.weight", &normed, &mut embedding);
+            self.gpu.multiply_read(
+                "mtp.fc_embedding.weight",
+                &normed,
+                quantized,
+                &mut embedding,
+            );
             let normed = self.column(&fuse.normed_hidden, index, columns);
+            let quantized = self.quantized_input(&normed, &mut fuse.quantized);
             let mut hidden = self.column(&fuse.hidden_fc, index, columns);
             self.gpu
-                .multiply("mtp.fc_hidden.weight", &normed, &mut hidden);
+                .multiply_read("mtp.fc_hidden.weight", &normed, quantized, &mut hidden);
         }
         self.add(&fuse.hidden_fc, &fuse.embedding_fc, &mut round.streams);
     }
@@ -2793,7 +2830,7 @@ impl GpuModel {
         self.gather_hidden(round, previous);
         self.run_mtp(kept, round);
         self.mix(&mut round.mix, 1, MTP_MIXER, &round.streams);
-        self.gpu.multiply(LM_HEAD, &round.mix.mixed, logits);
+        self.lm_head(&mut round.mix, logits);
     }
 
     fn capture_draft(
@@ -2858,6 +2895,7 @@ impl GpuModel {
         let query_width = config.heads * config.head_dim;
         let key_width = dflash_key_value_width(config);
         let groups = hidden / config.group_size;
+        let widest = hidden.max(query_width).max(config.intermediate);
         Block {
             embedding: PinnedHostBuffer::zeroed(context, rows * hidden)
                 .expect("pin the block's embedding"),
@@ -2883,6 +2921,7 @@ impl GpuModel {
             norm_out: self.zeroed(rows * hidden),
             logits: self.zeroed((rows - 1) * self.config.vocab_size),
             projected: self.zeroed((rows - 1) * config.rank),
+            quantized: self.gpu.quantized(rows * widest),
             graph: None,
         }
     }
@@ -2990,9 +3029,11 @@ impl GpuModel {
             config.hidden,
             &mut block.a,
         );
-        self.gpu.multiply(
+        let quantized = self.quantized_input(&block.a, &mut block.quantized);
+        self.gpu.multiply_read(
             &name("attention_conv.kernel_projection.weight"),
             &block.a,
+            quantized,
             &mut block.dynamic,
         );
         self.grouped_conv(
@@ -3002,9 +3043,11 @@ impl GpuModel {
             0,
             &mut block.conv,
         );
-        self.gpu.multiply(
+        let quantized = self.quantized_input(&block.conv, &mut block.quantized);
+        self.gpu.multiply_read(
             &name("self_attn.q_proj.weight"),
             &block.conv,
+            quantized,
             &mut block.query_raw,
         );
         self.rms_norm_with(
@@ -3013,9 +3056,10 @@ impl GpuModel {
             config.head_dim,
             &mut block.query_normed,
         );
-        self.gpu.multiply(
+        self.gpu.multiply_read(
             &name("self_attn.k_proj.weight"),
             &block.conv,
+            quantized,
             &mut block.key_raw,
         );
         self.rms_norm_with(
@@ -3024,16 +3068,22 @@ impl GpuModel {
             config.head_dim,
             &mut block.key_normed,
         );
-        self.gpu.multiply(
+        self.gpu.multiply_read(
             &name("self_attn.v_proj.weight"),
             &block.conv,
+            quantized,
             &mut block.value,
         );
         for index in 0..ROUND_WIDTH {
             self.block_column(drafter, cache, block, index);
         }
-        self.gpu
-            .multiply(&name("self_attn.o_proj.weight"), &block.core, &mut block.o);
+        let quantized = self.quantized_input(&block.core, &mut block.quantized);
+        self.gpu.multiply_read(
+            &name("self_attn.o_proj.weight"),
+            &block.core,
+            quantized,
+            &mut block.o,
+        );
         self.grouped_conv(
             &block.o,
             &block.dynamic,
@@ -3053,9 +3103,11 @@ impl GpuModel {
             config.hidden,
             &mut block.a,
         );
-        self.gpu.multiply(
+        let quantized = self.quantized_input(&block.a, &mut block.quantized);
+        self.gpu.multiply_read(
             &name("mlp_conv.kernel_projection.weight"),
             &block.a,
+            quantized,
             &mut block.dynamic,
         );
         self.grouped_conv(
@@ -3065,13 +3117,27 @@ impl GpuModel {
             0,
             &mut block.conv,
         );
-        self.gpu
-            .multiply(&name("mlp.gate_proj.weight"), &block.conv, &mut block.gate);
-        self.gpu
-            .multiply(&name("mlp.up_proj.weight"), &block.conv, &mut block.up);
+        let quantized = self.quantized_input(&block.conv, &mut block.quantized);
+        self.gpu.multiply_read(
+            &name("mlp.gate_proj.weight"),
+            &block.conv,
+            quantized,
+            &mut block.gate,
+        );
+        self.gpu.multiply_read(
+            &name("mlp.up_proj.weight"),
+            &block.conv,
+            quantized,
+            &mut block.up,
+        );
         self.swiglu(&block.gate, &block.up, 0, &mut block.act);
-        self.gpu
-            .multiply(&name("mlp.down_proj.weight"), &block.act, &mut block.o);
+        let quantized = self.quantized_input(&block.act, &mut block.quantized);
+        self.gpu.multiply_read(
+            &name("mlp.down_proj.weight"),
+            &block.act,
+            quantized,
+            &mut block.o,
+        );
         self.grouped_conv(
             &block.o,
             &block.dynamic,
@@ -3091,11 +3157,13 @@ impl GpuModel {
         let mut y = self
             .gpu
             .view_of(&block.logits, 0, (ROUND_WIDTH - 1) * vocab);
-        self.gpu.multiply(LM_HEAD, &x, &mut y);
+        let quantized = self.quantized_input(&x, &mut block.quantized);
+        self.gpu.multiply_read(LM_HEAD, &x, quantized, &mut y);
         self.gpu.mark(Part::DraftHead);
-        self.gpu.multiply(
+        self.gpu.multiply_read(
             &format!("{DFLASH_PREFIX}candidate_selector.hidden_projection.weight"),
             &x,
+            quantized,
             &mut block.projected,
         );
         self.gpu.mark(Part::DraftProjection);
