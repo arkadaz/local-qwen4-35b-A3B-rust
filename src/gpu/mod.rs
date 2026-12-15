@@ -74,6 +74,9 @@ const INT8_WIDE_ROWS: usize = 2;
 const ROWS_PER_CONVERT_JOB: usize = 256;
 const MAX_HEAD_DIM: usize = 256;
 const SCORE_TILE: usize = 2048;
+pub const ATTN_SPLITS: usize = 16;
+pub const MAX_GQA_GROUP: usize = 8;
+pub const ATTN_SPLIT_STRIDE: usize = MAX_HEAD_DIM + 2;
 pub const DELTA_SLICES: usize = 4;
 const STATE_SLICE: usize = 4096;
 pub const DELTA_WINDOW: u32 = 0;
@@ -2859,22 +2862,14 @@ pub mod kernels {
                 let first_quad = vector * QUADS_PER_VECTOR;
                 let gate_block = gate_scales + vector * BLOCKS_PER_VECTOR;
                 let up_block = up_scales + vector * BLOCKS_PER_VECTOR;
+                let gate_code = codes[gate_vectors + vector];
+                let up_code = codes[up_vectors + vector];
+                let gate_bscales = block_scales(fp8, records, gate_block);
+                let up_bscales = block_scales(fp8, records, up_block);
                 for k in 0..count {
                     let column_quad = batch_tokens[k] * quads_per_column + first_quad;
-                    gate[k] += vector_dot(
-                        codes[gate_vectors + vector],
-                        quads,
-                        column_quad,
-                        fp4,
-                        block_scales(fp8, records, gate_block),
-                    );
-                    up[k] += vector_dot(
-                        codes[up_vectors + vector],
-                        quads,
-                        column_quad,
-                        fp4,
-                        block_scales(fp8, records, up_block),
-                    );
+                    gate[k] += vector_dot(gate_code, quads, column_quad, fp4, gate_bscales);
+                    up[k] += vector_dot(up_code, quads, column_quad, fp4, up_bscales);
                 }
                 vector += WARP_SIZE;
             }
@@ -2952,16 +2947,12 @@ pub mod kernels {
             let mut vector = lane_in_half;
             while vector < vectors {
                 let block = scales_at + vector * BLOCKS_PER_VECTOR;
+                let code = codes[code_vectors + vector];
+                let bscales = block_scales(fp8, records, block);
                 for (k, sum) in sums.iter_mut().take(count).enumerate() {
                     let slot = slot_start + k;
                     let first_quad = slot * quads_per_slot + vector * QUADS_PER_VECTOR;
-                    *sum += vector_dot(
-                        codes[code_vectors + vector],
-                        quads,
-                        first_quad,
-                        fp4,
-                        block_scales(fp8, records, block),
-                    );
+                    *sum += vector_dot(code, quads, first_quad, fp4, bscales);
                 }
                 vector += HALF_WARP;
             }
@@ -3346,6 +3337,332 @@ pub mod kernels {
             return;
         }
         unsafe { *out.as_mut_ptr().add(at) = value };
+    }
+
+    #[kernel]
+    pub fn attend_paged_gqa_split(
+        query: &[f32],
+        key_ptrs: &[u64],
+        value_ptrs: &[u64],
+        kv_width: u32,
+        positions: &[u32],
+        mut split_work: DisjointSlice<f32>,
+    ) {
+        static mut QUERY_GQA: SharedArray<f32, { MAX_GQA_GROUP * MAX_HEAD_DIM }> =
+            SharedArray::UNINIT;
+        static mut SCORES_GQA: SharedArray<f32, { MAX_GQA_GROUP * KV_PAGE_TOKENS }> =
+            SharedArray::UNINIT;
+        static mut REDUCE_GQA: SharedArray<f32, { MAX_GQA_GROUP * WARPS_PER_BLOCK }> =
+            SharedArray::UNINIT;
+        let block = thread::blockIdx_x() as usize;
+        let within = thread::threadIdx_x() as usize;
+        let split = block % ATTN_SPLITS;
+        let kv_pair = block / ATTN_SPLITS;
+        let kv_width = kv_width as usize;
+        let columns = positions.len();
+        let q_width = query.len() / columns;
+        let q_heads = q_width / MAX_HEAD_DIM;
+        let kv_heads = kv_width / MAX_HEAD_DIM;
+        let heads_per_kv = q_heads / kv_heads;
+        let column = kv_pair / kv_heads;
+        let kv_head = kv_pair % kv_heads;
+        if column >= columns {
+            return;
+        }
+        let positions_count = positions[column] as usize + 1;
+        let total_pages = (positions_count + KV_PAGE_TOKENS - 1) >> KV_PAGE_SHIFT;
+        if split >= total_pages {
+            let mut h = 0usize;
+            #[unroll]
+            while h < MAX_GQA_GROUP {
+                if h < heads_per_kv {
+                    let q_head = kv_head * heads_per_kv + h;
+                    let dst =
+                        ((column * q_heads + q_head) * ATTN_SPLITS + split) * ATTN_SPLIT_STRIDE;
+                    unsafe {
+                        *split_work.as_mut_ptr().add(dst + within) = 0.0;
+                        if within == 0 {
+                            *split_work.as_mut_ptr().add(dst + MAX_HEAD_DIM) = f32::NEG_INFINITY;
+                            *split_work.as_mut_ptr().add(dst + MAX_HEAD_DIM + 1) = 0.0;
+                        }
+                    }
+                }
+                h += 1;
+            }
+            return;
+        }
+        let q_base = column * q_width + kv_head * heads_per_kv * MAX_HEAD_DIM;
+        let mut h = 0usize;
+        #[unroll]
+        while h < MAX_GQA_GROUP {
+            if h < heads_per_kv {
+                unsafe {
+                    (&raw mut QUERY_GQA[h * MAX_HEAD_DIM + within])
+                        .write(query[q_base + h * MAX_HEAD_DIM + within]);
+                }
+            }
+            h += 1;
+        }
+        thread::sync_threads();
+        let warp_id = within / WARP_SIZE;
+        let lane = within % WARP_SIZE;
+        let scale = 1.0 / (MAX_HEAD_DIM as f32).sqrt();
+        let kv_first = kv_head * MAX_HEAD_DIM;
+        let kv_half = kv_width / 2;
+        let kv_first_half = kv_first / 2;
+        let half_dim = MAX_HEAD_DIM / 2;
+        let is_hi = (within & 1) != 0;
+        let v_half_col = kv_first_half + within / 2;
+        let mut running_max = [f32::NEG_INFINITY; MAX_GQA_GROUP];
+        let mut running_sum = [0.0f32; MAX_GQA_GROUP];
+        let mut acc = [0.0f32; MAX_GQA_GROUP];
+        let mut page_idx = split;
+        while page_idx < total_pages {
+            let page_start = page_idx * KV_PAGE_TOKENS;
+            let remaining = positions_count - page_start;
+            let page_len = if remaining < KV_PAGE_TOKENS {
+                remaining
+            } else {
+                KV_PAGE_TOKENS
+            };
+            let k_base = key_ptrs[page_idx];
+            let v_base = value_ptrs[page_idx];
+            let mut local_max = [f32::NEG_INFINITY; MAX_GQA_GROUP];
+            if k_base == 0 {
+                if within < page_len {
+                    let mut h = 0usize;
+                    #[unroll]
+                    while h < MAX_GQA_GROUP {
+                        if h < heads_per_kv {
+                            unsafe {
+                                (&raw mut SCORES_GQA[h * KV_PAGE_TOKENS + within]).write(0.0);
+                            }
+                        }
+                        h += 1;
+                    }
+                }
+                let mut h = 0usize;
+                #[unroll]
+                while h < MAX_GQA_GROUP {
+                    if h < heads_per_kv {
+                        local_max[h] = 0.0;
+                    }
+                    h += 1;
+                }
+            } else {
+                let k_ptr_u32 = k_base as *const u32;
+                let mut p = warp_id;
+                while p < page_len {
+                    let k_row = unsafe { k_ptr_u32.add(p * kv_half + kv_first_half) };
+                    let mut dots = [0.0f32; MAX_GQA_GROUP];
+                    let mut d2 = lane;
+                    while d2 < half_dim {
+                        let packed = unsafe { *k_row.add(d2) };
+                        let (k0, k1) = cuda_device::convert::cvt_f32x2_f16x2(packed);
+                        let d = d2 * 2;
+                        let mut h = 0usize;
+                        #[unroll]
+                        while h < MAX_GQA_GROUP {
+                            if h < heads_per_kv {
+                                let q0 =
+                                    unsafe { (&raw const QUERY_GQA[h * MAX_HEAD_DIM + d]).read() };
+                                let q1 = unsafe {
+                                    (&raw const QUERY_GQA[h * MAX_HEAD_DIM + d + 1]).read()
+                                };
+                                dots[h] += q0 * k0 + q1 * k1;
+                            }
+                            h += 1;
+                        }
+                        d2 += WARP_SIZE;
+                    }
+                    let mut h = 0usize;
+                    #[unroll]
+                    while h < MAX_GQA_GROUP {
+                        if h < heads_per_kv {
+                            let s = warp::reduce_sum_f32(dots[h]) * scale;
+                            if lane == 0 {
+                                unsafe {
+                                    (&raw mut SCORES_GQA[h * KV_PAGE_TOKENS + p]).write(s);
+                                }
+                            }
+                            if s > local_max[h] {
+                                local_max[h] = s;
+                            }
+                        }
+                        h += 1;
+                    }
+                    p += WARPS_PER_BLOCK;
+                }
+            }
+            let mut h = 0usize;
+            #[unroll]
+            while h < MAX_GQA_GROUP {
+                if h < heads_per_kv {
+                    let mut wmax = local_max[h];
+                    let mut off = (WARP_SIZE / 2) as u32;
+                    while off > 0 {
+                        let other = warp::shuffle_xor_f32(wmax, off);
+                        if other > wmax {
+                            wmax = other;
+                        }
+                        off >>= 1;
+                    }
+                    if lane == 0 {
+                        unsafe {
+                            (&raw mut REDUCE_GQA[h * WARPS_PER_BLOCK + warp_id]).write(wmax);
+                        }
+                    }
+                }
+                h += 1;
+            }
+            thread::sync_threads();
+            let mut new_max = [f32::NEG_INFINITY; MAX_GQA_GROUP];
+            let mut rescale = [0.0f32; MAX_GQA_GROUP];
+            let mut wsum = [0.0f32; MAX_GQA_GROUP];
+            let mut h = 0usize;
+            #[unroll]
+            while h < MAX_GQA_GROUP {
+                if h < heads_per_kv {
+                    let mut tile_max = f32::NEG_INFINITY;
+                    let mut w = 0usize;
+                    #[unroll]
+                    while w < WARPS_PER_BLOCK {
+                        let m = unsafe { (&raw const REDUCE_GQA[h * WARPS_PER_BLOCK + w]).read() };
+                        if m > tile_max {
+                            tile_max = m;
+                        }
+                        w += 1;
+                    }
+                    let nm = running_max[h].max(tile_max);
+                    new_max[h] = nm;
+                    rescale[h] = if running_max[h] == f32::NEG_INFINITY {
+                        0.0
+                    } else {
+                        (running_max[h] - nm).exp()
+                    };
+                    let weight = if within < page_len {
+                        let s =
+                            unsafe { (&raw const SCORES_GQA[h * KV_PAGE_TOKENS + within]).read() };
+                        let wt = (s - nm).exp();
+                        unsafe {
+                            (&raw mut SCORES_GQA[h * KV_PAGE_TOKENS + within]).write(wt);
+                        }
+                        wt
+                    } else {
+                        0.0
+                    };
+                    wsum[h] = warp::reduce_sum_f32(weight);
+                }
+                h += 1;
+            }
+            thread::sync_threads();
+            if lane == 0 {
+                let mut h = 0usize;
+                #[unroll]
+                while h < MAX_GQA_GROUP {
+                    if h < heads_per_kv {
+                        unsafe {
+                            (&raw mut REDUCE_GQA[h * WARPS_PER_BLOCK + warp_id]).write(wsum[h]);
+                        }
+                    }
+                    h += 1;
+                }
+            }
+            thread::sync_threads();
+            let mut h = 0usize;
+            #[unroll]
+            while h < MAX_GQA_GROUP {
+                if h < heads_per_kv {
+                    let mut tile_sum = 0.0f32;
+                    let mut w = 0usize;
+                    #[unroll]
+                    while w < WARPS_PER_BLOCK {
+                        tile_sum +=
+                            unsafe { (&raw const REDUCE_GQA[h * WARPS_PER_BLOCK + w]).read() };
+                        w += 1;
+                    }
+                    running_max[h] = new_max[h];
+                    running_sum[h] = running_sum[h] * rescale[h] + tile_sum;
+                    acc[h] *= rescale[h];
+                }
+                h += 1;
+            }
+            if v_base != 0 {
+                let v_ptr_u32 = v_base as *const u32;
+                for t in 0..page_len {
+                    let packed = unsafe { *v_ptr_u32.add(t * kv_half + v_half_col) };
+                    let v_val = if is_hi {
+                        cuda_device::convert::cvt_f32_f16x2_hi(packed)
+                    } else {
+                        cuda_device::convert::cvt_f32_f16x2_lo(packed)
+                    };
+                    let mut h = 0usize;
+                    #[unroll]
+                    while h < MAX_GQA_GROUP {
+                        if h < heads_per_kv {
+                            let w =
+                                unsafe { (&raw const SCORES_GQA[h * KV_PAGE_TOKENS + t]).read() };
+                            acc[h] += w * v_val;
+                        }
+                        h += 1;
+                    }
+                }
+            }
+            thread::sync_threads();
+            page_idx += ATTN_SPLITS;
+        }
+        let mut h = 0usize;
+        #[unroll]
+        while h < MAX_GQA_GROUP {
+            if h < heads_per_kv {
+                let q_head = kv_head * heads_per_kv + h;
+                let dst = ((column * q_heads + q_head) * ATTN_SPLITS + split) * ATTN_SPLIT_STRIDE;
+                unsafe {
+                    *split_work.as_mut_ptr().add(dst + within) = acc[h];
+                    if within == 0 {
+                        *split_work.as_mut_ptr().add(dst + MAX_HEAD_DIM) = running_max[h];
+                        *split_work.as_mut_ptr().add(dst + MAX_HEAD_DIM + 1) = running_sum[h];
+                    }
+                }
+            }
+            h += 1;
+        }
+    }
+
+    #[kernel]
+    pub fn attend_paged_gqa_reduce(split_work: &[f32], mut out: DisjointSlice<f32>) {
+        let block = thread::blockIdx_x() as usize;
+        let within = thread::threadIdx_x() as usize;
+        let base = block * ATTN_SPLITS * ATTN_SPLIT_STRIDE;
+        let mut g_max = f32::NEG_INFINITY;
+        let mut g_sum = 0.0f32;
+        let mut g_acc = 0.0f32;
+        let mut s = 0usize;
+        #[unroll]
+        while s < ATTN_SPLITS {
+            let off = base + s * ATTN_SPLIT_STRIDE;
+            let l_s = split_work[off + MAX_HEAD_DIM + 1];
+            if l_s > 0.0 {
+                let m_s = split_work[off + MAX_HEAD_DIM];
+                let a_s = split_work[off + within];
+                let new_max = g_max.max(m_s);
+                let scale_old = if g_max == f32::NEG_INFINITY {
+                    0.0
+                } else {
+                    (g_max - new_max).exp()
+                };
+                let scale_new = (m_s - new_max).exp();
+                g_acc = g_acc * scale_old + a_s * scale_new;
+                g_sum = g_sum * scale_old + l_s * scale_new;
+                g_max = new_max;
+            }
+            s += 1;
+        }
+        let val = g_acc / g_sum;
+        let at = block * MAX_HEAD_DIM + within;
+        if at < out.len() {
+            unsafe { *out.as_mut_ptr().add(at) = val };
+        }
     }
 
     #[kernel]

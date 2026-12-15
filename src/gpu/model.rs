@@ -6,10 +6,11 @@ use super::selector;
 use super::tiles::tiles_fit;
 use super::timer::{Part, Timings};
 use super::{
-    BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CONV_STAGES, DELTA_COMMIT, DELTA_SLICES, DELTA_STEP,
-    DELTA_WINDOW, DFLASH_PREFIX, ExpertChunkWork, ExpertWork, F32_BYTES, Gpu, MAX_HEAD_DIM, MIB,
-    MTP_PREFIX, PREFILL_CHUNK, PickHomes, Placement, PlacementOptions, ROUND_WIDTH,
-    SPARE_SLOTS_PER_LAYER, STATE_SLICE, TokenGraph, launch_blocks,
+    ATTN_SPLIT_STRIDE, ATTN_SPLITS, BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CONV_STAGES,
+    DELTA_COMMIT, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_PREFIX, ExpertChunkWork,
+    ExpertWork, F32_BYTES, Gpu, MAX_GQA_GROUP, MAX_HEAD_DIM, MIB, MTP_PREFIX, PREFILL_CHUNK,
+    PickHomes, Placement, PlacementOptions, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER, STATE_SLICE,
+    TokenGraph, launch_blocks,
 };
 use crate::cpu::check::top_index;
 use crate::cpu::config::{Config, LayerKind};
@@ -576,6 +577,7 @@ struct AttentionScratch {
     core: DeviceBuffer<f32>,
     gated: DeviceBuffer<f32>,
     block: DeviceBuffer<f32>,
+    split_work: DeviceBuffer<f32>,
     quantized: Quantized,
 }
 
@@ -1315,6 +1317,9 @@ impl GpuModel {
             core: self.zeroed(query),
             gated: self.zeroed(query),
             block: self.zeroed(self.config.hidden_size * columns),
+            split_work: self.zeroed(
+                columns * self.config.num_attention_heads * ATTN_SPLITS * ATTN_SPLIT_STRIDE,
+            ),
             quantized: self.gpu.quantized(DENSE_INPUT_VALUES),
         }
     }
@@ -2179,7 +2184,12 @@ impl GpuModel {
         self.kv_append_paged(&key, &position, &cache.keys_ptrs);
         self.kv_append_paged(&value, &position, &cache.values_ptrs);
         let mut core = self.column(&scratch.core, index, columns);
-        self.attend_paged(&query, cache, &position, &mut core);
+        let mut split = self.gpu.view_of(
+            &scratch.split_work,
+            0,
+            self.config.num_attention_heads * ATTN_SPLITS * ATTN_SPLIT_STRIDE,
+        );
+        self.attend_paged(&query, cache, &position, &mut core, &mut split);
     }
 
     fn attention_columns(&self, cache: &mut PagedAttentionLayer, scratch: &mut AttentionScratch) {
@@ -2200,7 +2210,14 @@ impl GpuModel {
         );
         self.kv_append_paged_columns(&scratch.key, &scratch.positions, &cache.keys_ptrs);
         self.kv_append_paged_columns(&scratch.value, &scratch.positions, &cache.values_ptrs);
-        self.attend_paged_columns(&scratch.query, cache, &scratch.positions, &mut scratch.core);
+        self.attend_paged_columns(
+            &scratch.query,
+            cache,
+            &scratch.positions,
+            scratch.positions.len(),
+            &mut scratch.core,
+            &mut scratch.split_work,
+        );
     }
 
     fn split_query_gate(&self, scratch: &mut AttentionScratch) {
@@ -2284,13 +2301,59 @@ impl GpuModel {
         .expect("launch kv_append_paged_columns");
     }
 
+    fn attend_paged_gqa(
+        &self,
+        query: &DeviceBuffer<f32>,
+        cache: &PagedAttentionLayer,
+        positions: &DeviceBuffer<u32>,
+        columns: usize,
+        core: &mut DeviceBuffer<f32>,
+        split_work: &mut DeviceBuffer<f32>,
+    ) -> bool {
+        let head_dim = self.config.head_dim;
+        let kv_width = key_value_width(&self.config);
+        let q_heads = self.config.num_attention_heads;
+        let kv_heads = self.config.num_key_value_heads;
+        let heads_per_kv = q_heads / kv_heads;
+        if head_dim != MAX_HEAD_DIM || heads_per_kv > MAX_GQA_GROUP || !kv_width.is_multiple_of(2) {
+            return false;
+        }
+        unsafe {
+            self.gpu.module.attend_paged_gqa_split(
+                &self.gpu.stream,
+                launch_blocks(columns * kv_heads * ATTN_SPLITS, head_dim),
+                query,
+                &cache.keys_ptrs,
+                &cache.values_ptrs,
+                kv_width as u32,
+                positions,
+                split_work,
+            )
+        }
+        .expect("launch attend_paged_gqa_split");
+        unsafe {
+            self.gpu.module.attend_paged_gqa_reduce(
+                &self.gpu.stream,
+                launch_blocks(columns * q_heads, head_dim),
+                split_work,
+                core,
+            )
+        }
+        .expect("launch attend_paged_gqa_reduce");
+        true
+    }
+
     fn attend_paged(
         &self,
         query: &DeviceBuffer<f32>,
         cache: &PagedAttentionLayer,
         position: &DeviceBuffer<u32>,
         core: &mut DeviceBuffer<f32>,
+        split_work: &mut DeviceBuffer<f32>,
     ) {
+        if self.attend_paged_gqa(query, cache, position, 1, core, split_work) {
+            return;
+        }
         let head_dim = self.config.head_dim;
         unsafe {
             self.gpu.module.attend_paged(
@@ -2313,8 +2376,13 @@ impl GpuModel {
         query: &DeviceBuffer<f32>,
         cache: &PagedAttentionLayer,
         positions: &DeviceBuffer<u32>,
+        columns: usize,
         core: &mut DeviceBuffer<f32>,
+        split_work: &mut DeviceBuffer<f32>,
     ) {
+        if self.attend_paged_gqa(query, cache, positions, columns, core, split_work) {
+            return;
+        }
         let head_dim = self.config.head_dim;
         unsafe {
             self.gpu.module.attend_paged_columns(
@@ -7805,5 +7873,36 @@ mod tests {
             }
         }
         assert_close(&got, &want, "256-dim multi-page warp attend_paged");
+
+        let mut split_work = DeviceBuffer::<f32>::zeroed(
+            &gpu.stream,
+            q_heads * super::ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+        )
+        .expect("alloc split work");
+        let mut gqa_out = DeviceBuffer::<f32>::zeroed(&gpu.stream, q_width).expect("alloc gqa out");
+        unsafe {
+            gpu.module
+                .attend_paged_gqa_split(
+                    &gpu.stream,
+                    crate::gpu::launch_blocks(kv_heads * super::ATTN_SPLITS, head_dim),
+                    &q_dev,
+                    &kv.keys_ptrs,
+                    &kv.values_ptrs,
+                    kv_width as u32,
+                    &pos_dev,
+                    &mut split_work,
+                )
+                .expect("attend_paged_gqa_split");
+            gpu.module
+                .attend_paged_gqa_reduce(
+                    &gpu.stream,
+                    crate::gpu::launch_blocks(q_heads, head_dim),
+                    &split_work,
+                    &mut gqa_out,
+                )
+                .expect("attend_paged_gqa_reduce");
+        }
+        let got_gqa = gqa_out.to_host_vec(&gpu.stream).expect("read gqa out");
+        assert_close(&got_gqa, &want, "256-dim multi-page Split-K GQA attention");
     }
 }
