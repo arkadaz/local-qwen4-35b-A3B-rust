@@ -18,7 +18,7 @@ use serde_json::{Number, Value, json};
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -51,6 +51,7 @@ struct App {
     plain: Tokenizer,
     queue: mpsc::Sender<Job>,
     last_id: AtomicU64,
+    queued: Arc<AtomicUsize>,
 }
 
 struct Job {
@@ -59,6 +60,8 @@ struct Job {
     static_prefix_len: Option<usize>,
     max_tokens: Option<usize>,
     sample: SampleOptions,
+    queued: Arc<AtomicUsize>,
+    paused: AtomicBool,
     events: UnboundedSender<Event>,
 }
 
@@ -427,14 +430,20 @@ async fn queue_and_answer(
         },
         max_tokens: request.max_tokens,
         sample: request.sample,
+        queued: Arc::clone(&app.queued),
+        paused: AtomicBool::new(false),
         events,
     };
     let reply = Reply {
         id,
         created: now_seconds(),
     };
+    app.queued.fetch_add(1, Ordering::SeqCst);
     match app.queue.send(job) {
-        Err(_) => model_stopped(),
+        Err(_) => {
+            app.queued.fetch_sub(1, Ordering::SeqCst);
+            model_stopped()
+        }
         Ok(()) => match request.stream {
             true => streamed_answer(
                 reply,
@@ -711,26 +720,52 @@ fn now_seconds() -> u64 {
         .as_secs()
 }
 
-fn on_progress(job_id: u64, events: &UnboundedSender<Event>, progress: Progress) -> bool {
+fn on_progress(
+    job_id: u64,
+    events: &UnboundedSender<Event>,
+    queued: &AtomicUsize,
+    paused: &AtomicBool,
+    progress: Progress,
+) -> bool {
     match progress {
         Progress::Read { done, total } => {
             eprintln!("request {job_id}: reading the question: {done} of {total} tokens");
-            !events.is_closed()
+            if events.is_closed() {
+                return false;
+            }
+            if done < total && queued.load(Ordering::SeqCst) > 0 {
+                paused.store(true, Ordering::SeqCst);
+                return false;
+            }
+            true
         }
         Progress::Token { .. } => !events.is_closed(),
         Progress::Piece(piece) => events.send(Event::Piece(piece.to_string())).is_ok(),
     }
 }
 
-fn run_job(job: Job, respond: impl FnOnce(&Job) -> Option<Answer>) {
+fn run_job(job: Job, respond: impl FnOnce(&Job) -> Option<Answer>) -> Option<Job> {
     let started = Instant::now();
     let answered = match job.events.is_closed() {
         true => None,
-        false => respond(&job),
+        false => {
+            job.paused.store(false, Ordering::SeqCst);
+            respond(&job)
+        }
     };
     match answered {
-        Some(answer) => finish_job(job, answer, started),
-        None => eprintln!("request {}: the client left", job.id),
+        Some(answer) => {
+            finish_job(job, answer, started);
+            None
+        }
+        None if job.paused.load(Ordering::SeqCst) && !job.events.is_closed() => {
+            eprintln!("request {}: paused for a waiting request", job.id);
+            Some(job)
+        }
+        None => {
+            eprintln!("request {}: the client left", job.id);
+            None
+        }
     }
 }
 
@@ -743,7 +778,8 @@ fn drafts_to_check(words: &[String]) -> Result<usize, String> {
 }
 
 fn answer_job(full: &Tokenizer, engine: &mut GpuEngine<'_>, job: &Job) -> Option<Answer> {
-    let mut show = |progress: Progress| on_progress(job.id, &job.events, progress);
+    let mut show =
+        |progress: Progress| on_progress(job.id, &job.events, &job.queued, &job.paused, progress);
     match answer_with(
         full,
         &job.ids,
@@ -967,10 +1003,12 @@ fn main() {
     let cache_path = prefix_cache_path();
     let session_path = session_cache_path();
     let (queue, jobs) = mpsc::channel();
+    let queued = Arc::new(AtomicUsize::new(0));
     let app = Arc::new(App {
         plain,
         queue,
         last_id: AtomicU64::new(0),
+        queued: Arc::clone(&queued),
     });
     let mut engine = GpuEngine::with_drafts(&model, drafts);
     if let Some(ckpt) = load_disk_checkpoint(&cache_path, "prefix", &cache_tag) {
@@ -995,8 +1033,27 @@ fn main() {
         .checkpoint_stream()
         .expect("create the checkpoint stream");
     let writer = DiskWriter::start(save_stream);
-    for job in jobs {
-        run_job(job, |job| answer_job(&full, &mut engine, job));
+    let mut fresh: VecDeque<Job> = VecDeque::new();
+    let mut waiting: VecDeque<Job> = VecDeque::new();
+    loop {
+        while let Ok(new_job) = jobs.try_recv() {
+            new_job.queued.fetch_sub(1, Ordering::SeqCst);
+            fresh.push_back(new_job);
+        }
+        let job = match fresh.pop_front().or_else(|| waiting.pop_front()) {
+            Some(job) => job,
+            None => match jobs.recv() {
+                Ok(job) => {
+                    job.queued.fetch_sub(1, Ordering::SeqCst);
+                    job
+                }
+                Err(_) => break,
+            },
+        };
+        if let Some(paused) = run_job(job, |job| answer_job(&full, &mut engine, job)) {
+            engine.save_live_checkpoint();
+            waiting.push_back(paused);
+        }
         sync_disk_checkpoint(
             &cache_path,
             "prefix",
@@ -1033,7 +1090,7 @@ mod tests {
     use local_llm::chat::load_tokenizers;
     use serde_json::{Value, json};
     use std::future::Future;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use tower::ServiceExt;
@@ -1067,7 +1124,21 @@ mod tests {
             plain: load_tokenizers().plain,
             queue,
             last_id: AtomicU64::new(0),
+            queued: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    fn job_with(events: tokio::sync::mpsc::UnboundedSender<Event>) -> Job {
+        Job {
+            id: 1,
+            ids: vec![1],
+            static_prefix_len: None,
+            max_tokens: None,
+            sample: local_llm::answer::SampleOptions::default(),
+            queued: Arc::new(AtomicUsize::new(0)),
+            paused: AtomicBool::new(false),
+            events,
+        }
     }
 
     fn chat_request(body: &str) -> Request<Body> {
@@ -1257,37 +1328,94 @@ mod tests {
     #[test]
     fn a_dropped_reply_stops_the_run() {
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
-        assert!(on_progress(1, &events, Progress::Piece("Paris")));
+        let queued = AtomicUsize::new(0);
+        let paused = AtomicBool::new(false);
+        assert!(on_progress(
+            1,
+            &events,
+            &queued,
+            &paused,
+            Progress::Piece("Paris")
+        ));
         assert!(matches!(received.try_recv(), Ok(Event::Piece(text)) if text == "Paris"));
-        assert!(on_progress(1, &events, Progress::Token { count: 1 }));
+        assert!(on_progress(
+            1,
+            &events,
+            &queued,
+            &paused,
+            Progress::Token { count: 1 }
+        ));
         drop(received);
         assert!(!on_progress(
             1,
             &events,
+            &queued,
+            &paused,
             Progress::Read { done: 1, total: 2 }
         ));
-        assert!(!on_progress(1, &events, Progress::Token { count: 1 }));
-        assert!(!on_progress(1, &events, Progress::Piece("Paris")));
+        assert!(!on_progress(
+            1,
+            &events,
+            &queued,
+            &paused,
+            Progress::Token { count: 1 }
+        ));
+        assert!(!on_progress(
+            1,
+            &events,
+            &queued,
+            &paused,
+            Progress::Piece("Paris")
+        ));
+    }
+
+    #[test]
+    fn a_prefill_pauses_when_another_job_is_queued_and_keeps_its_job() {
+        let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+        let queued = AtomicUsize::new(1);
+        let paused = AtomicBool::new(false);
+        assert!(!on_progress(
+            1,
+            &events,
+            &queued,
+            &paused,
+            Progress::Read {
+                done: 3072,
+                total: 9_000
+            }
+        ));
+        assert!(paused.load(Ordering::SeqCst));
+        assert!(on_progress(
+            1,
+            &events,
+            &queued,
+            &AtomicBool::new(false),
+            Progress::Read {
+                done: 9000,
+                total: 9000
+            }
+        ));
+        let job = job_with(events);
+        let kept = run_job(job, |job| {
+            job.paused.store(true, Ordering::SeqCst);
+            None
+        })
+        .expect("a paused job returns to the queue");
+        assert_eq!(kept.id, 1);
     }
 
     #[test]
     fn a_job_whose_client_left_is_not_run() {
         let (events, received) = tokio::sync::mpsc::unbounded_channel();
         drop(received);
-        let job = Job {
-            id: 1,
-            ids: vec![1],
-            static_prefix_len: None,
-            max_tokens: None,
-            sample: local_llm::answer::SampleOptions::default(),
-            events,
-        };
+        let job = job_with(events);
         let mut ran = false;
-        run_job(job, |_| {
+        let kept = run_job(job, |_| {
             ran = true;
             None
         });
         assert!(!ran);
+        assert!(kept.is_none());
     }
 
     #[test]

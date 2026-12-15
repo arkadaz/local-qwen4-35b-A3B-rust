@@ -2,7 +2,7 @@
 
 A from-scratch Rust inference engine and OpenAI-compatible local API for **Qwen4-35B-A3B** (4-bit NVFP4 experts, hybrid DeltaNet + sparse attention) running on an RTX 5070 Ti 16 GB under WSL2 Ubuntu 24.04.
 
-**Current status: v31 complete** — background checkpoint saves on a dedicated CUDA stream, host-spilled KV page promotion into VRAM after prefill, adaptive DFlash draft switch + acceptance logging, 2 s SSE keepalive, and a chunk-size sweep (kept `3072`), on top of v30's FP8 KV + CoW sharing, RadixCache, 8-column `cp.async` FP8 prefill attention, fused Q/K norm+rotary kernels, and live Pi API integration.
+**Current status: v32 complete** — preemptible long prefills (a waiting request pauses a 52K prefill at its next chunk boundary and resumes from a saved zero-copy checkpoint), background checkpoint saves on a dedicated CUDA stream, host-spilled KV page promotion into VRAM, adaptive DFlash draft switch + acceptance logging, 2 s SSE keepalive, on top of v30/v31's FP8 KV + CoW sharing, RadixCache, 8-column `cp.async` FP8 prefill attention, fused Q/K norm+rotary kernels, and live Pi API integration.
 
 ## Optimization Techniques
 
@@ -185,7 +185,8 @@ flowchart TB
   - *Why*: Re-decoding the full answer buffer every token scaled quadratically (`O(N²)`), taking `1,795 ms` for `2,000` tokens; clients timed out during silent 100K prefills; disconnected clients wasted GPU compute.
   - *How*: Decode only trailing unfinished token bytes (`printable_text`); emit `2 s` SSE `KeepAlive` heartbeats during prefill (v31, was `5 s`); abort via `Progress` callback on client disconnect (`<think>` + `<tool_call>` via `Qwen4StreamParser`, `64 MiB` body cap, 6 security headers).
   - *Background checkpoint saves (v31)*: `PrefixCheckpoint::to_bytes(tag, stream)` encodes pages on a dedicated `checkpoint_stream()` inside a `DiskWriter` worker thread; the main loop only queues a clone when the checkpoint pointer/length changes (`Arc<PagePair>` pages stay zero-copy), coalescing pending saves per path. Session/static cache persists without stalling the next turn (`52K` decode wall `2.52 → 1.74 s`).
-  - *Host-KV promotion after prefill (v31)*: if any KV page spilled to pinned host, `release_chunk_and_promote` frees `GpuState.chunk` (prefill scratch + chunk graphs) and `promote_host_pages` copies host pages back into VRAM (new `Arc<PagePair>`, pointer table updated); at 200K `1,360` page pairs (~35K tokens) returned to VRAM and `200K` 64-tok decode sped up `5.0 → 3.0 s` server.
+  - *Host-KV promotion after prefill (v31)*: if any KV page spilled to pinned host, `release_chunk_and_promote` frees `GpuState.chunk` (prefill scratch + chunk graphs) and `promote_host_pages` copies host pages back into VRAM (new `Arc<PagePair>`, pointer table updated); at 200K `1,360` page pairs (~35K tokens) returned to VRAM and `200K` 64-tok decode sped up `5.0 → 3.0 s` server; v32 logs how many host pages remain.
+  - *Preemptible prefills (v32)*: `serve` counts queued jobs (`App.queued`); `on_progress` pauses a running job at the next `Progress::Read` chunk boundary when another job waits (`paused` flag), `run_job` returns the paused `Job`, and the loop serves fresh jobs ahead of `waiting` paused ones. `GpuEngine::save_live_checkpoint()` stores a shared-page `PrefixCheckpoint` at the pause boundary (radix + KV ring), so resume restores zero-copy state and continues prefilling; the client's SSE response stays open across the pause. Measured: short `17 * 23` request completed in `1.637 s` wall (`0.4 s` server, `391`) during a 52K cold prefill instead of waiting ~`69 s`; the paused job resumed with `cache hit 6157 of 52024 tokens` and finished in `78.49 s`.
   - *Measured*: `2,040`-token detokenization overhead dropped **`1.53 s → 0.18 s` (`-88%`)**; disconnect (`leave`) test passes `10/10` times while preserving cache/GPU readiness.
 
 ### How It Evolved (`v1`–`v30`)
@@ -199,6 +200,7 @@ flowchart TB
 | **Long Context & Serving** | `v25`–`v29` | `--draft N`, `stage_rows` + overlap, DeltaNet window/commit, Tensor Cores, 104K VRAM KV, 4-col tiled prefill (`4×` less KV read), fused quantize, chunk graph, LRU + disk `session-kv.ckpt` | Cold 52K prefill **`121.36 s (428.7 tok/s) → 106.6 s (488.1 tok/s)`**; 49K–104K **`222.9 → 284.7 tok/s`**; Short 64-tok **`1.431 → 0.825 s`**; `104K` decode **`1.8 s`** (`264 MiB` free); Pi **`1.6 s`** |
 | **FP8 KV, Radix & Adaptive Draft** | `v30` | FP8 KV + per-head scale, `Arc<PagePair>` CoW zero-copy sharing, `RadixCache` tree, 8-col `cp.async` FP8 prefill, fused Q/K norm+rotary, adaptive DFlash `1/3/7`, DFlash chunk graph | Cold 52K prefill **`106.6 → 79.9 s` (`488.1 → 651.1 tok/s`, +33%)**; 49K–104K **`284.7 → 519.3 tok/s` (+82%)**; 52K decode **`3.1 → 1.4 s` server**; `104K` decode **`1.8 → 1.6 s`**; `104K` free VRAM **`264 → 632 MiB`** |
 | **Async cache, KV promotion & chunk tuning** | `v31` | Background `DiskWriter` checkpoint saves on a dedicated stream, host-KV promotion after freeing chunk scratch, chunk sweep (kept `3072`), adaptive-draft switch + `accepted/drafted` log, 2 s SSE keepalive | 52K prefill **`79.9 → 79.6 s` (`651.1 → 653.8 tok/s`)**; 52K decode wall **`2.52 → 1.74 s`**; `200K` prefill **`248.8 → 239.4 s`**; `200K` decode **`5.0 → 3.0 s` server** (`12.5 → 20.5 tok/s` wall); 104K decode wall **`1.676 → 1.338 s`** |
+| **Preemptible prefills & promotion log** | `v32` | Pause a long prefill at a chunk boundary for waiting requests (`App.queued`, `paused` job, fresh-before-waiting loop), `save_live_checkpoint()` zero-copy pause checkpoint, promotion remainder log, decode profile analysis | Short side request during 52K prefill: **`1.637 s` wall / `0.4 s` server** (would wait ~`69 s`); paused 52K job resumed at `6,157` cached tokens and finished in `78.49 s`; repeat **`0.366 s`** |
 
 See [docs/human/README.md](docs/human/README.md) for every individual version note (`v1`–`v30`).
 
@@ -288,12 +290,15 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 | 104K-context 64-tok decode (v31) | `1.3 s` server (`1.338 s` wall, `104,024` hit) | ~`47.8 tok/s` wall |
 | 200K prefill (`101,389` hit, `98,635` new, v31) | `239.4 s` | `412.0 tok/s` new (`835.6` total) |
 | 200K-context 64-tok decode (v31) | `3.0 s` server (`3.120 s` wall, `200,024` hit) | ~`20.5 tok/s` wall |
+| `200K` promotion (v32) | `promoted 1206 KV pages` (`0` host pages left); decode `2.990 s` wall / `2.9 s` server | prefill `245.6 s` (`401.6 tok/s` new), `21.4 tok/s` wall |
+| Preemption: short side request during 52K cold prefill (v32) | `1.637 s` wall (`0.4 s` server, answer `391`) | long job paused at `6,157`, resumed `cache hit 6157`, total `78.49 s`; repeat `0.366 s` |
 | 100,524 tokens cold (v28 baseline) | `338.94 s` | `296.6 tok/s` |
 
-- `104K` context finishes with FP8 KV in VRAM (`632 MiB` free at end, vs `264 MiB` in v29); `200K` leaves `207 MiB` free and spills the tail KV pages to pinned host, then v31 promotes `1,360` page pairs (~35K tokens) back to VRAM after freeing chunk scratch.
+- `104K` context finishes with FP8 KV in VRAM (`632 MiB` free at end, vs `264 MiB` in v29); `200K` spills the tail KV pages to pinned host during prefill, then after freeing chunk scratch v32 promotion returns them all (`0` host pages left, `150 MiB` free at end).
 - `check_model ours gpu`: `82.8%` top-1 match (93 positions), `0.1688` mean KL (FP8 KV trades a little top-1 for 2× context headroom).
 - Pi E2E (`LOCAL_V30_OK`, exit `0`): `9.17 s` wall / `2.2 s` server (`22,301`-token static prefix hit, `32/52` drafts) then `6.89 s` wall / `1.2 s` server (`22,317/22,321` cached, `21/42` drafts, `25` tokens); `static-prefix.ckpt` (`22,301`) and `session-kv.ckpt` (`22,321`) reused.
 - Adaptive DFlash on a 220-token coding prompt: adaptive `12.86–13.13 ms/tok` (`177/256` drafts accepted) vs fixed-7 `14.59 ms/tok` (`180/301`).
+- Decode profile (`149` tokens, `8.10 ms/tok`): `experts` `56.3%` of wall (`54.3 GB/s` total — latency/occupancy bound), host-side per-round work `~11.7%`, `mixes` `8.1%`, `delta` `8.0%`, `draft` `6.7%`; pinned-expert PCIe `6.8 GB` across 19 rounds (~`10%` of decode time).
 
 ## Repository layout
 
@@ -306,8 +311,8 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 | `src/gpu/tests.rs` | GPU kernel and model parity tests (split from `mod.rs` in v30) |
 | `src/answer.rs` | Sampling, decoding, `RadixCache`, prefix cache ring/session checkpoints |
 | `src/bin/serve.rs` | OpenAI-compatible HTTP server |
-| `docs/human/` | Thai user notes per version (`v31.md` latest, `README.md` changelog) |
-| `docs/agent/` | English technical notes, memory, architecture (`v31.md` latest) |
+| `docs/human/` | Thai user notes per version (`v32.md` latest, `README.md` changelog) |
+| `docs/agent/` | English technical notes, memory, architecture (`v32.md` latest) |
 | `PLAN.md` | Historical learning plan from 2026-12-10 (see `README.md` for current state) |
 | `scripts/`, `bench/`, `answer-key/` | Speed checks, benchmarks, reference tools |
 
@@ -325,13 +330,15 @@ cargo oxide test --arch sm_120a -- feed_chunk_and_prefix_checkpoint_match_cold_r
 ## Limits
 
 - All 10,240 experts cannot fit in 16 GB VRAM at 4-bit (`~17.3 GB` experts alone); current placement is `5,234` VRAM / `5,006` pinned RAM.
-- FP8 KV (`1024` pages/layer = `262,144` tokens max) holds roughly `~150K–170K` tokens in VRAM alongside current scratch; beyond that pages fall back to pinned host RAM during prefill, and v31 promotes them back to VRAM after the chunk scratch is freed (at 200K: `1,360` page pairs, ~35K tokens).
+- FP8 KV (`1024` pages/layer = `262,144` tokens max) holds roughly `~150K–170K` tokens in VRAM alongside current scratch; beyond that pages fall back to pinned host RAM during prefill, and after the chunk scratch is freed v31/v32 promotion returns every page to VRAM (at 200K: `1,206` page pairs, `0` left) — 4-bit KV is not needed for 200K.
 - FP8 KV reduces top-1 parity slightly (`check_model`: `84.9% → 82.8%`, mean KL `0.1962 → 0.1688`); FP16 KV remains available when captures are off (tiny models).
 - Prefix cache files changed to `LLMCKPT2`; v29 `LLMCKPT1` `static-prefix.ckpt` / `session-kv.ckpt` are skipped and rebuilt on first run.
 - RadixCache sharing is in-memory (`Arc<PagePair>`); loading a disk checkpoint still reads its page bytes into new pages.
 
 ## Documentation
 
+- [docs/human/v32.md](docs/human/v32.md) — Thai summary of v32 work and benchmarks
+- [docs/agent/v32.md](docs/agent/v32.md) — English technical details (v32)
 - [docs/human/v31.md](docs/human/v31.md) — Thai summary of v31 work and benchmarks
 - [docs/agent/v31.md](docs/agent/v31.md) — English technical details (v31)
 - [docs/human/v30.md](docs/human/v30.md) — Thai summary of v30 work and benchmarks

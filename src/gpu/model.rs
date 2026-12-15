@@ -1040,6 +1040,10 @@ impl GpuModel {
                 .synchronize()
                 .expect("sync before releasing chunk scratch");
             state.chunk = None;
+            self.gpu
+                .stream
+                .synchronize()
+                .expect("sync after releasing chunk scratch");
         }
         let mut promoted = 0usize;
         for cache in state.kept.attention.values_mut() {
@@ -1050,7 +1054,15 @@ impl GpuModel {
                 .stream
                 .synchronize()
                 .expect("sync after promoting KV pages");
-            eprintln!("promoted {promoted} KV pages from pinned host to VRAM");
+            let left: usize = state
+                .kept
+                .attention
+                .values()
+                .map(|cache| cache.host_pages())
+                .sum();
+            eprintln!(
+                "promoted {promoted} KV pages from pinned host to VRAM ({left} host pages left)"
+            );
         }
         promoted
     }

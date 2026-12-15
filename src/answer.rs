@@ -254,6 +254,14 @@ impl<'a> GpuEngine<'a> {
         self.model.checkpoint_stream()
     }
 
+    /// Save the live state after a prefill was paused so a later resume can restore it.
+    pub fn save_live_checkpoint(&mut self) {
+        let ckpt = self.model.checkpoint(&self.state, true);
+        if !ckpt.tokens.is_empty() {
+            self.push_kv_ring_checkpoint(ckpt);
+        }
+    }
+
     pub fn static_checkpoint(&self) -> Option<&PrefixCheckpoint> {
         self.static_ckpt.as_ref()
     }
