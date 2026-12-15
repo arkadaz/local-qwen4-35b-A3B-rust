@@ -1,7 +1,7 @@
 use super::dense::Quantized;
 use super::dflash::{Dflash, DflashConfig, DflashFiles, PREDECESSOR, SUCCESSOR};
 use super::expert_use::{ExpertUse, read_use};
-use super::kv::{DflashCache, PagedAttentionLayer};
+use super::kv::{DflashCache, KvFormat, PagePair, PagedAttentionLayer};
 use super::selector;
 use super::tiles::tiles_fit;
 use super::timer::{Part, Timings};
@@ -9,9 +9,9 @@ use super::{
     ATTN_SPLIT_STRIDE, ATTN_SPLITS, BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CHUNK_COLUMNS,
     CONV_STAGES, DELTA_COMMIT, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_PREFIX,
     ExpertChunkWork, ExpertWork, F32_BYTES, Gpu, MAX_GQA_GROUP, MAX_HEAD_DIM, MIB, MTP_PREFIX,
-    PREFILL_ATTN_MIN_COLS, PREFILL_ATTN_THREADS, PREFILL_CHUNK, PREFILL_Q_COLS, PickHomes,
-    Placement, PlacementOptions, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER, STATE_SLICE, TokenGraph,
-    launch_blocks,
+    PREFILL_ATTN_MIN_COLS, PREFILL_ATTN_THREADS, PREFILL_CHUNK, PREFILL_Q_COLS,
+    PREFILL8_ATTN_THREADS, PREFILL8_Q_COLS, PickHomes, Placement, PlacementOptions, ROUND_WIDTH,
+    SPARE_SLOTS_PER_LAYER, STATE_SLICE, TokenGraph, launch_blocks,
 };
 use crate::cpu::check::top_index;
 use crate::cpu::config::{Config, LayerKind};
@@ -25,6 +25,7 @@ use cuda_core::memory::{memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async}
 use cuda_core::{DeviceBuffer, DeviceCopy, LaunchConfig, PinnedHostBuffer, Stream};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 const NO_DILATION: u32 = 1;
 const DENSE_INPUT_VALUES: usize = 8192 * CHUNK_COLUMNS;
@@ -167,17 +168,26 @@ struct ChunkScratch {
     micro: Vec<ChunkMicro>,
     tail_micro: Option<ChunkMicro>,
     full_graph: Option<TokenGraph>,
+    dflash_graph: Option<TokenGraph>,
 }
 
-type LayerKvPages = (usize, Vec<(Vec<u16>, Vec<u16>)>);
+pub type SharedKvLayer = (usize, Vec<Option<Arc<PagePair>>>);
+pub type BytesKvLayer = (usize, Vec<(Vec<u8>, Vec<u8>)>);
 
+#[derive(Clone)]
+pub enum KvSnapshot {
+    Shared(Vec<SharedKvLayer>),
+    Bytes(Vec<BytesKvLayer>),
+}
+
+#[derive(Clone)]
 pub struct PrefixCheckpoint {
     pub tokens: Vec<u32>,
     delta_mem: Vec<(usize, Vec<f32>)>,
     delta_hist: Vec<(usize, Vec<f32>)>,
     ple: Vec<(usize, Vec<u32>, Vec<f32>)>,
     dflash_kv: Vec<(Vec<f32>, Vec<f32>)>,
-    kv_snapshot: Option<Vec<LayerKvPages>>,
+    kv_snapshot: Option<KvSnapshot>,
 }
 
 impl PrefixCheckpoint {
@@ -187,12 +197,24 @@ impl PrefixCheckpoint {
 
     pub fn kv_bytes(&self) -> usize {
         match &self.kv_snapshot {
-            Some(layers) => layers
+            Some(KvSnapshot::Shared(layers)) => layers
+                .iter()
+                .flat_map(|(_, pages)| pages.iter().flatten())
+                .map(|pair| pair.keys.byte_len() + pair.values.byte_len())
+                .sum(),
+            Some(KvSnapshot::Bytes(layers)) => layers
                 .iter()
                 .flat_map(|(_, pages)| pages.iter())
-                .map(|(k, v)| (k.len() + v.len()) * std::mem::size_of::<u16>())
+                .map(|(k, v)| k.len() + v.len())
                 .sum(),
             None => 0,
+        }
+    }
+
+    pub fn kv_shared_layers(&self) -> Option<&[SharedKvLayer]> {
+        match &self.kv_snapshot {
+            Some(KvSnapshot::Shared(layers)) => Some(layers),
+            _ => None,
         }
     }
 
@@ -204,20 +226,22 @@ impl PrefixCheckpoint {
             delta_hist: Vec::new(),
             ple: Vec::new(),
             dflash_kv: Vec::new(),
-            kv_snapshot: with_kv.then(Vec::new),
+            kv_snapshot: with_kv.then(|| KvSnapshot::Bytes(Vec::new())),
         }
     }
 
     #[cfg(test)]
     pub fn dummy_with_kv_bytes_for_test(tokens: Vec<u32>, kv_bytes: usize) -> Self {
-        let u16s = kv_bytes.div_ceil(std::mem::size_of::<u16>());
         Self {
             tokens,
             delta_mem: Vec::new(),
             delta_hist: Vec::new(),
             ple: Vec::new(),
             dflash_kv: Vec::new(),
-            kv_snapshot: Some(vec![(0, vec![(vec![0u16; u16s], Vec::new())])]),
+            kv_snapshot: Some(KvSnapshot::Bytes(vec![(
+                0,
+                vec![(vec![0u8; kv_bytes], Vec::new())],
+            )])),
         }
     }
 
@@ -229,7 +253,7 @@ impl PrefixCheckpoint {
         let tmp = path.with_extension("ckpt.tmp");
         let file = std::fs::File::create(&tmp).map_err(|e| format!("create {tmp:?}: {e}"))?;
         let mut w = std::io::BufWriter::with_capacity(4 << 20, file);
-        w.write_all(b"LLMCKPT1")
+        w.write_all(b"LLMCKPT2")
             .map_err(|e| format!("write magic: {e}"))?;
         write_str(&mut w, tag)?;
         write_u32_slice(&mut w, &self.tokens)?;
@@ -255,7 +279,30 @@ impl PrefixCheckpoint {
             write_f32_slice(&mut w, values)?;
         }
         match &self.kv_snapshot {
-            Some(layers) => {
+            Some(KvSnapshot::Shared(layers)) => {
+                w.write_all(&[1u8])
+                    .map_err(|e| format!("write kv flag: {e}"))?;
+                write_usize(&mut w, layers.len())?;
+                for (layer, pages) in layers {
+                    write_usize(&mut w, *layer)?;
+                    write_usize(&mut w, pages.len())?;
+                    for page in pages {
+                        match page {
+                            Some(pair) => {
+                                let kb = pair.keys.read_all_sync();
+                                let vb = pair.values.read_all_sync();
+                                write_u8_slice(&mut w, &kb)?;
+                                write_u8_slice(&mut w, &vb)?;
+                            }
+                            None => {
+                                write_u8_slice(&mut w, &[])?;
+                                write_u8_slice(&mut w, &[])?;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(KvSnapshot::Bytes(layers)) => {
                 w.write_all(&[1u8])
                     .map_err(|e| format!("write kv flag: {e}"))?;
                 write_usize(&mut w, layers.len())?;
@@ -263,8 +310,8 @@ impl PrefixCheckpoint {
                     write_usize(&mut w, *layer)?;
                     write_usize(&mut w, pages.len())?;
                     for (k, v) in pages {
-                        write_u16_slice(&mut w, k)?;
-                        write_u16_slice(&mut w, v)?;
+                        write_u8_slice(&mut w, k)?;
+                        write_u8_slice(&mut w, v)?;
                     }
                 }
             }
@@ -284,8 +331,8 @@ impl PrefixCheckpoint {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)
             .map_err(|e| format!("read magic: {e}"))?;
-        if &magic != b"LLMCKPT1" {
-            return Err("prefix cache magic mismatch".to_string());
+        if &magic != b"LLMCKPT2" {
+            return Err("prefix cache version mismatch".to_string());
         }
         let tag = read_str(&mut r)?;
         if tag != expected_tag {
@@ -327,11 +374,11 @@ impl PrefixCheckpoint {
                 let n_pages = read_usize(&mut r)?;
                 let mut pages = Vec::with_capacity(n_pages);
                 for _ in 0..n_pages {
-                    pages.push((read_u16_vec(&mut r)?, read_u16_vec(&mut r)?));
+                    pages.push((read_u8_vec(&mut r)?, read_u8_vec(&mut r)?));
                 }
                 layers.push((layer, pages));
             }
-            Some(layers)
+            Some(KvSnapshot::Bytes(layers))
         } else {
             None
         };
@@ -371,27 +418,17 @@ fn read_str(r: &mut impl std::io::Read) -> Result<String, String> {
     String::from_utf8(b).map_err(|e| format!("utf8 str: {e}"))
 }
 
-fn write_u16_slice(w: &mut impl std::io::Write, s: &[u16]) -> Result<(), String> {
+fn write_u8_slice(w: &mut impl std::io::Write, s: &[u8]) -> Result<(), String> {
     write_usize(w, s.len())?;
-    let mut buf = Vec::with_capacity(s.len() * 2);
-    for &v in s {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    w.write_all(&buf).map_err(|e| format!("write u16s: {e}"))
+    w.write_all(s).map_err(|e| format!("write u8s: {e}"))
 }
 
-fn read_u16_vec(r: &mut impl std::io::Read) -> Result<Vec<u16>, String> {
+fn read_u8_vec(r: &mut impl std::io::Read) -> Result<Vec<u8>, String> {
     let len = read_usize(r)?;
-    let mut buf = vec![0u8; len * 2];
+    let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)
-        .map_err(|e| format!("read u16s: {e}"))?;
-    Ok(buf
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .copied()
-        .map(u16::from_le_bytes)
-        .collect())
+        .map_err(|e| format!("read u8s: {e}"))?;
+    Ok(buf)
 }
 
 fn write_u32_slice(w: &mut impl std::io::Write, s: &[u32]) -> Result<(), String> {
@@ -606,7 +643,6 @@ struct DeltaNetScratch {
 struct AttentionScratch {
     positions: DeviceBuffer<u32>,
     query_gate: DeviceBuffer<f32>,
-    query_raw: DeviceBuffer<f32>,
     gate: DeviceBuffer<f32>,
     query_normed: DeviceBuffer<f32>,
     query: DeviceBuffer<f32>,
@@ -872,9 +908,12 @@ impl GpuModel {
         let kv_snapshot = if save_kv && token_count > 0 {
             let mut layers = Vec::with_capacity(state.kept.attention.len());
             for (&layer, cache) in &state.kept.attention {
-                layers.push((layer, cache.snapshot_up_to(&self.gpu.stream, token_count)));
+                layers.push((
+                    layer,
+                    cache.snapshot_shared_up_to(&self.gpu.stream, token_count),
+                ));
             }
-            Some(layers)
+            Some(KvSnapshot::Shared(layers))
         } else {
             None
         };
@@ -935,10 +974,17 @@ impl GpuModel {
         }
         if restore_kv {
             match &ckpt.kv_snapshot {
-                Some(layers) => {
+                Some(KvSnapshot::Shared(layers)) => {
+                    for (layer, shared) in layers {
+                        if let Some(cache) = state.kept.attention.get_mut(layer) {
+                            cache.restore_shared_pages(&self.gpu.stream, shared);
+                        }
+                    }
+                }
+                Some(KvSnapshot::Bytes(layers)) => {
                     for (layer, saved) in layers {
                         if let Some(cache) = state.kept.attention.get_mut(layer) {
-                            cache.restore_pages(&self.gpu.stream, saved);
+                            cache.restore_bytes_pages(&self.gpu.stream, saved);
                         }
                     }
                 }
@@ -1324,8 +1370,28 @@ impl GpuModel {
         }
     }
 
+    fn kv_format(&self) -> KvFormat {
+        let head_dim = self.config.head_dim;
+        let kv_width = key_value_width(&self.config);
+        let heads_per_kv = self.config.num_attention_heads / self.config.num_key_value_heads;
+        if self.captures
+            && head_dim == MAX_HEAD_DIM
+            && heads_per_kv <= MAX_GQA_GROUP
+            && kv_width.is_multiple_of(4)
+        {
+            KvFormat::Fp8
+        } else {
+            KvFormat::Fp16
+        }
+    }
+
     fn attention_layer(&self, width: usize) -> PagedAttentionLayer {
-        PagedAttentionLayer::new(&self.gpu.stream, width)
+        PagedAttentionLayer::with_format(
+            &self.gpu.stream,
+            width,
+            self.config.head_dim,
+            self.kv_format(),
+        )
     }
 
     fn ensure_kv_pages(&self, kept: &mut Kept, count: usize) {
@@ -1346,7 +1412,6 @@ impl GpuModel {
             positions: DeviceBuffer::<u32>::zeroed(&self.gpu.stream, columns)
                 .expect("allocate the positions on the GPU"),
             query_gate: self.zeroed(2 * query),
-            query_raw: self.zeroed(query),
             gate: self.zeroed(query),
             query_normed: self.zeroed(query),
             query: self.zeroed(query),
@@ -2249,13 +2314,7 @@ impl GpuModel {
             quantized,
             &mut scratch.query_gate,
         );
-        self.split_query_gate(scratch);
-        self.rms_norm(
-            &scratch.query_raw,
-            &attention_name(layer, "q_norm.weight"),
-            self.config.head_dim,
-            &mut scratch.query_normed,
-        );
+        self.split_query_gate_rms_norm(&attention_name(layer, "q_norm.weight"), scratch);
         let quantized = self.quantized_input(x, &mut scratch.quantized);
         self.gpu.multiply_read_pair(
             &attention_name(layer, "k_proj.weight"),
@@ -2301,13 +2360,23 @@ impl GpuModel {
         let position = self.column(&scratch.positions, index, columns);
         let query_normed = self.column(&scratch.query_normed, index, columns);
         let mut query = self.column(&scratch.query, index, columns);
-        self.rotary(&query_normed, &position, &mut query);
         let key_normed = self.column(&scratch.key_normed, index, columns);
         let mut key = self.column(&scratch.key, index, columns);
-        self.rotary(&key_normed, &position, &mut key);
+        self.rotary_qk_columns(
+            &query_normed,
+            &key_normed,
+            self.config.head_dim,
+            &position,
+            &mut query,
+            &mut key,
+        );
         let value = self.column(&scratch.value, index, columns);
-        self.kv_append_paged(&key, &position, &cache.keys_ptrs);
-        self.kv_append_paged(&value, &position, &cache.values_ptrs);
+        if cache.format() == KvFormat::Fp8 {
+            self.kv_append_paged_fp8_pair(&key, &value, &position, cache);
+        } else {
+            self.kv_append_paged(&key, &position, &cache.keys_ptrs);
+            self.kv_append_paged(&value, &position, &cache.values_ptrs);
+        }
         let mut core = self.column(&scratch.core, index, columns);
         let mut split = self.gpu.view_of(
             &scratch.split_work,
@@ -2319,22 +2388,20 @@ impl GpuModel {
 
     fn attention_columns(&self, cache: &mut PagedAttentionLayer, scratch: &mut AttentionScratch) {
         let head_dim = self.config.head_dim;
-        self.rotary_columns(
+        self.rotary_qk_columns(
             &scratch.query_normed,
-            &self.inv_freq,
+            &scratch.key_normed,
             head_dim,
             &scratch.positions,
             &mut scratch.query,
-        );
-        self.rotary_columns(
-            &scratch.key_normed,
-            &self.inv_freq,
-            head_dim,
-            &scratch.positions,
             &mut scratch.key,
         );
-        self.kv_append_paged_columns(&scratch.key, &scratch.positions, &cache.keys_ptrs);
-        self.kv_append_paged_columns(&scratch.value, &scratch.positions, &cache.values_ptrs);
+        if cache.format() == KvFormat::Fp8 {
+            self.kv_append_paged_fp8_pair(&scratch.key, &scratch.value, &scratch.positions, cache);
+        } else {
+            self.kv_append_paged_columns(&scratch.key, &scratch.positions, &cache.keys_ptrs);
+            self.kv_append_paged_columns(&scratch.value, &scratch.positions, &cache.values_ptrs);
+        }
         self.attend_paged_columns(
             &scratch.query,
             cache,
@@ -2345,27 +2412,47 @@ impl GpuModel {
         );
     }
 
-    fn split_query_gate(&self, scratch: &mut AttentionScratch) {
+    fn split_query_gate_rms_norm(&self, weight_name: &str, scratch: &mut AttentionScratch) {
+        let weight = &self.small[weight_name];
+        let total_heads = scratch.query_normed.len() / self.config.head_dim;
         unsafe {
-            self.gpu.module.split_query_gate(
+            self.gpu.module.split_query_gate_rms_norm(
                 &self.gpu.stream,
-                LaunchConfig::for_num_elems(scratch.query_raw.len() as u32),
+                launch_blocks(total_heads, 32),
                 &scratch.query_gate,
-                self.config.head_dim as u32,
-                &mut scratch.query_raw,
+                weight,
+                self.config.rms_norm_eps,
+                &mut scratch.query_normed,
                 &mut scratch.gate,
             )
         }
-        .expect("launch split_query_gate");
+        .expect("launch split_query_gate_rms_norm");
     }
 
-    fn rotary(
+    fn rotary_qk_columns(
         &self,
-        values: &DeviceBuffer<f32>,
-        position: &DeviceBuffer<u32>,
-        out: &mut DeviceBuffer<f32>,
+        q_in: &DeviceBuffer<f32>,
+        k_in: &DeviceBuffer<f32>,
+        head_dim: usize,
+        positions: &DeviceBuffer<u32>,
+        q_out: &mut DeviceBuffer<f32>,
+        k_out: &mut DeviceBuffer<f32>,
     ) {
-        self.rotary_with(values, &self.inv_freq, self.config.head_dim, position, out);
+        let total = (q_out.len() + k_out.len()) as u32;
+        unsafe {
+            self.gpu.module.rotary_qk_columns(
+                &self.gpu.stream,
+                LaunchConfig::for_num_elems(total),
+                q_in,
+                k_in,
+                &self.inv_freq,
+                positions,
+                head_dim as u32,
+                q_out,
+                k_out,
+            )
+        }
+        .expect("launch rotary_qk_columns");
     }
 
     fn rotary_with(
@@ -2408,6 +2495,30 @@ impl GpuModel {
         .expect("launch kv_append_paged");
     }
 
+    fn kv_append_paged_fp8_pair(
+        &self,
+        keys: &DeviceBuffer<f32>,
+        values: &DeviceBuffer<f32>,
+        positions: &DeviceBuffer<u32>,
+        cache: &PagedAttentionLayer,
+    ) {
+        let kv_heads = self.config.num_key_value_heads;
+        let blocks = positions.len() * kv_heads * 2;
+        unsafe {
+            self.gpu.module.kv_append_paged_fp8_columns(
+                &self.gpu.stream,
+                launch_blocks(blocks, 32),
+                keys,
+                values,
+                positions,
+                &cache.keys_ptrs,
+                &cache.values_ptrs,
+                self.config.head_dim as u32,
+            )
+        }
+        .expect("launch kv_append_paged_fp8_columns");
+    }
+
     fn kv_append_paged_columns(
         &self,
         src: &DeviceBuffer<f32>,
@@ -2444,7 +2555,40 @@ impl GpuModel {
             return false;
         }
         let use_prefill = columns >= PREFILL_ATTN_MIN_COLS;
-        if use_prefill {
+        if cache.format() == KvFormat::Fp8 {
+            if use_prefill {
+                unsafe {
+                    self.gpu.module.attend_paged_gqa_prefill_split_fp8(
+                        &self.gpu.stream,
+                        launch_blocks(
+                            columns.div_ceil(PREFILL8_Q_COLS) * kv_heads * ATTN_SPLITS,
+                            PREFILL8_ATTN_THREADS,
+                        ),
+                        query,
+                        &cache.keys_ptrs,
+                        &cache.values_ptrs,
+                        kv_width as u32,
+                        positions,
+                        split_work,
+                    )
+                }
+                .expect("launch attend_paged_gqa_prefill_split_fp8");
+            } else {
+                unsafe {
+                    self.gpu.module.attend_paged_gqa_split_fp8(
+                        &self.gpu.stream,
+                        launch_blocks(columns * kv_heads * ATTN_SPLITS, head_dim),
+                        query,
+                        &cache.keys_ptrs,
+                        &cache.values_ptrs,
+                        kv_width as u32,
+                        positions,
+                        split_work,
+                    )
+                }
+                .expect("launch attend_paged_gqa_split_fp8");
+            }
+        } else if use_prefill {
             unsafe {
                 self.gpu.module.attend_paged_gqa_prefill_split(
                     &self.gpu.stream,
@@ -3699,24 +3843,37 @@ impl GpuModel {
             pos_cursor += w_m;
             tok_off += w_m;
         }
-        if tokens.len() == PREFILL_CHUNK && !run_dflash && !profile {
-            if chunk.full_graph.is_none() {
+        if tokens.len() == PREFILL_CHUNK && !profile {
+            let need_capture = if run_dflash {
+                chunk.dflash_graph.is_none()
+            } else {
+                chunk.full_graph.is_none()
+            };
+            if need_capture {
                 let capture = self.gpu.begin_capture();
                 self.run_chunk_layers(
                     state,
                     &mut chunk,
                     &mut round_tail,
                     tokens.len(),
-                    false,
+                    run_dflash,
                     false,
                 );
-                chunk.full_graph = Some(
-                    self.gpu
-                        .end_capture(capture)
-                        .expect("capture chunk prefill graph"),
-                );
+                let captured = self
+                    .gpu
+                    .end_capture(capture)
+                    .expect("capture chunk prefill graph");
+                if run_dflash {
+                    chunk.dflash_graph = Some(captured);
+                } else {
+                    chunk.full_graph = Some(captured);
+                }
             }
-            let graph = chunk.full_graph.as_ref().expect("chunk prefill graph");
+            let graph = if run_dflash {
+                chunk.dflash_graph.as_ref().expect("dflash chunk graph")
+            } else {
+                chunk.full_graph.as_ref().expect("chunk prefill graph")
+            };
             self.gpu.launch_graph(graph);
         } else {
             self.run_chunk_layers(
@@ -3793,6 +3950,7 @@ impl GpuModel {
             micro,
             tail_micro: None,
             full_graph: None,
+            dflash_graph: None,
         }
     }
 
@@ -4384,7 +4542,7 @@ impl GpuModel {
             .expect("capture the block's graph")
     }
 
-    fn pick_block(&self, drafter: &Dflash, token: u32, block: &Block) -> Vec<u32> {
+    fn pick_block(&self, drafter: &Dflash, token: u32, block: &Block, adaptive: bool) -> Vec<u32> {
         let (logits, projected) = self.gpu.host_time(Part::Copy, || {
             let logits = block
                 .logits
@@ -4407,18 +4565,35 @@ impl GpuModel {
             .bytes(SUCCESSOR)
             .expect("the drafter holds its successor codebook");
         self.gpu.host_time(Part::Select, || {
-            selector::select(
-                token,
-                &scores,
-                &ranks,
-                drafter.config.top_k,
-                predecessor,
-                successor,
-            )
+            if adaptive {
+                selector::select_adaptive(
+                    token,
+                    &scores,
+                    &ranks,
+                    drafter.config.top_k,
+                    predecessor,
+                    successor,
+                )
+            } else {
+                selector::select(
+                    token,
+                    &scores,
+                    &ranks,
+                    drafter.config.top_k,
+                    predecessor,
+                    successor,
+                )
+            }
         })
     }
 
-    fn draft_block_with(&self, state: &mut GpuState, token: u32, capture: bool) -> Vec<u32> {
+    fn draft_block_with(
+        &self,
+        state: &mut GpuState,
+        token: u32,
+        capture: bool,
+        adaptive: bool,
+    ) -> Vec<u32> {
         let drafter = self
             .dflash
             .as_ref()
@@ -4441,16 +4616,20 @@ impl GpuModel {
             self.run_block(drafter, kept, block);
         }
         self.gpu.stream.synchronize().expect("wait for the GPU");
-        self.pick_block(drafter, token, block)
+        self.pick_block(drafter, token, block, adaptive)
     }
 
     pub fn draft_block(&self, state: &mut GpuState, token: u32) -> Vec<u32> {
-        self.draft_block_with(state, token, true)
+        self.draft_block_with(state, token, true, false)
+    }
+
+    pub fn draft_block_adaptive(&self, state: &mut GpuState, token: u32) -> Vec<u32> {
+        self.draft_block_with(state, token, true, true)
     }
 
     #[cfg(test)]
     fn draft_block_eager(&self, state: &mut GpuState, token: u32) -> Vec<u32> {
-        self.draft_block_with(state, token, false)
+        self.draft_block_with(state, token, false, false)
     }
 
     pub fn feed_fed(
@@ -4461,6 +4640,7 @@ impl GpuModel {
     ) -> Vec<Vec<f32>> {
         check_round_limit(state.kept.position, 1);
         self.settle(state);
+        self.ensure_kv_pages(&mut state.kept, 1);
         self.stage_round(&mut state.kept, &mut state.round, &[token]);
         self.upload_inputs(&mut state.round);
         let mut after_each_layer = Vec::new();
@@ -5881,13 +6061,27 @@ mod tests {
         for limit in [7, 3, 1] {
             let mut engine = GpuEngine::with_drafts(&model, limit);
             let mut second = model.new_state();
+            let mut third = model.new_state();
             for token in &tokens[..5] {
                 engine.feed(*token);
                 model.feed(&mut second, *token);
+                model.feed(&mut third, *token);
             }
             let guesses = engine.draft(tokens[5]);
             let block = model.draft_block(&mut second, tokens[5]);
-            assert_eq!(guesses, block[..limit], "the first guesses of the block");
+            let adaptive = model.draft_block_adaptive(&mut third, tokens[5]);
+            let want_len = limit.min(adaptive.len());
+            assert!(guesses.len() <= limit && !guesses.is_empty());
+            assert_eq!(
+                guesses,
+                block[..guesses.len()],
+                "the guesses match the block prefix"
+            );
+            assert_eq!(
+                guesses,
+                adaptive[..want_len],
+                "the adaptive guesses up to limit"
+            );
             assert_eq!(engine.draft_width(), 7, "the DFlash block is 7 wide");
         }
         assert_eq!(GpuEngine::new(&model).draft_width(), 7);
@@ -8323,5 +8517,214 @@ mod tests {
             );
         }
         assert!(max_diff < 1e-2);
+    }
+
+    #[test]
+    fn fp8_kv_prefill_and_decode_match_fp16_gqa() {
+        let gpu = crate::gpu::Gpu::start().expect("start GPU");
+        let head_dim = 256usize;
+        let kv_heads = 2usize;
+        let q_heads = 16usize;
+        let kv_width = kv_heads * head_dim;
+        let q_width = q_heads * head_dim;
+        let kv_len = 540usize;
+        let cols = 35usize;
+
+        let mut kv16 = super::PagedAttentionLayer::new(&gpu.stream, kv_width);
+        let mut kv8 = super::PagedAttentionLayer::with_format(
+            &gpu.stream,
+            kv_width,
+            head_dim,
+            super::KvFormat::Fp8,
+        );
+        let all_pos: Vec<u32> = (0..kv_len as u32)
+            .filter(|&t| !(256..512).contains(&t))
+            .collect();
+        kv16.ensure_positions(&gpu.stream, &all_pos);
+        kv8.ensure_positions(&gpu.stream, &all_pos);
+
+        let mut host_k = Vec::with_capacity(all_pos.len() * kv_width);
+        let mut host_v = Vec::with_capacity(all_pos.len() * kv_width);
+        for &t_u32 in &all_pos {
+            let t = t_u32 as usize;
+            for i in 0..kv_width {
+                host_k.push((((t * 17 + i * 31) % 211) as f32 - 105.0) * 0.015);
+                host_v.push((((t * 29 + i * 13) % 193) as f32 - 96.0) * 0.015);
+            }
+        }
+        let k_dev = DeviceBuffer::from_host(&gpu.stream, &host_k).expect("upload k");
+        let v_dev = DeviceBuffer::from_host(&gpu.stream, &host_v).expect("upload v");
+        let all_pos_dev = DeviceBuffer::from_host(&gpu.stream, &all_pos).expect("upload all pos");
+        unsafe {
+            gpu.module
+                .kv_append_paged_columns(
+                    &gpu.stream,
+                    cuda_core::LaunchConfig::for_num_elems(host_k.len() as u32),
+                    &k_dev,
+                    &all_pos_dev,
+                    &kv16.keys_ptrs,
+                )
+                .expect("append kv16 k");
+            gpu.module
+                .kv_append_paged_columns(
+                    &gpu.stream,
+                    cuda_core::LaunchConfig::for_num_elems(host_v.len() as u32),
+                    &v_dev,
+                    &all_pos_dev,
+                    &kv16.values_ptrs,
+                )
+                .expect("append kv16 v");
+            gpu.module
+                .kv_append_paged_fp8_columns(
+                    &gpu.stream,
+                    crate::gpu::launch_blocks(all_pos.len() * kv_heads * 2, 32),
+                    &k_dev,
+                    &v_dev,
+                    &all_pos_dev,
+                    &kv8.keys_ptrs,
+                    &kv8.values_ptrs,
+                    head_dim as u32,
+                )
+                .expect("append kv8 pair");
+        }
+
+        let mut host_q = vec![0.0f32; cols * q_width];
+        for c in 0..cols {
+            for i in 0..q_width {
+                host_q[c * q_width + i] = (((c * 23 + i * 11) % 197) as f32 - 98.0) * 0.02;
+            }
+        }
+        let positions: Vec<u32> = (0..cols).map(|c| (kv_len - cols + c) as u32).collect();
+        let q_dev = DeviceBuffer::from_host(&gpu.stream, &host_q).expect("upload q");
+        let pos_dev = DeviceBuffer::from_host(&gpu.stream, &positions).expect("upload q pos");
+
+        let mut split_16 = DeviceBuffer::<f32>::zeroed(
+            &gpu.stream,
+            cols * q_heads * super::ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+        )
+        .expect("split_16");
+        let mut split_8d = DeviceBuffer::<f32>::zeroed(
+            &gpu.stream,
+            cols * q_heads * super::ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+        )
+        .expect("split_8d");
+        let mut split_8p = DeviceBuffer::<f32>::zeroed(
+            &gpu.stream,
+            cols * q_heads * super::ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+        )
+        .expect("split_8p");
+        let mut out_16 = DeviceBuffer::<f32>::zeroed(&gpu.stream, cols * q_width).expect("out_16");
+        let mut out_8d = DeviceBuffer::<f32>::zeroed(&gpu.stream, cols * q_width).expect("out_8d");
+        let mut out_8p = DeviceBuffer::<f32>::zeroed(&gpu.stream, cols * q_width).expect("out_8p");
+
+        unsafe {
+            gpu.module
+                .attend_paged_gqa_split(
+                    &gpu.stream,
+                    crate::gpu::launch_blocks(cols * kv_heads * super::ATTN_SPLITS, head_dim),
+                    &q_dev,
+                    &kv16.keys_ptrs,
+                    &kv16.values_ptrs,
+                    kv_width as u32,
+                    &pos_dev,
+                    &mut split_16,
+                )
+                .expect("fp16 ref");
+            gpu.module
+                .attend_paged_gqa_reduce(
+                    &gpu.stream,
+                    crate::gpu::launch_blocks(cols * q_heads, head_dim),
+                    &split_16,
+                    &mut out_16,
+                )
+                .expect("reduce 16");
+            gpu.module
+                .attend_paged_gqa_split_fp8(
+                    &gpu.stream,
+                    crate::gpu::launch_blocks(cols * kv_heads * super::ATTN_SPLITS, head_dim),
+                    &q_dev,
+                    &kv8.keys_ptrs,
+                    &kv8.values_ptrs,
+                    kv_width as u32,
+                    &pos_dev,
+                    &mut split_8d,
+                )
+                .expect("fp8 decode");
+            gpu.module
+                .attend_paged_gqa_reduce(
+                    &gpu.stream,
+                    crate::gpu::launch_blocks(cols * q_heads, head_dim),
+                    &split_8d,
+                    &mut out_8d,
+                )
+                .expect("reduce 8d");
+            gpu.module
+                .attend_paged_gqa_prefill_split_fp8(
+                    &gpu.stream,
+                    crate::gpu::launch_blocks(
+                        cols.div_ceil(super::PREFILL8_Q_COLS) * kv_heads * super::ATTN_SPLITS,
+                        super::PREFILL8_ATTN_THREADS,
+                    ),
+                    &q_dev,
+                    &kv8.keys_ptrs,
+                    &kv8.values_ptrs,
+                    kv_width as u32,
+                    &pos_dev,
+                    &mut split_8p,
+                )
+                .expect("fp8 prefill 8-col");
+            gpu.module
+                .attend_paged_gqa_reduce(
+                    &gpu.stream,
+                    crate::gpu::launch_blocks(cols * q_heads, head_dim),
+                    &split_8p,
+                    &mut out_8p,
+                )
+                .expect("reduce 8p");
+        }
+        let r16 = out_16.to_host_vec(&gpu.stream).expect("read out_16");
+        let r8d = out_8d.to_host_vec(&gpu.stream).expect("read out_8d");
+        let r8p = out_8p.to_host_vec(&gpu.stream).expect("read out_8p");
+        for (idx, ((&a, &b), &c)) in r16.iter().zip(r8d.iter()).zip(r8p.iter()).enumerate() {
+            let db = (a - b).abs();
+            let dc = (a - c).abs();
+            assert!(
+                db <= 3e-2 + 3e-2 * a.abs(),
+                "fp8 decode vs fp16 mismatch at {idx}: ref={a} fp8d={b} diff={db}"
+            );
+            assert!(
+                dc <= 3e-2 + 3e-2 * a.abs(),
+                "fp8 prefill vs fp16 mismatch at {idx}: ref={a} fp8p={c} diff={dc}"
+            );
+        }
+    }
+
+    #[test]
+    fn paged_kv_cow_share_keeps_shared_ancestor_pages_and_clones_modified_page() {
+        let gpu = crate::gpu::Gpu::start().expect("start GPU");
+        let width = 32usize;
+        let mut src =
+            super::PagedAttentionLayer::with_format(&gpu.stream, width, 16, super::KvFormat::Fp8);
+        let k0: Vec<f32> = (0..width).map(|i| (i as f32 + 1.0) * 0.25).collect();
+        let k300: Vec<f32> = (0..width).map(|i| (i as f32 + 2.0) * -0.5).collect();
+        src.write_keys_at_host(&gpu.stream, 0, &k0);
+        src.write_keys_at_host(&gpu.stream, 300, &k300);
+
+        let snap = src.snapshot_shared_up_to(&gpu.stream, 301);
+        let mut branch =
+            super::PagedAttentionLayer::with_format(&gpu.stream, width, 16, super::KvFormat::Fp8);
+        branch.restore_shared_pages(&gpu.stream, &snap);
+
+        // Mutating page 1 (pos 301) triggers CoW only on page 1, keeping page 0 untouched.
+        let k301_branch: Vec<f32> = vec![9.0; width];
+        branch.write_keys_at_host(&gpu.stream, 301, &k301_branch);
+        src.write_keys_at_host(&gpu.stream, 301, &vec![-3.0; width]);
+
+        let got_src_301 = src.read_keys_at(&gpu.stream, 301);
+        let got_branch_301 = branch.read_keys_at(&gpu.stream, 301);
+        assert!((got_src_301[0] - (-3.0)).abs() < 0.2);
+        assert!((got_branch_301[0] - 9.0).abs() < 0.2);
+        let got_branch_0 = branch.read_keys_at(&gpu.stream, 0);
+        assert!((got_branch_0[0] - 0.25).abs() < 0.05);
     }
 }

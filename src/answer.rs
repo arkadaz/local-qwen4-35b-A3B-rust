@@ -18,6 +18,8 @@ const MAX_SESSION_CHECKPOINTS: usize = 4;
 const MAX_SESSION_KV_BYTES: usize = 6usize << 30;
 const MAX_KV_CHECKPOINT_TOKENS: usize = 65_536;
 const MIN_STATIC_PREFIX_TOKENS: usize = 256;
+const MAX_RADIX_LEAVES: usize = 32;
+const RADIX_MIN_FREE_VRAM_BYTES: usize = 256 << 20;
 
 pub const OURS_DIR: &str = "/home/user/models/qwen4-ours";
 pub const DFLASH_DIR: &str = "/home/user/models/qwen4-dflash2";
@@ -108,6 +110,7 @@ pub struct GpuEngine<'a> {
     session_kv_ckpts: VecDeque<PrefixCheckpoint>,
     ring_ckpts: VecDeque<PrefixCheckpoint>,
     kv_ring_ckpts: VecDeque<PrefixCheckpoint>,
+    radix: RadixCache,
 }
 
 impl<'a> GpuEngine<'a> {
@@ -124,6 +127,7 @@ impl<'a> GpuEngine<'a> {
             session_kv_ckpts: VecDeque::new(),
             ring_ckpts: VecDeque::new(),
             kv_ring_ckpts: VecDeque::new(),
+            radix: RadixCache::new(),
         }
     }
 
@@ -149,6 +153,7 @@ impl<'a> GpuEngine<'a> {
     }
 
     fn push_kv_ring_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
+        self.radix.insert(ckpt.clone(), false);
         push_kv_ring_bounded(
             &mut self.kv_ring_ckpts,
             ckpt,
@@ -162,6 +167,7 @@ impl<'a> GpuEngine<'a> {
     }
 
     pub fn add_session_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
+        self.radix.insert(ckpt.clone(), false);
         push_session_lru(
             &mut self.session_kv_ckpts,
             ckpt,
@@ -236,6 +242,7 @@ impl<'a> GpuEngine<'a> {
     }
 
     pub fn set_static_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
+        self.radix.insert(ckpt.clone(), true);
         self.static_ckpt = Some(ckpt);
     }
 }
@@ -262,7 +269,7 @@ impl Engine for GpuEngine<'_> {
 
     fn draft(&mut self, id: u32) -> Vec<u32> {
         let mut guesses = match self.model.has_dflash() {
-            true => self.model.draft_block(&mut self.state, id),
+            true => self.model.draft_block_adaptive(&mut self.state, id),
             false => vec![self.model.draft(&mut self.state, id)],
         };
         guesses.truncate(self.drafts);
@@ -291,17 +298,39 @@ impl Engine for GpuEngine<'_> {
         let cached = if live_lcp == live.len() && live_lcp > 0 {
             live_lcp
         } else {
-            let candidates = [self.static_ckpt.as_ref()]
-                .into_iter()
-                .flatten()
-                .chain(self.session_kv_ckpts.iter())
-                .chain(self.ring_ckpts.iter())
-                .chain(self.kv_ring_ckpts.iter());
-            match pick_best_checkpoint(candidates, ids, live_lcp) {
+            let radix_hit = self
+                .radix
+                .longest_match(ids, live_lcp)
+                .map(|(ckpt, need_kv)| (ckpt.clone(), need_kv));
+            let ring_hit = {
+                let candidates = [self.static_ckpt.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .chain(self.session_kv_ckpts.iter())
+                    .chain(self.ring_ckpts.iter())
+                    .chain(self.kv_ring_ckpts.iter());
+                pick_best_checkpoint(candidates, ids, live_lcp)
+                    .map(|(ckpt, need_kv)| (ckpt.clone(), need_kv))
+            };
+            let best_hit = match (radix_hit, ring_hit) {
+                (Some((rc, r_kv)), Some((bc, b_kv))) => {
+                    if rc.tokens.len() > bc.tokens.len()
+                        || (rc.tokens.len() == bc.tokens.len() && !r_kv && b_kv)
+                    {
+                        Some((rc, r_kv))
+                    } else {
+                        Some((bc, b_kv))
+                    }
+                }
+                (Some(r), None) => Some(r),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            match best_hit {
                 Some((ckpt, need_kv)) => {
                     let tokens_len = ckpt.tokens.len();
                     self.model
-                        .restore_checkpoint(&mut self.state, ckpt, need_kv);
+                        .restore_checkpoint(&mut self.state, &ckpt, need_kv);
                     tokens_len
                 }
                 None => {
@@ -310,6 +339,7 @@ impl Engine for GpuEngine<'_> {
                 }
             }
         };
+        self.radix.evict_for_vram(RADIX_MIN_FREE_VRAM_BYTES);
         if !on(Progress::Read {
             done: cached,
             total: ids.len(),
@@ -323,7 +353,9 @@ impl Engine for GpuEngine<'_> {
                     return None;
                 }
                 if should_save_static(self.static_ckpt.as_ref(), &ids[..sp]) {
-                    self.static_ckpt = Some(self.model.checkpoint(&self.state, true));
+                    let ckpt = self.model.checkpoint(&self.state, true);
+                    self.radix.insert(ckpt.clone(), true);
+                    self.static_ckpt = Some(ckpt);
                 }
                 if !self.feed_range_chunked(ids, sp, total, total, true, true, on) {
                     return None;
@@ -434,6 +466,235 @@ fn push_session_lru(
         sessions.pop_front();
     }
     sessions.push_back(ckpt);
+}
+
+struct RadixNode {
+    edge: Vec<u32>,
+    ckpt: Option<PrefixCheckpoint>,
+    last_used: u64,
+    pinned: bool,
+    children: Vec<RadixNode>,
+}
+
+pub struct RadixCache {
+    root: RadixNode,
+    tick: u64,
+}
+
+impl RadixCache {
+    pub fn new() -> Self {
+        Self {
+            root: RadixNode {
+                edge: Vec::new(),
+                ckpt: None,
+                last_used: 0,
+                pinned: true,
+                children: Vec::new(),
+            },
+            tick: 0,
+        }
+    }
+
+    pub fn leaf_count(&self) -> usize {
+        fn count(node: &RadixNode) -> usize {
+            if node.children.is_empty() {
+                usize::from(node.ckpt.is_some())
+            } else {
+                node.children.iter().map(count).sum()
+            }
+        }
+        count(&self.root)
+    }
+
+    pub fn insert(&mut self, ckpt: PrefixCheckpoint, pinned: bool) {
+        if ckpt.tokens.is_empty() {
+            return;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        let tokens = ckpt.tokens.clone();
+        insert_into_node(&mut self.root, &tokens, ckpt, pinned, tick);
+        while self.leaf_count() > MAX_RADIX_LEAVES {
+            if !evict_lru_leaf(&mut self.root) {
+                break;
+            }
+        }
+    }
+
+    pub fn longest_match(
+        &mut self,
+        ids: &[u32],
+        live_lcp: usize,
+    ) -> Option<(&PrefixCheckpoint, bool)> {
+        if ids.is_empty() {
+            return None;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        let mut path = Vec::new();
+        let mut cursor = 0usize;
+        let mut best_depth: Option<(usize, bool)> = None;
+        let mut node = &mut self.root;
+        while cursor < ids.len() {
+            let next_tok = ids[cursor];
+            let Some(child_idx) = node
+                .children
+                .iter()
+                .position(|c| c.edge.first() == Some(&next_tok))
+            else {
+                break;
+            };
+            let child = &mut node.children[child_idx];
+            if !ids[cursor..].starts_with(&child.edge) {
+                break;
+            }
+            cursor += child.edge.len();
+            child.last_used = tick;
+            path.push(child_idx);
+            if let Some(ckpt) = &child.ckpt {
+                let len = ckpt.tokens.len();
+                let need_kv = live_lcp < len;
+                if len > 0 && len < ids.len() && (!need_kv || ckpt.has_kv()) {
+                    best_depth = Some((path.len(), need_kv));
+                }
+            }
+            node = child;
+        }
+        let (depth, need_kv) = best_depth?;
+        let mut cur = &self.root;
+        for &idx in &path[..depth] {
+            cur = &cur.children[idx];
+        }
+        cur.ckpt.as_ref().map(|c| (c, need_kv))
+    }
+
+    pub fn evict_for_vram(&mut self, min_free_vram_bytes: usize) {
+        while crate::gpu::kv::free_vram_bytes().is_some_and(|free| free < min_free_vram_bytes) {
+            if !evict_lru_leaf(&mut self.root) {
+                break;
+            }
+        }
+    }
+}
+
+impl Default for RadixCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn insert_into_node(
+    node: &mut RadixNode,
+    rem: &[u32],
+    ckpt: PrefixCheckpoint,
+    pinned: bool,
+    tick: u64,
+) {
+    if rem.is_empty() {
+        node.ckpt = Some(ckpt);
+        node.pinned |= pinned;
+        node.last_used = tick;
+        return;
+    }
+    let first = rem[0];
+    if let Some(pos) = node
+        .children
+        .iter()
+        .position(|c| c.edge.first() == Some(&first))
+    {
+        let child = &mut node.children[pos];
+        let lcp = common_prefix_len(&child.edge, rem);
+        if lcp == child.edge.len() {
+            child.last_used = tick;
+            insert_into_node(child, &rem[lcp..], ckpt, pinned, tick);
+            return;
+        }
+        let old_child = node.children.remove(pos);
+        let shared_edge = old_child.edge[..lcp].to_vec();
+        let mut moved_old = old_child;
+        moved_old.edge = moved_old.edge[lcp..].to_vec();
+        let mut split = RadixNode {
+            edge: shared_edge,
+            ckpt: None,
+            last_used: tick,
+            pinned: false,
+            children: vec![moved_old],
+        };
+        if rem.len() == lcp {
+            split.ckpt = Some(ckpt);
+            split.pinned = pinned;
+        } else {
+            split.children.push(RadixNode {
+                edge: rem[lcp..].to_vec(),
+                ckpt: Some(ckpt),
+                last_used: tick,
+                pinned,
+                children: Vec::new(),
+            });
+        }
+        node.children.push(split);
+        return;
+    }
+    node.children.push(RadixNode {
+        edge: rem.to_vec(),
+        ckpt: Some(ckpt),
+        last_used: tick,
+        pinned,
+        children: Vec::new(),
+    });
+}
+
+fn evict_lru_leaf(root: &mut RadixNode) -> bool {
+    fn find_oldest(
+        node: &RadixNode,
+        depth: usize,
+        best: &mut Option<(u64, Vec<usize>)>,
+        path: &mut Vec<usize>,
+    ) {
+        if depth > 0 && node.children.is_empty() && !node.pinned {
+            if best.as_ref().is_none_or(|(t, _)| node.last_used < *t) {
+                *best = Some((node.last_used, path.clone()));
+            }
+            return;
+        }
+        for (idx, child) in node.children.iter().enumerate() {
+            path.push(idx);
+            find_oldest(child, depth + 1, best, path);
+            path.pop();
+        }
+    }
+    let mut best = None;
+    let mut path = Vec::new();
+    find_oldest(root, 0, &mut best, &mut path);
+    let Some((_, victim)) = best else {
+        return false;
+    };
+    fn remove_at(node: &mut RadixNode, path: &[usize]) {
+        if path.len() == 1 {
+            node.children.remove(path[0]);
+            return;
+        }
+        let idx = path[0];
+        remove_at(&mut node.children[idx], &path[1..]);
+        if node.children[idx].children.is_empty()
+            && node.children[idx].ckpt.is_none()
+            && !node.children[idx].pinned
+        {
+            node.children.remove(idx);
+        } else if node.children[idx].children.len() == 1
+            && node.children[idx].ckpt.is_none()
+            && !node.children[idx].pinned
+        {
+            let mut mid = node.children.remove(idx);
+            let mut only = mid.children.remove(0);
+            let mut merged = mid.edge;
+            merged.extend_from_slice(&only.edge);
+            only.edge = merged;
+            node.children.push(only);
+        }
+    }
+    remove_at(root, &victim);
+    true
 }
 
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
@@ -2109,5 +2370,54 @@ mod tests {
         assert!(super::should_save_static(Some(&existing), &updated_same));
         let longer: Vec<u32> = (5000..=6200).collect();
         assert!(super::should_save_static(Some(&existing), &longer));
+    }
+
+    #[test]
+    fn radix_cache_splits_branches_matches_longest_and_evicts_lru_unpinned() {
+        let mut radix = super::RadixCache::new();
+        let sys: Vec<u32> = (1..=10).collect();
+        let mut branch_a = sys.clone();
+        branch_a.extend(11..=20);
+        let mut branch_b = sys.clone();
+        branch_b.extend(11..=15);
+        branch_b.extend(100..=105);
+
+        radix.insert(
+            super::PrefixCheckpoint::dummy_for_test(sys.clone(), true),
+            true,
+        );
+        radix.insert(
+            super::PrefixCheckpoint::dummy_for_test(branch_a.clone(), true),
+            false,
+        );
+        radix.insert(
+            super::PrefixCheckpoint::dummy_for_test(branch_b.clone(), true),
+            false,
+        );
+
+        let mut query_a = branch_a.clone();
+        query_a.push(999);
+        let (hit_a, need_kv_a) = radix
+            .longest_match(&query_a, 0)
+            .expect("branch_a prefix must hit");
+        assert_eq!(hit_a.tokens, branch_a);
+        assert!(need_kv_a);
+
+        let mut query_b = branch_b.clone();
+        query_b.push(888);
+        let (hit_b, _) = radix
+            .longest_match(&query_b, 0)
+            .expect("branch_b split prefix must hit");
+        assert_eq!(hit_b.tokens, branch_b);
+
+        assert!(super::evict_lru_leaf(&mut radix.root));
+        assert_eq!(radix.longest_match(&query_a, 0).unwrap().0.tokens.len(), 10);
+        assert_eq!(
+            radix.longest_match(&query_b, 0).unwrap().0.tokens.len(),
+            branch_b.len()
+        );
+
+        assert!(super::evict_lru_leaf(&mut radix.root));
+        assert!(!super::evict_lru_leaf(&mut radix.root));
     }
 }

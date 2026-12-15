@@ -1,5 +1,5 @@
 use crate::cpu::model::CONTEXT_LIMIT;
-use crate::formats::{from_f16, to_f16};
+use crate::formats::{FP8_MAX, from_f16, from_fp8, to_f16, to_fp8};
 use cuda_core::{CudaContext, DeviceBuffer, IntoResult, PinnedHostBuffer, Stream};
 use std::sync::Arc;
 
@@ -12,13 +12,41 @@ pub const DFLASH_RING_SLOTS: usize = 4096;
 
 /// Keep KV pages in VRAM while there is free VRAM left, so long contexts do not
 /// spill into pinned host RAM and pay PCIe bandwidth on every attention read.
-/// Pages past the VRAM budget or the 1M context cap fall back to host memory.
-const VRAM_KV_PAGES_PER_LAYER: usize = 512;
+/// With FP8 KV storage, ~160K-170K tokens fit in 16 GB VRAM alongside the
+/// current scratch buffers; longer contexts keep the tail pages in pinned host RAM.
+const VRAM_KV_PAGES_PER_LAYER: usize = 1024;
 const VRAM_KV_MIN_FREE_BYTES: usize = 64 << 20;
+const F16_BYTES: usize = 2;
+const F32_BYTES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvFormat {
+    Fp16,
+    Fp8,
+}
+
+impl KvFormat {
+    pub fn slab_bytes(self, width: usize, head_dim: usize) -> usize {
+        match self {
+            KvFormat::Fp16 => KV_PAGE_TOKENS * width * F16_BYTES,
+            KvFormat::Fp8 => {
+                let kv_heads = width / head_dim.max(1);
+                KV_PAGE_TOKENS * width + KV_PAGE_TOKENS * kv_heads * F32_BYTES
+            }
+        }
+    }
+
+    pub fn token_bytes(self, width: usize, head_dim: usize) -> usize {
+        match self {
+            KvFormat::Fp16 => width * F16_BYTES,
+            KvFormat::Fp8 => width + (width / head_dim.max(1)) * F32_BYTES,
+        }
+    }
+}
 
 pub enum KvSlab {
-    Vram(DeviceBuffer<u16>),
-    Host(PinnedHostBuffer<u16>),
+    Vram(DeviceBuffer<u8>),
+    Host(PinnedHostBuffer<u8>),
 }
 
 impl KvSlab {
@@ -33,7 +61,47 @@ impl KvSlab {
         matches!(self, KvSlab::Vram(_))
     }
 
-    fn read_range(&self, stream: &Stream, start: usize, len: usize) -> Vec<u16> {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            KvSlab::Vram(buffer) => buffer.len(),
+            KvSlab::Host(buffer) => buffer.len(),
+        }
+    }
+
+    pub fn read_all(&self, stream: &Stream) -> Vec<u8> {
+        match self {
+            KvSlab::Vram(buffer) => buffer
+                .to_host_vec(stream)
+                .expect("copy paged VRAM KV slab back"),
+            KvSlab::Host(buffer) => {
+                stream
+                    .synchronize()
+                    .expect("sync stream before reading pinned KV slab");
+                buffer.as_slice().to_vec()
+            }
+        }
+    }
+
+    pub fn read_all_sync(&self) -> Vec<u8> {
+        match self {
+            KvSlab::Vram(buffer) => {
+                let mut out = vec![0u8; buffer.len()];
+                unsafe {
+                    cuda_core::sys::cuMemcpyDtoH_v2(
+                        out.as_mut_ptr().cast(),
+                        buffer.cu_deviceptr(),
+                        buffer.len(),
+                    )
+                }
+                .result()
+                .expect("copy VRAM KV slab to host");
+                out
+            }
+            KvSlab::Host(buffer) => buffer.as_slice().to_vec(),
+        }
+    }
+
+    fn read_bytes(&self, stream: &Stream, start: usize, len: usize) -> Vec<u8> {
         match self {
             KvSlab::Vram(buffer) => {
                 let all = buffer
@@ -50,33 +118,59 @@ impl KvSlab {
         }
     }
 
-    fn zero(&mut self, stream: &Stream) {
-        match self {
-            KvSlab::Vram(buffer) => {
-                let zeros = vec![0u16; buffer.len()];
-                buffer
-                    .copy_from_host(stream, &zeros)
-                    .expect("zero VRAM KV page");
+    fn cow_clone(&self, stream: &Stream, context: &Arc<CudaContext>, page_idx: usize) -> Self {
+        let bytes = self.byte_len();
+        if self.is_vram()
+            && page_idx < VRAM_KV_PAGES_PER_LAYER
+            && free_vram_bytes().is_some_and(|free| free > bytes + VRAM_KV_MIN_FREE_BYTES)
+            && let Ok(dst) = DeviceBuffer::<u8>::zeroed(stream, bytes)
+        {
+            let KvSlab::Vram(src) = self else {
+                unreachable!()
+            };
+            unsafe {
+                cuda_core::memory::memcpy_dtod_async(
+                    dst.cu_deviceptr(),
+                    src.cu_deviceptr(),
+                    bytes,
+                    stream.cu_stream(),
+                )
             }
-            KvSlab::Host(buffer) => {
-                stream
-                    .synchronize()
-                    .expect("sync stream before zeroing pinned KV page");
-                buffer.as_mut_slice().fill(0);
-            }
+            .expect("copy-on-write clone VRAM KV slab");
+            return KvSlab::Vram(dst);
         }
+        let data = self.read_all(stream);
+        let mut dst = PinnedHostBuffer::<u8>::zeroed(context, bytes)
+            .expect("allocate pinned host CoW KV slab");
+        dst.as_mut_slice().copy_from_slice(&data);
+        KvSlab::Host(dst)
     }
 }
 
-struct PagePair {
-    keys: KvSlab,
-    values: KvSlab,
+pub struct PagePair {
+    pub keys: KvSlab,
+    pub values: KvSlab,
+}
+
+impl PagePair {
+    pub fn vram_bytes(&self) -> usize {
+        let mut total = 0usize;
+        if self.keys.is_vram() {
+            total += self.keys.byte_len();
+        }
+        if self.values.is_vram() {
+            total += self.values.byte_len();
+        }
+        total
+    }
 }
 
 pub struct PagedAttentionLayer {
     context: Arc<CudaContext>,
     width: usize,
-    pages: Vec<Option<PagePair>>,
+    head_dim: usize,
+    format: KvFormat,
+    pages: Vec<Option<Arc<PagePair>>>,
     keys_ptrs_host: Vec<u64>,
     values_ptrs_host: Vec<u64>,
     pub keys_ptrs: DeviceBuffer<u64>,
@@ -85,6 +179,10 @@ pub struct PagedAttentionLayer {
 
 impl PagedAttentionLayer {
     pub fn new(stream: &Stream, width: usize) -> Self {
+        Self::with_format(stream, width, width.max(1), KvFormat::Fp16)
+    }
+
+    pub fn with_format(stream: &Stream, width: usize, head_dim: usize, format: KvFormat) -> Self {
         let context = stream.context().clone();
         let keys_ptrs =
             DeviceBuffer::<u64>::zeroed(stream, KV_PAGES).expect("allocate KV key page table");
@@ -97,6 +195,8 @@ impl PagedAttentionLayer {
         Self {
             context,
             width,
+            head_dim,
+            format,
             pages,
             keys_ptrs_host: vec![0u64; KV_PAGES],
             values_ptrs_host: vec![0u64; KV_PAGES],
@@ -109,6 +209,14 @@ impl PagedAttentionLayer {
         self.width
     }
 
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    pub fn format(&self) -> KvFormat {
+        self.format
+    }
+
     pub fn allocated_pages(&self) -> usize {
         self.pages.iter().filter(|page| page.is_some()).count()
     }
@@ -116,20 +224,14 @@ impl PagedAttentionLayer {
     pub fn vram_pages(&self) -> usize {
         self.pages
             .iter()
-            .filter(|page| match page {
-                Some(pair) => pair.keys.is_vram(),
-                None => false,
-            })
+            .filter(|page| page.as_ref().is_some_and(|pair| pair.keys.is_vram()))
             .count()
     }
 
     pub fn host_pages(&self) -> usize {
         self.pages
             .iter()
-            .filter(|page| match page {
-                Some(pair) => !pair.keys.is_vram(),
-                None => false,
-            })
+            .filter(|page| page.as_ref().is_some_and(|pair| !pair.keys.is_vram()))
             .count()
     }
 
@@ -140,105 +242,153 @@ impl PagedAttentionLayer {
                 page_idx < KV_PAGES,
                 "position {pos} exceeds context limit {CONTEXT_LIMIT}"
             );
-            if self.pages[page_idx].is_some() {
+            if let Some(existing) = &self.pages[page_idx] {
+                if Arc::strong_count(existing) > 1 {
+                    let cloned = PagePair {
+                        keys: existing.keys.cow_clone(stream, &self.context, page_idx),
+                        values: existing.values.cow_clone(stream, &self.context, page_idx),
+                    };
+                    self.install_page(stream, page_idx, Arc::new(cloned));
+                }
                 continue;
             }
             let pair = self.allocate_page(stream, page_idx);
-            let k_ptr = pair.keys.dev_ptr();
-            let v_ptr = pair.values.dev_ptr();
-            self.pages[page_idx] = Some(pair);
-            self.keys_ptrs_host[page_idx] = k_ptr;
-            self.values_ptrs_host[page_idx] = v_ptr;
-            self.write_ptr_entry(stream, page_idx, k_ptr, v_ptr);
+            self.install_page(stream, page_idx, Arc::new(pair));
         }
+    }
+
+    fn install_page(&mut self, stream: &Stream, page_idx: usize, pair: Arc<PagePair>) {
+        let k_ptr = pair.keys.dev_ptr();
+        let v_ptr = pair.values.dev_ptr();
+        self.pages[page_idx] = Some(pair);
+        self.keys_ptrs_host[page_idx] = k_ptr;
+        self.values_ptrs_host[page_idx] = v_ptr;
+        self.write_ptr_entry(stream, page_idx, k_ptr, v_ptr);
     }
 
     pub fn clear_pages(&mut self, stream: &Stream) {
-        for pair in self.pages.iter_mut().flatten() {
-            pair.keys.zero(stream);
-            pair.values.zero(stream);
+        let mut any = false;
+        for (idx, slot) in self.pages.iter_mut().enumerate() {
+            if slot.take().is_some() {
+                self.keys_ptrs_host[idx] = 0;
+                self.values_ptrs_host[idx] = 0;
+                any = true;
+            }
+        }
+        if any {
+            self.sync_ptr_tables(stream);
         }
     }
 
-    pub fn read_keys_at(&self, stream: &Stream, pos: usize) -> Vec<f32> {
-        let page_idx = pos >> KV_PAGE_SHIFT;
-        let slot = pos & KV_PAGE_MASK;
-        let start = slot * self.width;
-        match &self.pages[page_idx] {
-            Some(pair) => pair
-                .keys
-                .read_range(stream, start, self.width)
-                .into_iter()
-                .map(from_f16)
-                .collect(),
-            None => vec![0.0f32; self.width],
-        }
-    }
-
-    pub fn read_values_at(&self, stream: &Stream, pos: usize) -> Vec<f32> {
-        let page_idx = pos >> KV_PAGE_SHIFT;
-        let slot = pos & KV_PAGE_MASK;
-        let start = slot * self.width;
-        match &self.pages[page_idx] {
-            Some(pair) => pair
-                .values
-                .read_range(stream, start, self.width)
-                .into_iter()
-                .map(from_f16)
-                .collect(),
-            None => vec![0.0f32; self.width],
-        }
-    }
-
-    pub fn copy_boundary_page_to_host(
+    pub fn snapshot_shared_up_to(
         &self,
         stream: &Stream,
-        pos_count: usize,
-    ) -> Option<(usize, Vec<u16>, Vec<u16>)> {
-        let rem = pos_count & KV_PAGE_MASK;
-        if rem == 0 {
-            return None;
+        token_count: usize,
+    ) -> Vec<Option<Arc<PagePair>>> {
+        let pages_needed = token_count.div_ceil(KV_PAGE_TOKENS);
+        if token_count & KV_PAGE_MASK != 0 {
+            stream
+                .synchronize()
+                .expect("sync before taking shared KV snapshot");
         }
-        let page_idx = pos_count >> KV_PAGE_SHIFT;
-        let pair = self.pages[page_idx].as_ref()?;
-        let len = rem * self.width;
-        Some((
-            page_idx,
-            pair.keys.read_range(stream, 0, len),
-            pair.values.read_range(stream, 0, len),
-        ))
+        self.pages[..pages_needed].to_vec()
     }
 
-    pub fn snapshot_up_to(&self, stream: &Stream, token_count: usize) -> Vec<(Vec<u16>, Vec<u16>)> {
+    pub fn restore_shared_pages(&mut self, stream: &Stream, shared: &[Option<Arc<PagePair>>]) {
+        for (idx, slot) in self.pages.iter_mut().enumerate() {
+            if let Some(Some(page)) = shared.get(idx) {
+                self.keys_ptrs_host[idx] = page.keys.dev_ptr();
+                self.values_ptrs_host[idx] = page.values.dev_ptr();
+                *slot = Some(Arc::clone(page));
+            } else {
+                self.keys_ptrs_host[idx] = 0;
+                self.values_ptrs_host[idx] = 0;
+                *slot = None;
+            }
+        }
+        self.sync_ptr_tables(stream);
+    }
+
+    pub fn snapshot_bytes_up_to(
+        &self,
+        stream: &Stream,
+        token_count: usize,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let pages_needed = token_count.div_ceil(KV_PAGE_TOKENS);
+        let full_bytes = self.format.slab_bytes(self.width, self.head_dim);
         let mut out = Vec::with_capacity(pages_needed);
         for page_idx in 0..pages_needed {
-            let remaining = token_count - page_idx * KV_PAGE_TOKENS;
-            let tokens_in_page = remaining.min(KV_PAGE_TOKENS);
-            let len = tokens_in_page * self.width;
             match &self.pages[page_idx] {
                 Some(pair) => {
-                    out.push((
-                        pair.keys.read_range(stream, 0, len),
-                        pair.values.read_range(stream, 0, len),
-                    ));
+                    out.push((pair.keys.read_all(stream), pair.values.read_all(stream)));
                 }
-                None => out.push((vec![0u16; len], vec![0u16; len])),
+                None => out.push((vec![0u8; full_bytes], vec![0u8; full_bytes])),
             }
         }
         out
     }
 
-    pub fn restore_pages(&mut self, stream: &Stream, saved: &[(Vec<u16>, Vec<u16>)]) {
+    pub fn restore_bytes_pages(&mut self, stream: &Stream, saved: &[(Vec<u8>, Vec<u8>)]) {
+        self.clear_pages(stream);
         for (page_idx, (keys, values)) in saved.iter().enumerate() {
             let pos = (page_idx * KV_PAGE_TOKENS) as u32;
             self.ensure_positions(stream, &[pos]);
-            let pair = match &mut self.pages[page_idx] {
-                Some(pair) => pair,
-                None => panic!("page {page_idx} must exist after ensure_positions"),
-            };
-            write_slab_range(stream, &mut pair.keys, 0, keys);
-            write_slab_range(stream, &mut pair.values, 0, values);
+            let pair = self.make_writable_page(stream, page_idx);
+            let pair_mut = Arc::get_mut(pair).expect("fresh page has refcount 1");
+            write_slab_bytes(stream, &mut pair_mut.keys, 0, keys);
+            write_slab_bytes(stream, &mut pair_mut.values, 0, values);
+        }
+    }
+
+    pub fn read_keys_at(&self, stream: &Stream, pos: usize) -> Vec<f32> {
+        self.read_side_at(stream, pos, true)
+    }
+
+    pub fn read_values_at(&self, stream: &Stream, pos: usize) -> Vec<f32> {
+        self.read_side_at(stream, pos, false)
+    }
+
+    fn read_side_at(&self, stream: &Stream, pos: usize, is_key: bool) -> Vec<f32> {
+        let page_idx = pos >> KV_PAGE_SHIFT;
+        let slot = pos & KV_PAGE_MASK;
+        match &self.pages[page_idx] {
+            Some(pair) => {
+                let slab = if is_key { &pair.keys } else { &pair.values };
+                match self.format {
+                    KvFormat::Fp16 => {
+                        let start = slot * self.width * F16_BYTES;
+                        let bytes = slab.read_bytes(stream, start, self.width * F16_BYTES);
+                        bytes
+                            .as_chunks::<F16_BYTES>()
+                            .0
+                            .iter()
+                            .map(|c| from_f16(u16::from_le_bytes(*c)))
+                            .collect()
+                    }
+                    KvFormat::Fp8 => {
+                        let kv_heads = self.width / self.head_dim;
+                        let codes = slab.read_bytes(stream, slot * self.width, self.width);
+                        let scale_base = KV_PAGE_TOKENS * self.width + slot * kv_heads * F32_BYTES;
+                        let sbytes = slab.read_bytes(stream, scale_base, kv_heads * F32_BYTES);
+                        let mut out = Vec::with_capacity(self.width);
+                        for h in 0..kv_heads {
+                            let sb = h * F32_BYTES;
+                            let scale = f32::from_le_bytes([
+                                sbytes[sb],
+                                sbytes[sb + 1],
+                                sbytes[sb + 2],
+                                sbytes[sb + 3],
+                            ]);
+                            let h_off = h * self.head_dim;
+                            for d in 0..self.head_dim {
+                                out.push(from_fp8(codes[h_off + d]) * scale);
+                            }
+                        }
+                        out
+                    }
+                }
+            }
+            None => vec![0.0f32; self.width],
         }
     }
 
@@ -247,24 +397,72 @@ impl PagedAttentionLayer {
         self.ensure_positions(stream, &[pos as u32]);
         let page_idx = pos >> KV_PAGE_SHIFT;
         let slot = pos & KV_PAGE_MASK;
-        let encoded: Vec<u16> = values.iter().map(|v| to_f16(*v)).collect();
-        let pair = match &mut self.pages[page_idx] {
-            Some(pair) => pair,
-            None => panic!("page {page_idx} must exist after ensure_positions"),
-        };
-        let offset = slot * self.width;
-        write_slab_range(stream, &mut pair.keys, offset, &encoded);
+        let format = self.format;
+        let width = self.width;
+        let head_dim = self.head_dim;
+        let pair = self.make_writable_page(stream, page_idx);
+        let pair_mut = Arc::get_mut(pair).expect("writable page has refcount 1");
+        match format {
+            KvFormat::Fp16 => {
+                let mut bytes = Vec::with_capacity(width * F16_BYTES);
+                for &v in values {
+                    bytes.extend_from_slice(&to_f16(v).to_le_bytes());
+                }
+                write_slab_bytes(stream, &mut pair_mut.keys, slot * width * F16_BYTES, &bytes);
+            }
+            KvFormat::Fp8 => {
+                let kv_heads = width / head_dim;
+                let mut codes = Vec::with_capacity(width);
+                let mut sbytes = Vec::with_capacity(kv_heads * F32_BYTES);
+                for h in 0..kv_heads {
+                    let slice = &values[h * head_dim..(h + 1) * head_dim];
+                    let max_abs = slice.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    let scale = if max_abs > 0.0 {
+                        max_abs / FP8_MAX
+                    } else {
+                        0.0
+                    };
+                    let inv = if max_abs > 0.0 {
+                        FP8_MAX / max_abs
+                    } else {
+                        0.0
+                    };
+                    sbytes.extend_from_slice(&scale.to_le_bytes());
+                    for &v in slice {
+                        codes.push(to_fp8(v * inv));
+                    }
+                }
+                write_slab_bytes(stream, &mut pair_mut.keys, slot * width, &codes);
+                let scale_off = KV_PAGE_TOKENS * width + slot * kv_heads * F32_BYTES;
+                write_slab_bytes(stream, &mut pair_mut.keys, scale_off, &sbytes);
+            }
+        }
+    }
+
+    fn make_writable_page(&mut self, stream: &Stream, page_idx: usize) -> &mut Arc<PagePair> {
+        if let Some(existing) = &self.pages[page_idx]
+            && Arc::strong_count(existing) > 1
+        {
+            let cloned = PagePair {
+                keys: existing.keys.cow_clone(stream, &self.context, page_idx),
+                values: existing.values.cow_clone(stream, &self.context, page_idx),
+            };
+            self.install_page(stream, page_idx, Arc::new(cloned));
+        }
+        self.pages[page_idx]
+            .as_mut()
+            .expect("page must exist after ensure_positions")
     }
 
     fn allocate_page(&self, stream: &Stream, page_idx: usize) -> PagePair {
-        let elems = KV_PAGE_TOKENS * self.width;
-        let page_bytes = 2 * elems * std::mem::size_of::<u16>();
+        let slab_bytes = self.format.slab_bytes(self.width, self.head_dim);
+        let page_bytes = 2 * slab_bytes;
         if page_idx < VRAM_KV_PAGES_PER_LAYER
             && free_vram_bytes().is_some_and(|free| free > page_bytes + VRAM_KV_MIN_FREE_BYTES)
         {
             let vram_pair = (
-                DeviceBuffer::<u16>::zeroed(stream, elems),
-                DeviceBuffer::<u16>::zeroed(stream, elems),
+                DeviceBuffer::<u8>::zeroed(stream, slab_bytes),
+                DeviceBuffer::<u8>::zeroed(stream, slab_bytes),
             );
             match vram_pair {
                 (Ok(keys), Ok(values)) => {
@@ -276,9 +474,9 @@ impl PagedAttentionLayer {
                 (Err(_), _) | (_, Err(_)) => (),
             }
         }
-        let keys = PinnedHostBuffer::<u16>::zeroed(&self.context, elems)
+        let keys = PinnedHostBuffer::<u8>::zeroed(&self.context, slab_bytes)
             .expect("allocate pinned host KV key page");
-        let values = PinnedHostBuffer::<u16>::zeroed(&self.context, elems)
+        let values = PinnedHostBuffer::<u8>::zeroed(&self.context, slab_bytes)
             .expect("allocate pinned host KV value page");
         PagePair {
             keys: KvSlab::Host(keys),
@@ -287,7 +485,6 @@ impl PagedAttentionLayer {
     }
 
     fn write_ptr_entry(&mut self, stream: &Stream, page_idx: usize, k_ptr: u64, v_ptr: u64) {
-        use cuda_core::IntoResult;
         let byte_offset = page_idx * std::mem::size_of::<u64>();
         let stream_raw = stream.cu_stream();
         unsafe {
@@ -311,9 +508,18 @@ impl PagedAttentionLayer {
             .expect("update value KV page pointer");
         }
     }
+
+    fn sync_ptr_tables(&mut self, stream: &Stream) {
+        self.keys_ptrs
+            .copy_from_host(stream, &self.keys_ptrs_host)
+            .expect("sync key KV page pointer table");
+        self.values_ptrs
+            .copy_from_host(stream, &self.values_ptrs_host)
+            .expect("sync value KV page pointer table");
+    }
 }
 
-fn free_vram_bytes() -> Option<usize> {
+pub fn free_vram_bytes() -> Option<usize> {
     let mut free: usize = 0;
     let mut total: usize = 0;
     let status = unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) };
@@ -321,16 +527,16 @@ fn free_vram_bytes() -> Option<usize> {
     Some(free)
 }
 
-fn write_slab_range(stream: &Stream, slab: &mut KvSlab, offset: usize, encoded: &[u16]) {
+fn write_slab_bytes(stream: &Stream, slab: &mut KvSlab, offset: usize, data: &[u8]) {
     match slab {
         KvSlab::Vram(buffer) => {
-            if offset == 0 && encoded.len() == buffer.len() {
+            if offset == 0 && data.len() == buffer.len() {
                 buffer
-                    .copy_from_host(stream, encoded)
+                    .copy_from_host(stream, data)
                     .expect("write VRAM KV page");
             } else {
                 let mut host = buffer.to_host_vec(stream).expect("read VRAM KV page");
-                host[offset..offset + encoded.len()].copy_from_slice(encoded);
+                host[offset..offset + data.len()].copy_from_slice(data);
                 buffer
                     .copy_from_host(stream, &host)
                     .expect("write VRAM KV page");
@@ -340,7 +546,7 @@ fn write_slab_range(stream: &Stream, slab: &mut KvSlab, offset: usize, encoded: 
             stream
                 .synchronize()
                 .expect("sync stream before writing pinned KV page");
-            buffer.as_mut_slice()[offset..offset + encoded.len()].copy_from_slice(encoded);
+            buffer.as_mut_slice()[offset..offset + data.len()].copy_from_slice(data);
         }
     }
 }
