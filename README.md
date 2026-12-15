@@ -300,6 +300,115 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 - Adaptive DFlash on a 220-token coding prompt: adaptive `12.86–13.13 ms/tok` (`177/256` drafts accepted) vs fixed-7 `14.59 ms/tok` (`180/301`).
 - Decode profile (`149` tokens, `8.10 ms/tok`): `experts` `56.3%` of wall (`54.3 GB/s` total — latency/occupancy bound), host-side per-round work `~11.7%`, `mixes` `8.1%`, `delta` `8.0%`, `draft` `6.7%`; pinned-expert PCIe `6.8 GB` across 19 rounds (~`10%` of decode time).
 
+## All Metrics
+
+### Hardware, model & measured machine limits
+
+| Metric | Value |
+|---|---|
+| GPU / VRAM | RTX 5070 Ti 16 GB (`sm_120a`), `16,303 MiB` · peak `896 GB/s` |
+| Model | Qwen4-35B-A3B: `40` layers (`30` DeltaNet + `10` full attention), hidden `2,048`, `16` Q heads / `2` KV heads, head dim `256`, vocab `248,320`, `256` experts/layer top-8 = `10,240` experts, context limit `1,048,576` tokens |
+| Weights on disk | `47.5 GB` NVFP4 (33 files, `1,466` tensors) vs `113.6 GB` BF16 |
+| Placement at open | `5,234` hot experts in VRAM (`8,832 MiB`), `5,006` cold in pinned RAM (`8,447 MiB`); dense + `lm_head` + DFlash `Int8Rows` ~`2.3 GB` (vs `4.63 GB` BF16); DFlash 2 drafter `790 MB`; PLE n-gram shards `20.5 GB` mmap (`1.91 GB` scales/codebooks prewarmed) |
+| Measured VRAM copy (`bench/results.csv`) | `706.5–759.8 GB/s` (peak `896 GB/s`) |
+| Measured RAM read | `52.8–53.8 GB/s` |
+| Pinned upload (HtoD) / pageable upload | `54.8–55.4 GB/s` / `17.0–18.0 GB/s` |
+| Disk read (WSL ext4 / `/mnt/d`) | `1.67 GB/s` / `0.29 GB/s` |
+| Kernel launch latency | `5.0–5.3 ms` per 1,000 empty launches ≈ `~5 µs` each |
+| OS page-cache peak during runs | `7,432–7,680 MB` (cap ~`7.5 GB`) |
+
+### Prefill speed & TTFT (time to first token)
+
+| Case | Prompt tokens | New tokens | Prefill time / TTFT | Prefill speed |
+|---|---|---|---|---|
+| 52K cold prefill | `52,024` | `52,024` | `79.6 s` | `653.8 tok/s` |
+| 104K cold prefill | `104,024` | `104,024` | `182.2 s` | `570.8 tok/s` |
+| 49.2K→104K extension (cache hit `49,165`) | `104,024` | `54,859` | `100.3 s` | `546.9 tok/s` new (`1037.1` total) |
+| 101K→200K extension (cache hit `101,389`) | `200,024` | `98,635` | `245.6 s` | `401.6 tok/s` new (`814.4` total) |
+| Short prompt (39 tok) | `39` | `~25` | `~0.25 s` (3-token reply total `0.42 s` wall) | — |
+| Pi static prefix hit | `22,321` | `20` | `2.2 s` server for 39 output tokens (`9.17 s` wall incl. Pi CLI) | — |
+| Pi cached repeat | `22,321` | `4` | `1.2 s` server for 25 output tokens (`6.89 s` wall) | — |
+| Side request during 52K cold prefill (preemption) | `39` | `3` | `0.4 s` server / `1.637 s` wall | long job paused at `6,157`, resumed `cache hit 6157`, finished `78.49 s` |
+| Repeat 52K `max_tokens=1` | `52,024` | `0` | `0.366 s` wall (`cache hit 52,020/52,024`) | — |
+| Chunk sweep (52K prefill) | — | — | `3072`: `79.6 s` · `4096`: `77.1 s` · `6144`: `80.4 s` | `653.8` / `675.2` / `646.9 tok/s`; kept `3072` because `4096` hurt 200K (`316.3 s` prefill, `3.9 s` decode) |
+| v28 cold baseline (100,524 tokens) | `100,524` | `100,524` | `338.94 s` | `296.6 tok/s` |
+
+### Decode speed (tokens/sec & ms/token)
+
+| Case | Context tokens | Output tokens | Time | Decode rate | ms/token | Draft acceptance |
+|---|---|---|---|---|---|---|
+| Short greedy decode | `35` | `64` | `0.8–0.9 s` server (`0.80–0.85 s` wall) | `75–80 tok/s` | `12.5–13.3` | `61/63` (`96.8%`) |
+| Coding prompt, adaptive drafts | `72` | `220` | `2.83–2.89 s` wall warm | `76–78 tok/s` | `12.86–13.13` | `177/256` (`69.1%`) |
+| Coding prompt, fixed 7 drafts | `72` | `220` | `3.21 s` wall warm | `68.6 tok/s` | `14.59` | `180/301` (`59.8%`) |
+| 52K-context decode | `52,049` | `64` | `1.7 s` server / `1.74 s` wall | `~37–38 tok/s` | `~27.2` (wall) | `56/56` (`100%`) |
+| 104K-context decode | `104,049` | `64` | `1.3 s` server / `1.338 s` wall | `~47.8 tok/s` | `~20.9` (wall) | `56/56` (`100%`) |
+| 200K-context decode (v32, all KV in VRAM) | `200,049` | `64` | `2.9 s` server / `2.990 s` wall | `~21.4 tok/s` | `~46.7` (wall) | `61/63` (`96.8%`) |
+| Pi static-prefix turn | `22,321` | `39` | `2.2 s` server / `9.17 s` wall | — | — | `32/52` (`61.5%`) |
+| Pi cached repeat | `22,321` | `25` | `1.2 s` server / `6.89 s` wall | — | — | `21/42` (`50%`) |
+| Pi cold static-prefix rebuild (v30) | `22,321` | `208` | `54.0 s` server / `64.4 s` wall | — | — | — |
+| Profile run (`Count 1..40`) | `~60` | `149` (19 rounds) | `1.26 s` | — | `8.10` | — |
+
+Long-context changes: 52K decode wall `2.52 → 1.74 s`, 104K decode `1.676 → 1.338 s`, 200K decode `5.12 → 2.99 s` (`v30 → v31/v32`).
+
+### Quality & accuracy metrics
+
+| Metric | Value |
+|---|---|
+| `check_model ours gpu` top-1 match | `82.8%` of `93` positions (v29 FP16 KV: `84.9%`; v4 CPU baseline: `79.6%`) |
+| `check_model ours gpu` mean KL | `0.1688` (v29 FP16 KV: `0.1962`; v4 baseline: `0.1976`); run time `44 s` |
+| Reference parity | CPU full model vs answer key: all layers within `0.1%`; tiny-model F32 tests pass |
+| Quantization relative error (`compare_radixark`) | `gate_proj` `0.0942` (RadixArk `0.0884`), `up_proj` `0.0944` (`0.0887`), `down_proj` `0.0947` (`0.0849`); sampled experts `0.094–0.095`; n-gram tables `0.0257`; tensor scales identical |
+| Deterministic checks | `17 * 23 → 391`; capital of France → `Paris`; count `1..50` exact |
+| Expert placement hit | `5,234` VRAM / `5,006` pinned (`51.1%` / `48.9%` of experts); held-out router picks `95.6%` VRAM; count-prompt profile picks `41,611` VRAM vs `7,029` pinned (`85.5%` / `14.5%`) |
+| Prefix cache hits | static `22,301/22,321`; session `52,024`; 104K extension `49,165/104,024`; 200K `101,389/200,024`; Pi repeat `22,317/22,321`; 52K repeat `52,020/52,024` |
+| 200K KV promotion | `promoted 1206 KV pages from pinned host to VRAM (0 host pages left)` |
+
+### VRAM, KV & memory metrics
+
+| Metric | Value |
+|---|---|
+| VRAM total / free after model open | `16,303 MiB` / `~3,188 MiB` |
+| KV format | FP8 E4M3 + per-head `f32` scale: `133,120 B` per 256-token page slab vs `262,144 B` FP16 (`2×` smaller) |
+| KV geometry | `10` attention layers, `2` KV heads, head dim `256`, `256`-token pages, `1024` pages/layer cap (`262,144` tokens) |
+| Free VRAM after 52K | `~1,085 MiB` |
+| Free VRAM after 104K | `632 MiB` |
+| Free VRAM after 200K (post-promotion) | `150 MiB`, `0` host KV pages left |
+| Host KV spill | `200K` prefill spills tail pages to pinned host; `release_chunk_and_promote` frees chunk scratch then promotes them all back |
+| Chunk scratch | `PREFILL_CHUNK = 3072` tokens × `CHUNK_COLUMNS = 64` micro-batches, full 40-layer CUDA graph |
+| Checkpoint files (`LLMCKPT2`) | `static-prefix.ckpt` (`22,301` tokens), `session-kv.ckpt` (`52,024` tokens); background `DiskWriter` thread on a dedicated CUDA stream |
+
+### Bandwidth & per-part profile (decode, `149` tokens, `19` rounds, `8.10 ms/tok`)
+
+| Part | ms | ms/round | % of wall | MB/round | GB/s |
+|---|---|---|---|---|---|
+| experts: choose, multiply, combine | `708.8` | `37.30` | `56.3%` | `2,027.07` | `54.3` |
+| mixes: hyper-connections | `101.9` | `5.36` | `8.1%` | `340.87` | `63.6` |
+| delta: input projections | `68.2` | `3.59` | `5.4%` | `1,012.29` | `281.9` |
+| delta: conv and state step | `32.0` | `1.68` | `2.5%` | `131.73` | `78.3` |
+| attention: projections | `17.5` | `0.92` | `1.4%` | `273.08` | `295.6` |
+| attention: attend over the cache | `10.9` | `0.58` | `0.9%` | `2.36` | `4.1` |
+| router: expert scores | `11.7` | `0.61` | `0.9%` | `21.01` | `34.2` |
+| shared expert | `27.0` | `1.42` | `2.1%` | `126.40` | `88.8` |
+| taps and fill: drafter input | `5.7` | `0.30` | `0.5%` | `26.23` | `87.2` |
+| head: logits | `16.6` | `0.87` | `1.3%` | `513.78` | `589.7` |
+| draft: five layers | `69.1` | `3.64` | `5.5%` | `246.81` | `67.8` |
+| draft: head logits | `14.6` | `0.77` | `1.2%` | `509.55` | `662.9` |
+| draft: projection | `0.4` | `0.02` | `0.0%` | `0.53` | `26.7` |
+| PLE: per-layer input | `8.8` | `0.47` | `0.7%` | `21.01` | `45.2` |
+| Host: stage n-gram rows | `34.7` | `1.83` | `2.8%` | — | — |
+| Host: copy scores back | `35.5` | `1.87` | `2.8%` | — | — |
+| Host: selector | `26.9` | `1.42` | `2.1%` | — | — |
+| Host: commit kept state | `27.6` | `1.46` | `2.2%` | — | — |
+| Host: answer loop (argmax/decode/print) | `16.3` | `0.86` | `1.3%` | — | — |
+| Host: reading the marks | `6.7` | `0.35` | `0.5%` | — | — |
+| Host: graph capture | `8.7` | `0.46` | `0.7%` | — | — |
+| Host: stage / roll back / engine rest | `~9.0` | `~0.47` | `0.7%` | — | — |
+| **Total** | **`1,259.6`** | **`66.29`** | **`100%`** | — | — |
+
+- Pinned-expert PCIe: `6,812.5 MB` across `19` rounds (`~358 MB/round`, ~`10%` of decode wall at the measured `~35 GB/s` pinned read ceiling).
+- Expert pick homes on the count prompt: `41,611` VRAM vs `7,029` pinned; held-out evaluation `95.6%` VRAM.
+- Prefill profile (`4K` context chunk): `experts ~0.72 s`, `delta ~0.48 s`, `mix ~0.45 s`, `moe_dense ~0.18 s`, `attn ~0.13–0.22 s` per chunk.
+
 ## Repository layout
 
 | Path | Contents |
