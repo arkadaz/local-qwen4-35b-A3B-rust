@@ -13,6 +13,9 @@ const CHECKPOINT_STRIDE: usize = PREFILL_CHUNK;
 const MAX_PREFIX_CHECKPOINTS: usize = 48;
 const KV_CHECKPOINT_STRIDE: usize = 8_192;
 const MAX_KV_RING_CHECKPOINTS: usize = 8;
+const MAX_KV_RING_BYTES: usize = 4usize << 30;
+const MAX_SESSION_CHECKPOINTS: usize = 4;
+const MAX_SESSION_KV_BYTES: usize = 6usize << 30;
 const MAX_KV_CHECKPOINT_TOKENS: usize = 65_536;
 const MIN_STATIC_PREFIX_TOKENS: usize = 256;
 
@@ -102,7 +105,7 @@ pub struct GpuEngine<'a> {
     state: GpuState,
     drafts: usize,
     static_ckpt: Option<PrefixCheckpoint>,
-    session_kv_ckpt: Option<PrefixCheckpoint>,
+    session_kv_ckpts: VecDeque<PrefixCheckpoint>,
     ring_ckpts: VecDeque<PrefixCheckpoint>,
     kv_ring_ckpts: VecDeque<PrefixCheckpoint>,
 }
@@ -118,7 +121,7 @@ impl<'a> GpuEngine<'a> {
             state: model.new_state(),
             drafts,
             static_ckpt: None,
-            session_kv_ckpt: None,
+            session_kv_ckpts: VecDeque::new(),
             ring_ckpts: VecDeque::new(),
             kv_ring_ckpts: VecDeque::new(),
         }
@@ -146,16 +149,25 @@ impl<'a> GpuEngine<'a> {
     }
 
     fn push_kv_ring_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
-        if let Some(pos) = self
-            .kv_ring_ckpts
-            .iter()
-            .position(|c| c.tokens == ckpt.tokens)
-        {
-            self.kv_ring_ckpts.remove(pos);
-        } else if self.kv_ring_ckpts.len() >= MAX_KV_RING_CHECKPOINTS {
-            self.kv_ring_ckpts.pop_front();
-        }
-        self.kv_ring_ckpts.push_back(ckpt);
+        push_kv_ring_bounded(
+            &mut self.kv_ring_ckpts,
+            ckpt,
+            MAX_KV_RING_CHECKPOINTS,
+            MAX_KV_RING_BYTES,
+        );
+    }
+
+    pub fn latest_session_checkpoint(&self) -> Option<&PrefixCheckpoint> {
+        self.session_kv_ckpts.back()
+    }
+
+    pub fn add_session_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
+        push_session_lru(
+            &mut self.session_kv_ckpts,
+            ckpt,
+            MAX_SESSION_CHECKPOINTS,
+            MAX_SESSION_KV_BYTES,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -279,9 +291,10 @@ impl Engine for GpuEngine<'_> {
         let cached = if live_lcp == live.len() && live_lcp > 0 {
             live_lcp
         } else {
-            let candidates = [self.static_ckpt.as_ref(), self.session_kv_ckpt.as_ref()]
+            let candidates = [self.static_ckpt.as_ref()]
                 .into_iter()
                 .flatten()
+                .chain(self.session_kv_ckpts.iter())
                 .chain(self.ring_ckpts.iter())
                 .chain(self.kv_ring_ckpts.iter());
             match pick_best_checkpoint(candidates, ids, live_lcp) {
@@ -309,11 +322,7 @@ impl Engine for GpuEngine<'_> {
                 if !self.feed_range_chunked(ids, cached, sp, total, false, false, on) {
                     return None;
                 }
-                let save_kv = match self.static_ckpt.as_ref() {
-                    None => sp >= MIN_STATIC_PREFIX_TOKENS,
-                    Some(c) => c.tokens != ids[..sp] && sp >= MIN_STATIC_PREFIX_TOKENS,
-                };
-                if save_kv {
+                if should_save_static(self.static_ckpt.as_ref(), &ids[..sp]) {
                     self.static_ckpt = Some(self.model.checkpoint(&self.state, true));
                 }
                 if !self.feed_range_chunked(ids, sp, total, total, true, true, on) {
@@ -331,21 +340,100 @@ impl Engine for GpuEngine<'_> {
         }
         if (MIN_STATIC_PREFIX_TOKENS..=MAX_KV_CHECKPOINT_TOKENS).contains(&total) {
             let matches_static = self.static_ckpt.as_ref().is_some_and(|s| s.tokens == ids);
-            if !matches_static {
-                let replace = match &self.session_kv_ckpt {
-                    None => true,
-                    Some(prev) => {
-                        total >= prev.tokens.len()
-                            || common_prefix_len(&prev.tokens, ids) * 4 >= prev.tokens.len() * 3
-                    }
-                };
-                if replace {
-                    self.session_kv_ckpt = Some(self.model.checkpoint(&self.state, true));
-                }
+            if !matches_static && should_record_session(&self.session_kv_ckpts, ids) {
+                self.add_session_checkpoint(self.model.checkpoint(&self.state, true));
             }
         }
         Some(cached)
     }
+}
+
+fn should_save_static(existing: Option<&PrefixCheckpoint>, candidate: &[u32]) -> bool {
+    if candidate.len() < MIN_STATIC_PREFIX_TOKENS {
+        return false;
+    }
+    match existing {
+        None => true,
+        Some(prev) => {
+            prev.tokens != candidate
+                && (candidate.len() >= prev.tokens.len()
+                    || common_prefix_len(&prev.tokens, candidate) * 2 >= prev.tokens.len())
+        }
+    }
+}
+
+fn should_record_session(sessions: &VecDeque<PrefixCheckpoint>, ids: &[u32]) -> bool {
+    let mut best_match: Option<&PrefixCheckpoint> = None;
+    for prev in sessions {
+        let lcp = common_prefix_len(&prev.tokens, ids);
+        if lcp * 4 >= prev.tokens.len() * 3 {
+            best_match = Some(prev);
+        }
+    }
+    match best_match {
+        None => true,
+        Some(prev) => {
+            ids.len() >= prev.tokens.len()
+                || common_prefix_len(&prev.tokens, ids) * 4 >= prev.tokens.len() * 3
+        }
+    }
+}
+
+fn push_kv_ring_bounded(
+    ring: &mut VecDeque<PrefixCheckpoint>,
+    ckpt: PrefixCheckpoint,
+    max_entries: usize,
+    max_bytes: usize,
+) {
+    if let Some(pos) = ring.iter().position(|c| c.tokens == ckpt.tokens) {
+        ring.remove(pos);
+    }
+    let new_bytes = ckpt.kv_bytes();
+    while !ring.is_empty()
+        && (ring.len() >= max_entries
+            || ring.iter().map(PrefixCheckpoint::kv_bytes).sum::<usize>() + new_bytes > max_bytes)
+    {
+        ring.pop_front();
+    }
+    ring.push_back(ckpt);
+}
+
+fn push_session_lru(
+    sessions: &mut VecDeque<PrefixCheckpoint>,
+    ckpt: PrefixCheckpoint,
+    max_entries: usize,
+    max_bytes: usize,
+) {
+    if !ckpt.has_kv() {
+        return;
+    }
+    let match_idx = sessions.iter().rposition(|prev| {
+        prev.tokens == ckpt.tokens
+            || common_prefix_len(&prev.tokens, &ckpt.tokens) * 4 >= prev.tokens.len() * 3
+            || ckpt.tokens.starts_with(&prev.tokens)
+    });
+    if let Some(idx) = match_idx {
+        let prev_len = sessions[idx].tokens.len();
+        if ckpt.tokens.len() < prev_len
+            && common_prefix_len(&sessions[idx].tokens, &ckpt.tokens) * 4 < prev_len * 3
+        {
+            return;
+        }
+        sessions.remove(idx);
+    }
+    let new_bytes = ckpt.kv_bytes();
+    while !sessions.is_empty()
+        && (sessions.len() >= max_entries
+            || sessions
+                .iter()
+                .map(PrefixCheckpoint::kv_bytes)
+                .sum::<usize>()
+                + new_bytes
+                > max_bytes)
+    {
+        sessions.pop_front();
+    }
+    sessions.push_back(ckpt);
 }
 
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
@@ -1949,5 +2037,77 @@ mod tests {
             super::pick_best_checkpoint(candidates, &base, 0).expect("must restore session KV");
         assert_eq!(picked_full.tokens.len(), 36);
         assert!(need_kv_full);
+    }
+
+    #[test]
+    fn kv_ring_evicts_oldest_when_memory_cap_is_exceeded() {
+        let mut ring = std::collections::VecDeque::new();
+        for i in 0..4u32 {
+            let tokens: Vec<u32> = (0..(i + 1) * 10).collect();
+            let ckpt = super::PrefixCheckpoint::dummy_with_kv_bytes_for_test(tokens, 400);
+            super::push_kv_ring_bounded(&mut ring, ckpt, 8, 1000);
+        }
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring[0].tokens.len(), 30);
+        assert_eq!(ring[1].tokens.len(), 40);
+    }
+
+    #[test]
+    fn session_lru_retains_multiple_distinct_sessions_and_updates_matching() {
+        let mut sessions = std::collections::VecDeque::new();
+        let s1: Vec<u32> = (1..=300).collect();
+        let s2: Vec<u32> = (1000..=1300).collect();
+        let s3: Vec<u32> = (2000..=2300).collect();
+        super::push_session_lru(
+            &mut sessions,
+            super::PrefixCheckpoint::dummy_with_kv_bytes_for_test(s1.clone(), 100),
+            2,
+            1024,
+        );
+        super::push_session_lru(
+            &mut sessions,
+            super::PrefixCheckpoint::dummy_with_kv_bytes_for_test(s2.clone(), 100),
+            2,
+            1024,
+        );
+        assert_eq!(sessions.len(), 2);
+
+        let mut s1_ext = s1.clone();
+        s1_ext.extend(301..=350);
+        super::push_session_lru(
+            &mut sessions,
+            super::PrefixCheckpoint::dummy_with_kv_bytes_for_test(s1_ext.clone(), 100),
+            2,
+            1024,
+        );
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].tokens, s2);
+        assert_eq!(sessions[1].tokens, s1_ext);
+
+        super::push_session_lru(
+            &mut sessions,
+            super::PrefixCheckpoint::dummy_with_kv_bytes_for_test(s3.clone(), 100),
+            2,
+            1024,
+        );
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].tokens, s1_ext);
+        assert_eq!(sessions[1].tokens, s3);
+    }
+
+    #[test]
+    fn static_prefix_protection_rejects_unrelated_shorter_overwrite() {
+        let existing_tokens: Vec<u32> = (1..=1000).collect();
+        let existing = super::PrefixCheckpoint::dummy_for_test(existing_tokens.clone(), true);
+        let unrelated_short: Vec<u32> = (5000..=5400).collect();
+        assert!(!super::should_save_static(
+            Some(&existing),
+            &unrelated_short
+        ));
+        let mut updated_same = existing_tokens[..600].to_vec();
+        updated_same.extend(9000..9200);
+        assert!(super::should_save_static(Some(&existing), &updated_same));
+        let longer: Vec<u32> = (5000..=6200).collect();
+        assert!(super::should_save_static(Some(&existing), &longer));
     }
 }

@@ -20,7 +20,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
 use tokio::runtime::Builder;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -576,7 +576,7 @@ fn streamed_answer(
         }
     });
     Sse::new(UnboundedReceiverStream::new(rx))
-        .keep_alive(KeepAlive::default())
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(5)))
         .into_response()
 }
 
@@ -808,6 +808,68 @@ fn prefix_cache_path() -> Option<std::path::PathBuf> {
         .map(|h| std::path::PathBuf::from(h).join(".cache/local-llm/static-prefix.ckpt"))
 }
 
+fn session_cache_path() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("LOCAL_LLM_SESSION_CACHE") {
+        let p = std::path::PathBuf::from(path);
+        return (!p.as_os_str().is_empty()).then_some(p);
+    }
+    std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".cache/local-llm/session-kv.ckpt"))
+}
+
+fn load_disk_checkpoint(
+    path: &Option<std::path::PathBuf>,
+    label: &str,
+    tag: &str,
+) -> Option<local_llm::gpu::model::PrefixCheckpoint> {
+    let p = match path.as_ref() {
+        Some(p) if p.exists() => p,
+        _ => return None,
+    };
+    match local_llm::gpu::model::PrefixCheckpoint::load_from_path(p, tag) {
+        Ok(ckpt) => {
+            eprintln!(
+                "loaded {label} cache: {} tokens ({})",
+                ckpt.tokens.len(),
+                p.display()
+            );
+            Some(ckpt)
+        }
+        Err(err) => {
+            eprintln!("{label} cache skipped: {err}");
+            None
+        }
+    }
+}
+
+fn sync_disk_checkpoint(
+    path: &Option<std::path::PathBuf>,
+    label: &str,
+    tag: &str,
+    ckpt: Option<&local_llm::gpu::model::PrefixCheckpoint>,
+    saved_ptr: &mut usize,
+    saved_len: &mut usize,
+) {
+    let (p, c) = match (path.as_ref(), ckpt) {
+        (Some(p), Some(c)) => (p, c),
+        _ => return,
+    };
+    let ptr = std::ptr::from_ref(c) as usize;
+    let len = c.tokens.len();
+    if ptr != *saved_ptr || len != *saved_len {
+        match c.save_to_path(p, tag) {
+            Ok(()) => {
+                *saved_ptr = ptr;
+                *saved_len = len;
+                eprintln!("saved {label} cache: {len} tokens ({})", p.display());
+            }
+            Err(err) => {
+                eprintln!("{label} cache save failed: {err}");
+            }
+        }
+    }
+}
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let drafts = match drafts_to_check(&words) {
@@ -827,6 +889,7 @@ fn main() {
     let model = open_model().expect("open our model");
     let cache_tag = model.cache_tag();
     let cache_path = prefix_cache_path();
+    let session_path = session_cache_path();
     let (queue, jobs) = mpsc::channel();
     let app = Arc::new(App {
         plain,
@@ -834,22 +897,11 @@ fn main() {
         last_id: AtomicU64::new(0),
     });
     let mut engine = GpuEngine::with_drafts(&model, drafts);
-    if let Some(path) = &cache_path
-        && path.exists()
-    {
-        match local_llm::gpu::model::PrefixCheckpoint::load_from_path(path, &cache_tag) {
-            Ok(ckpt) => {
-                eprintln!(
-                    "loaded prefix cache: {} tokens ({})",
-                    ckpt.tokens.len(),
-                    path.display()
-                );
-                engine.set_static_checkpoint(ckpt);
-            }
-            Err(err) => {
-                eprintln!("prefix cache skipped: {err}");
-            }
-        }
+    if let Some(ckpt) = load_disk_checkpoint(&cache_path, "prefix", &cache_tag) {
+        engine.set_static_checkpoint(ckpt);
+    }
+    if let Some(ckpt) = load_disk_checkpoint(&session_path, "session", &cache_tag) {
+        engine.add_session_checkpoint(ckpt);
     }
     eprintln!("ready: http://{address}/v1");
     let server = thread::spawn(move || serve(listener, app));
@@ -857,26 +909,30 @@ fn main() {
         .static_checkpoint()
         .map_or(0usize, |c| std::ptr::from_ref(c) as usize);
     let mut saved_ckpt_len = engine.static_checkpoint().map_or(0, |c| c.tokens.len());
+    let mut saved_sess_ptr = engine
+        .latest_session_checkpoint()
+        .map_or(0usize, |c| std::ptr::from_ref(c) as usize);
+    let mut saved_sess_len = engine
+        .latest_session_checkpoint()
+        .map_or(0, |c| c.tokens.len());
     for job in jobs {
         run_job(job, |job| answer_job(&full, &mut engine, job));
-        if let Some(path) = &cache_path
-            && let Some(ckpt) = engine.static_checkpoint()
-        {
-            let ptr = std::ptr::from_ref(ckpt) as usize;
-            let len = ckpt.tokens.len();
-            if ptr != saved_ckpt_ptr || len != saved_ckpt_len {
-                match ckpt.save_to_path(path, &cache_tag) {
-                    Ok(()) => {
-                        saved_ckpt_ptr = ptr;
-                        saved_ckpt_len = len;
-                        eprintln!("saved prefix cache: {len} tokens ({})", path.display());
-                    }
-                    Err(err) => {
-                        eprintln!("prefix cache save failed: {err}");
-                    }
-                }
-            }
-        }
+        sync_disk_checkpoint(
+            &cache_path,
+            "prefix",
+            &cache_tag,
+            engine.static_checkpoint(),
+            &mut saved_ckpt_ptr,
+            &mut saved_ckpt_len,
+        );
+        sync_disk_checkpoint(
+            &session_path,
+            "session",
+            &cache_tag,
+            engine.latest_session_checkpoint(),
+            &mut saved_sess_ptr,
+            &mut saved_sess_len,
+        );
     }
     server.join().expect("the server thread stopped");
 }
@@ -1079,14 +1135,18 @@ mod tests {
         let limit_text = format!("the limit is {}", local_llm::cpu::model::CONTEXT_LIMIT);
         let rows = [
             (
-                json!({"messages": [{"role": "tool", "content": "x"}]}),
-                "role tool is not supported".to_string(),
+                json!({"messages": [{"role": "critic", "content": "x"}]}),
+                "role critic is not supported".to_string(),
             ),
             (
-                json!({"messages": [{"role": "user", "content": "word ".repeat(local_llm::cpu::model::CONTEXT_LIMIT + 1000)}]}),
-                limit_text,
+                json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 0}),
+                "max_tokens must be a whole number of 1 or more, got 0".to_string(),
             ),
         ];
+        let too_long_msg =
+            local_llm::chat::too_long("the prompt", local_llm::cpu::model::CONTEXT_LIMIT + 1)
+                .expect("over-limit ids are refused");
+        assert!(too_long_msg.contains(&limit_text), "{too_long_msg}");
         for (body, want) in rows {
             let (status, _, text) = run(send(server.clone(), chat_request(&body.to_string())));
             assert_eq!(status, StatusCode::BAD_REQUEST);

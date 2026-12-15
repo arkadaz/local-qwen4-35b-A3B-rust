@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "the context holds 24576 tokens")]
+    #[should_panic(expected = "the context holds 1048576 tokens")]
     fn the_2049th_token_stops_the_model() {
         let model = Model::open(&format!("{TINY_KEY_DIR}/model")).expect("the tiny model opens");
         let mut state = State::new(&model);

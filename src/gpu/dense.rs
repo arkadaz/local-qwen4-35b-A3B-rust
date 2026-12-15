@@ -1,6 +1,7 @@
 use super::{
     BLOCK_THREADS, CHUNK_COLUMNS, DENSE_CHUNK, Gpu, Matrix, QUANT_BLOCK, ROUND_WIDTH,
-    WARPS_PER_BLOCK, WORD_BYTES, Weights, checked_columns, launch_blocks, matrix_bytes,
+    WARPS_PER_BLOCK, WIDE_MIN_COLS, WORD_BYTES, Weights, checked_columns, launch_blocks,
+    matrix_bytes,
 };
 use cuda_core::DeviceBuffer;
 
@@ -87,7 +88,16 @@ impl Gpu {
     pub fn is_dense_tiles(&self, name: &str) -> bool {
         let matrix = self.matrix(name);
         let is_int8 = matches!(&matrix.weights, Weights::Int8 { .. });
-        is_int8 && matrix.cols.is_multiple_of(QUANT_BLOCK)
+        is_int8 && matrix.cols >= WIDE_MIN_COLS && matrix.cols.is_multiple_of(QUANT_BLOCK)
+    }
+
+    pub fn is_dense_for(&self, name: &str, columns: usize) -> bool {
+        let matrix = self.matrix(name);
+        is_dense_matrix(matrix)
+            || (columns > ROUND_WIDTH
+                && matches!(&matrix.weights, Weights::Int8 { .. })
+                && matrix.cols >= WIDE_MIN_COLS
+                && matrix.cols.is_multiple_of(QUANT_BLOCK))
     }
 
     pub fn multiply_dense(&self, name: &str, q: &Quantized, y: &mut DeviceBuffer<f32>) {
@@ -198,8 +208,10 @@ impl Gpu {
         quantized: Option<&Quantized>,
         y: &mut DeviceBuffer<f32>,
     ) {
+        let matrix = self.matrix(name);
+        let columns = y.len() / matrix.rows;
         match quantized {
-            Some(q) if self.is_dense_tiles(name) => self.multiply_dense(name, q, y),
+            Some(q) if self.is_dense_for(name, columns) => self.multiply_dense(name, q, y),
             _ => self.multiply(name, x, y),
         }
     }
@@ -213,8 +225,9 @@ impl Gpu {
         y_a: &mut DeviceBuffer<f32>,
         y_b: &mut DeviceBuffer<f32>,
     ) {
+        let columns = y_a.len() / self.matrix(a).rows;
         match quantized {
-            Some(q) if self.is_dense_tiles(a) && self.is_dense_tiles(b) => {
+            Some(q) if self.is_dense_for(a, columns) && self.is_dense_for(b, columns) => {
                 self.multiply_dense_pair(a, b, q, y_a, y_b)
             }
             _ => {
@@ -222,6 +235,117 @@ impl Gpu {
                 self.multiply_read(b, x, quantized, y_b);
             }
         }
+    }
+
+    pub fn scaled_silu_quantize(&self, x: &DeviceBuffer<f32>, divisor: f32, q: &mut Quantized) {
+        if !x.len().is_multiple_of(QUANT_BLOCK) {
+            panic!(
+                "scaled_silu_quantize takes whole blocks of {QUANT_BLOCK} values, got {}",
+                x.len()
+            );
+        }
+        checked_quantized("scaled_silu_quantize", q, x.len());
+        let threads = x.len() / WORD_BYTES;
+        unsafe {
+            self.module.scaled_silu_quantize(
+                &self.stream,
+                launch_blocks(threads.div_ceil(BLOCK_THREADS), BLOCK_THREADS),
+                x,
+                divisor,
+                &mut q.words,
+            )
+        }
+        .expect("launch scaled_silu_quantize");
+    }
+
+    pub fn swiglu_quantize(
+        &self,
+        gate: &DeviceBuffer<f32>,
+        up: &DeviceBuffer<f32>,
+        act: &mut DeviceBuffer<f32>,
+        q: &mut Quantized,
+    ) {
+        if !act.len().is_multiple_of(QUANT_BLOCK) {
+            panic!(
+                "swiglu_quantize takes whole blocks of {QUANT_BLOCK} values, got {}",
+                act.len()
+            );
+        }
+        checked_quantized("swiglu_quantize", q, act.len());
+        let threads = act.len() / WORD_BYTES;
+        unsafe {
+            self.module.swiglu_quantize(
+                &self.stream,
+                launch_blocks(threads.div_ceil(BLOCK_THREADS), BLOCK_THREADS),
+                gate,
+                up,
+                act,
+                &mut q.words,
+            )
+        }
+        .expect("launch swiglu_quantize");
+    }
+
+    pub fn rms_norm_quantize(
+        &self,
+        x: &DeviceBuffer<f32>,
+        weight: &DeviceBuffer<f32>,
+        group: usize,
+        eps: f32,
+        out: &mut DeviceBuffer<f32>,
+        q: &mut Quantized,
+    ) {
+        if !group.is_multiple_of(QUANT_BLOCK) || !x.len().is_multiple_of(group) {
+            panic!(
+                "rms_norm_quantize needs group multiple of {QUANT_BLOCK}, got {group} for {}",
+                x.len()
+            );
+        }
+        checked_quantized("rms_norm_quantize", q, x.len());
+        unsafe {
+            self.module.rms_norm_groups_quantize(
+                &self.stream,
+                launch_blocks(x.len() / group, BLOCK_THREADS),
+                x,
+                weight,
+                group as u32,
+                eps,
+                out,
+                &mut q.words,
+            )
+        }
+        .expect("launch rms_norm_groups_quantize");
+    }
+
+    pub fn gated_rms_norm_quantize(
+        &self,
+        core: &DeviceBuffer<f32>,
+        gate: &DeviceBuffer<f32>,
+        weight: &DeviceBuffer<f32>,
+        eps: f32,
+        q: &mut Quantized,
+    ) {
+        let size = weight.len();
+        if !size.is_multiple_of(QUANT_BLOCK) || !core.len().is_multiple_of(size) {
+            panic!(
+                "gated_rms_norm_quantize needs head size multiple of {QUANT_BLOCK}, got {size} for {}",
+                core.len()
+            );
+        }
+        checked_quantized("gated_rms_norm_quantize", q, core.len());
+        let groups = core.len() / size;
+        unsafe {
+            self.module.gated_rms_norm_quantize(
+                &self.stream,
+                launch_blocks(groups.div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
+                core,
+                gate,
+                weight,
+                eps,
+                &mut q.words,
+            )
+        }
+        .expect("launch gated_rms_norm_quantize");
     }
 }
 
@@ -509,5 +633,166 @@ mod tests {
         assert!(!bf16_gpu.is_dense("dense.kind.bf16"), "BF16");
         std::fs::remove_dir_all(&int8_dir).expect("remove the test folder");
         std::fs::remove_dir_all(&bf16_dir).expect("remove the test folder");
+    }
+
+    #[test]
+    fn fused_quantize_kernels_match_unfused_quantize() {
+        let gpu = Gpu::start().expect("start the GPU");
+        let n = 64 * 128;
+        let x_host: Vec<f32> = (0..n).map(|i| ((i % 97) as f32 - 48.0) * 0.03).collect();
+        let g_host: Vec<f32> = (0..n).map(|i| ((i % 53) as f32 - 26.0) * 0.05).collect();
+        let w_host: Vec<f32> = (0..128).map(|i| 0.5 + (i % 17) as f32 * 0.02).collect();
+        let x = DeviceBuffer::from_host(&gpu.stream, &x_host).expect("x");
+        let g = DeviceBuffer::from_host(&gpu.stream, &g_host).expect("g");
+        let w = DeviceBuffer::from_host(&gpu.stream, &w_host).expect("w");
+        let mut out_ref = DeviceBuffer::<f32>::zeroed(&gpu.stream, n).expect("out_ref");
+        let mut out_fused = DeviceBuffer::<f32>::zeroed(&gpu.stream, n).expect("out_fused");
+        let mut q_ref = gpu.quantized(n);
+        let mut q_fused = gpu.quantized(n);
+
+        // 1. scaled_silu_quantize vs scaled_silu + quantize
+        unsafe {
+            gpu.module.scaled_silu(
+                &gpu.stream,
+                cuda_core::LaunchConfig::for_num_elems(n as u32),
+                &x,
+                4.0,
+                &mut out_ref,
+            )
+        }
+        .expect("scaled_silu");
+        gpu.quantize(&out_ref, &mut q_ref);
+        gpu.scaled_silu_quantize(&x, 4.0, &mut q_fused);
+        assert_eq!(
+            q_fused.words.to_host_vec(&gpu.stream).expect("fused"),
+            q_ref.words.to_host_vec(&gpu.stream).expect("ref"),
+            "scaled_silu_quantize mismatch"
+        );
+
+        // 2. swiglu_quantize vs swiglu + quantize
+        unsafe {
+            gpu.module.swiglu(
+                &gpu.stream,
+                cuda_core::LaunchConfig::for_num_elems(n as u32),
+                &g,
+                &x,
+                0,
+                &mut out_ref,
+            )
+        }
+        .expect("swiglu");
+        gpu.quantize(&out_ref, &mut q_ref);
+        gpu.swiglu_quantize(&g, &x, &mut out_fused, &mut q_fused);
+        assert_eq!(
+            out_fused.to_host_vec(&gpu.stream).expect("out_fused"),
+            out_ref.to_host_vec(&gpu.stream).expect("out_ref"),
+            "swiglu_quantize output mismatch"
+        );
+        assert_eq!(
+            q_fused.words.to_host_vec(&gpu.stream).expect("q_fused"),
+            q_ref.words.to_host_vec(&gpu.stream).expect("q_ref"),
+            "swiglu_quantize q mismatch"
+        );
+
+        // 3. rms_norm_quantize vs rms_norm_groups + quantize
+        unsafe {
+            gpu.module.rms_norm_groups(
+                &gpu.stream,
+                super::launch_blocks(n / 128, super::BLOCK_THREADS),
+                &x,
+                &w,
+                128,
+                1e-6,
+                &mut out_ref,
+            )
+        }
+        .expect("rms_norm_groups");
+        gpu.quantize(&out_ref, &mut q_ref);
+        gpu.rms_norm_quantize(&x, &w, 128, 1e-6, &mut out_fused, &mut q_fused);
+        assert_eq!(
+            out_fused.to_host_vec(&gpu.stream).expect("out_fused"),
+            out_ref.to_host_vec(&gpu.stream).expect("out_ref"),
+            "rms_norm_quantize output mismatch"
+        );
+        assert_eq!(
+            q_fused.words.to_host_vec(&gpu.stream).expect("q_fused"),
+            q_ref.words.to_host_vec(&gpu.stream).expect("q_ref"),
+            "rms_norm_quantize q mismatch"
+        );
+
+        // 4. gated_rms_norm_quantize vs gated_rms_norm + quantize
+        unsafe {
+            gpu.module.gated_rms_norm(
+                &gpu.stream,
+                cuda_core::LaunchConfig::for_num_elems(n as u32),
+                &x,
+                &g,
+                &w,
+                1e-6,
+                &mut out_ref,
+            )
+        }
+        .expect("gated_rms_norm");
+        gpu.quantize(&out_ref, &mut q_ref);
+        gpu.gated_rms_norm_quantize(&x, &g, &w, 1e-6, &mut q_fused);
+        let ref_words = q_ref.words.to_host_vec(&gpu.stream).expect("q_ref");
+        let fused_words = q_fused.words.to_host_vec(&gpu.stream).expect("q_fused");
+        let word_count = n / 4;
+        for b in 0..(n / 32) {
+            let s_ref = f32::from_bits(ref_words[word_count + b]);
+            let s_fused = f32::from_bits(fused_words[word_count + b]);
+            assert!(
+                (s_ref - s_fused).abs() <= 1e-5,
+                "gated_rms_norm_quantize scale block {b}: {s_ref} vs {s_fused}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_dense_tiles_and_pair_match_host_on_64_columns() {
+        let cols = 256;
+        let rows_a = 44;
+        let rows_b = 36;
+        let columns = 64;
+        let a_vals: Vec<f32> = (0..rows_a * cols).map(fraction).collect();
+        let b_vals: Vec<f32> = (0..rows_b * cols).map(|i| fraction(i) * 0.5).collect();
+        let matrices = [
+            (
+                "dense.split.a".to_string(),
+                [rows_a, cols],
+                bf16_bytes(&a_vals),
+            ),
+            (
+                "dense.split.b".to_string(),
+                [rows_b, cols],
+                bf16_bytes(&b_vals),
+            ),
+        ];
+        let (weights, dir) = bf16_folder("local-llm-gpu-dense-split-64", &matrices);
+        let mut gpu = Gpu::start().expect("start the GPU");
+        gpu.upload_matrices(&weights, true, true)
+            .expect("upload matrices in 8 bits");
+        let x_host: Vec<f32> = (0..columns * cols).map(|i| fraction(i + 7)).collect();
+        let x = DeviceBuffer::from_host(&gpu.stream, &x_host).expect("x");
+        let mut q = gpu.quantized(columns * cols);
+        gpu.quantize(&x, &mut q);
+        let mut y_a = DeviceBuffer::<f32>::zeroed(&gpu.stream, columns * rows_a).expect("y_a");
+        let mut y_b = DeviceBuffer::<f32>::zeroed(&gpu.stream, columns * rows_b).expect("y_b");
+        gpu.multiply_dense_pair("dense.split.a", "dense.split.b", &q, &mut y_a, &mut y_b);
+        let mut one_a = DeviceBuffer::<f32>::zeroed(&gpu.stream, columns * rows_a).expect("one_a");
+        let mut one_b = DeviceBuffer::<f32>::zeroed(&gpu.stream, columns * rows_b).expect("one_b");
+        gpu.multiply_dense("dense.split.a", &q, &mut one_a);
+        gpu.multiply_dense("dense.split.b", &q, &mut one_b);
+        assert_eq!(
+            bits_of(&y_a.to_host_vec(&gpu.stream).expect("y_a")),
+            bits_of(&one_a.to_host_vec(&gpu.stream).expect("one_a")),
+            "split pair a != single a"
+        );
+        assert_eq!(
+            bits_of(&y_b.to_host_vec(&gpu.stream).expect("y_b")),
+            bits_of(&one_b.to_host_vec(&gpu.stream).expect("one_b")),
+            "split pair b != single b"
+        );
+        std::fs::remove_dir_all(&dir).expect("remove the test folder");
     }
 }
