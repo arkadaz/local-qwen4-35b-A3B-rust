@@ -197,8 +197,10 @@ main  [src/bin/compare_radixark.rs]
     dequantized  [src/bin/compare_radixark.rs]  ...
 
 main  [src/bin/generate.rs]
+  command_of  [src/answer.rs]
+    drafts_of  [src/answer.rs]
+  stop  [src/bin/generate.rs]
   prompt_of  [src/bin/generate.rs]
-  usage  [src/bin/generate.rs]
   load_tokenizers  [src/chat.rs]
     tokenizer_of  [src/chat.rs]
   chat_ids  [src/chat.rs]
@@ -223,6 +225,11 @@ main  [src/bin/generate.rs]
   answer_on_gpu  [src/bin/generate.rs]
     open_model  [src/answer.rs]
       GpuModel.open_with_dflash  [src/gpu/model.rs]
+        Steps.from_environment  [src/gpu/model.rs]
+          Steps.from_names  [src/gpu/model.rs]
+            Steps.from_list  [src/gpu/model.rs]
+              unknown_step  [src/gpu/model.rs]
+          unknown_step  [src/gpu/model.rs]
         WeightSet.open_dir  [src/weights.rs]
           safetensors_paths  [src/weights.rs]
           WeightFile.open  [src/weights.rs]
@@ -269,8 +276,11 @@ main  [src/bin/generate.rs]
         read_use  [src/gpu/expert_use.rs]
           ExpertUse.parse  [src/gpu/expert_use.rs]
             line_counts  [src/gpu/expert_use.rs]
-        Gpu.open_with_dflash  [src/gpu/mod.rs]
+        Steps.swaps_on  [src/gpu/model.rs]  (guess)
+        Gpu.open_with_options  [src/gpu/mod.rs]
           Gpu.start  [src/gpu/mod.rs]
+            Swaps.new  [src/gpu/swaps.rs]
+              Usage.new  [src/gpu/swaps.rs]
           Gpu.load_weights  [src/gpu/mod.rs]  (guess)
         report_placement  [src/gpu/model.rs]
           Placement.vram_experts  [src/gpu/mod.rs]
@@ -297,23 +307,38 @@ main  [src/bin/generate.rs]
           WeightSet.read_through  [src/weights.rs]
           read_codebooks  [src/gpu/model.rs]
             WeightSet.read_through  [src/weights.rs]
-    GpuEngine.new  [src/answer.rs]
+    GpuEngine.with_drafts  [src/answer.rs]
       GpuModel.new_state  [src/gpu/model.rs]
         GpuModel.kept  [src/gpu/model.rs]
           GpuModel.zeroed  [src/gpu/model.rs]
           GpuModel.streams_len  [src/gpu/model.rs]
           GpuModel.ple_history_len  [src/gpu/model.rs]
           new_recent_ids  [src/cpu/ngram.rs]
+          GpuModel.delta_pool  [src/gpu/model.rs]
+            GpuModel.delta_layer_indices  [src/gpu/model.rs]
+              GpuModel.layer_kind  [src/gpu/model.rs]
+            GpuModel.delta_heads_len  [src/gpu/model.rs]
+            GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.view_of  [src/gpu/mod.rs]
+            GpuModel.copy_back  [src/gpu/model.rs]
+            delta_name  [src/gpu/model.rs]
+              layer_prefix  [src/gpu/model.rs]
+            GpuModel.delta_channels  [src/gpu/model.rs]
+            GpuModel.delta_memory_len  [src/gpu/model.rs]
+            GpuModel.delta_history_len  [src/gpu/model.rs]
+              GpuModel.delta_channels  [src/gpu/model.rs]
           GpuModel.experts_count  [src/gpu/model.rs]
             GpuModel.tensor  [src/gpu/model.rs]
               WeightSet.tensor  [src/weights.rs]
             mlp_name  [src/gpu/model.rs]
               layer_prefix  [src/gpu/model.rs]
           Gpu.expert_work  [src/gpu/mod.rs]
+            Swaps.restart_counts  [src/gpu/swaps.rs]  (guess)
           GpuModel.delta_layers  [src/gpu/model.rs]
-            GpuModel.delta_layer  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-              GpuModel.delta_channels  [src/gpu/model.rs]
+            GpuModel.delta_memory_len  [src/gpu/model.rs]
+            GpuModel.delta_history_len  [src/gpu/model.rs]  ...
+            GpuModel.delta_layer_indices  [src/gpu/model.rs]  ...
+            Gpu.view_of  [src/gpu/mod.rs]
           GpuModel.attention_layers  [src/gpu/model.rs]
             key_value_width  [src/gpu/model.rs]
             GpuModel.attention_layer  [src/gpu/model.rs]
@@ -335,386 +360,32 @@ main  [src/bin/generate.rs]
           GpuModel.new_fuse  [src/gpu/model.rs]
             GpuModel.streams_len  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]
+              quantized_words  [src/gpu/dense.rs]
           GpuModel.new_check  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
             GpuModel.streams_len  [src/gpu/model.rs]
           GpuModel.zeroed  [src/gpu/model.rs]
+          Gpu.quantized  [src/gpu/dense.rs]  ...
           GpuModel.delta_scratch  [src/gpu/model.rs]
             GpuModel.delta_channels  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]  ...
           GpuModel.attention_scratch  [src/gpu/model.rs]
             query_width  [src/gpu/model.rs]
             key_value_width  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]  ...
           GpuModel.moe_scratch  [src/gpu/model.rs]
             GpuModel.experts_count  [src/gpu/model.rs]  ...
             GpuModel.tensor  [src/gpu/model.rs]  ...
             mlp_name  [src/gpu/model.rs]  ...
             GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]  ...
           GpuModel.new_dflash_round  [src/gpu/model.rs]
             dflash_key_value_width  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
-    answer  [src/answer.rs]
-      Engine.feed_round  [src/answer.rs]
-        GpuEngine.feed_round  [src/answer.rs]  (impl)
-          GpuModel.feed_round  [src/gpu/model.rs]
-            GpuModel.feed_round_with  [src/gpu/model.rs]
-              check_round_limit  [src/gpu/model.rs]
-              GpuModel.feed_in_round  [src/gpu/model.rs]
-                GpuModel.feed_lane  [src/gpu/model.rs]
-                  Gpu.host_time  [src/gpu/mod.rs]
-                    Gpu.timer_on  [src/gpu/mod.rs]
-                    Gpu.with_timer  [src/gpu/mod.rs]
-                    Timer.add_host  [src/gpu/timer.rs]  (guess)
-                  GpuModel.stage_round  [src/gpu/model.rs]
-                    GpuModel.streams_len  [src/gpu/model.rs]
-                    embedding_streams  [src/cpu/model.rs]
-                      bf16_weight  [src/cpu/math.rs]
-                        WeightSet.tensor  [src/weights.rs]
-                        Dtype.name  [src/weights.rs]
-                        WeightSet.bytes  [src/weights.rs]
-                      bf16_bytes_to_f32  [src/formats.rs]  ...
-                    ple_embeddings  [src/cpu/ngram.rs]
-                      ngram_embeddings  [src/cpu/ngram.rs]
-                        shifted_token  [src/cpu/ngram.rs]
-                        read_hashing  [src/cpu/ngram.rs]
-                          i64_values  [src/cpu/ngram.rs]
-                            WeightSet.bytes  [src/weights.rs]
-                          ple_name  [src/cpu/ngram.rs]
-                        row_ids  [src/cpu/ngram.rs]
-                          mixed_hash  [src/cpu/ngram.rs]
-                        ngram_row  [src/cpu/ngram.rs]
-                          WeightSet.tensor  [src/weights.rs]
-                          shard_name  [src/cpu/ngram.rs]
-                            ple_name  [src/cpu/ngram.rs]
-                          WeightSet.bytes  [src/weights.rs]
-                          Dtype.size  [src/weights.rs]  (guess)
-                          bf16_bytes_to_f32  [src/formats.rs]  ...
-                          f32_at  [src/cpu/ngram.rs]
-                            Dtype.size  [src/weights.rs]  (guess)
-                          from_fp8  [src/formats.rs]
-                  GpuModel.capture_round  [src/gpu/model.rs]
-                    Gpu.begin_capture  [src/gpu/mod.rs]
-                      Timer.clear_plan  [src/gpu/timer.rs]
-                      Gpu.with_timer  [src/gpu/mod.rs]
-                      Gpu.mark  [src/gpu/mod.rs]
-                        Gpu.timer_on  [src/gpu/mod.rs]
-                        Gpu.is_capturing  [src/gpu/mod.rs]
-                        Gpu.with_timer  [src/gpu/mod.rs]
-                        Timer.mark  [src/gpu/timer.rs]  (guess)
-                    GpuModel.upload_inputs  [src/gpu/model.rs]
-                      GpuModel.upload  [src/gpu/model.rs]
-                      GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
-                        GpuModel.upload  [src/gpu/model.rs]
-                    GpuModel.run_round  [src/gpu/model.rs]
-                      GpuModel.run_layer  [src/gpu/model.rs]
-                        GpuModel.ple  [src/gpu/model.rs]
-                          GpuModel.ple_gated  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]
-                              Gpu.matrix  [src/gpu/mod.rs]
-                              checked_columns  [src/gpu/mod.rs]
-                              Gpu.launch_bf16  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                              bf16_kernel_for  [src/gpu/mod.rs]
-                              Gpu.launch_int8  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                              int8_kernel_for  [src/gpu/mod.rs]
-                              Gpu.launch_int8_matmul  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                            ple_name  [src/cpu/ngram.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]
-                              GpuModel.rms_norm_with  [src/gpu/model.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                          GpuModel.ple_conv  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            ple_name  [src/cpu/ngram.rs]
-                            GpuModel.column  [src/gpu/model.rs]
-                              Gpu.view_of  [src/gpu/mod.rs]
-                            GpuModel.copy_back  [src/gpu/model.rs]
-                          GpuModel.add  [src/gpu/model.rs]
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                        GpuModel.hyper_mix  [src/gpu/model.rs]
-                          layer_prefix  [src/gpu/model.rs]
-                          GpuModel.mix  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                        GpuModel.save_tap  [src/gpu/model.rs]
-                          GpuModel.column  [src/gpu/model.rs]  ...
-                          Gpu.view_of  [src/gpu/mod.rs]
-                          GpuModel.copy_back  [src/gpu/model.rs]
-                          Gpu.mark  [src/gpu/mod.rs]  ...
-                        GpuModel.block_output  [src/gpu/model.rs]
-                          GpuModel.layer_kind  [src/gpu/model.rs]
-                          GpuModel.delta_net  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                            delta_name  [src/gpu/model.rs]
-                              layer_prefix  [src/gpu/model.rs]
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.delta_conv  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              GpuModel.copy_back  [src/gpu/model.rs]
-                              Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.delta_step  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              launch_blocks  [src/gpu/mod.rs]
-                              Gpu.mark  [src/gpu/mod.rs]  ...
-                              GpuModel.copy_back  [src/gpu/model.rs]
-                            GpuModel.delta_gated_norm  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                          GpuModel.attention  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                            attention_name  [src/gpu/model.rs]
-                              layer_prefix  [src/gpu/model.rs]
-                            GpuModel.split_query_gate  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.attention_column  [src/gpu/model.rs]
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              GpuModel.rotary  [src/gpu/model.rs]
-                                GpuModel.rotary_with  [src/gpu/model.rs]
-                                  GpuModel.rotary  [src/gpu/model.rs]  ...
-                              GpuModel.kv_append  [src/gpu/model.rs]
-                              GpuModel.attend  [src/gpu/model.rs]
-                                GpuModel.attend_with  [src/gpu/model.rs]
-                                  GpuModel.attend  [src/gpu/model.rs]  ...
-                                  launch_blocks  [src/gpu/mod.rs]
-                                key_value_width  [src/gpu/model.rs]
-                            GpuModel.mul_sigmoid  [src/gpu/model.rs]
-                        GpuModel.inject  [src/gpu/model.rs]
-                        GpuModel.moe  [src/gpu/model.rs]
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          mlp_name  [src/gpu/model.rs]  ...
-                          GpuModel.tensor  [src/gpu/model.rs]  ...
-                          Gpu.mark  [src/gpu/mod.rs]  ...
-                          GpuModel.moe_batched  [src/gpu/model.rs]
-                            mlp_name  [src/gpu/model.rs]  ...
-                            GpuModel.shared_expert  [src/gpu/model.rs]
-                              Gpu.multiply  [src/gpu/mod.rs]  ...
-                              mlp_name  [src/gpu/model.rs]  ...
-                              GpuModel.swiglu  [src/gpu/model.rs]
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            Gpu.choose_experts  [src/gpu/mod.rs]
-                              Gpu.expert_layer  [src/gpu/mod.rs]
-                              round_columns  [src/gpu/mod.rs]
-                              launch_blocks  [src/gpu/mod.rs]
-                            Gpu.multiply_experts  [src/gpu/mod.rs]
-                              Gpu.expert_layer  [src/gpu/mod.rs]
-                              round_columns  [src/gpu/mod.rs]
-                              Gpu.pinned_view  [src/gpu/mod.rs]
-                              launch_blocks  [src/gpu/mod.rs]
-                            Gpu.combine_experts  [src/gpu/mod.rs]
-                          GpuModel.read_router  [src/gpu/model.rs]
-                          pick_experts  [src/gpu/mod.rs]
-                            ranks_of  [src/gpu/mod.rs]
-                              rank_in_column  [src/gpu/mod.rs]
-                                Timer.take  [src/gpu/timer.rs]  (guess)
-                            count_picks  [src/gpu/mod.rs]
-                            ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
-                            flags_below  [src/gpu/mod.rs]
-                          GpuModel.moe_one_by_one  [src/gpu/model.rs]
-                            GpuModel.routed_expert  [src/gpu/model.rs]
-                              GpuModel.expert_multiply  [src/gpu/model.rs]
-                                GpuModel.tensor  [src/gpu/model.rs]  ...
-                                WeightSet.bytes  [src/weights.rs]
-                                Gpu.multiply_bf16_expert  [src/gpu/mod.rs]
-                              mlp_name  [src/gpu/model.rs]  ...
-                              GpuModel.swiglu  [src/gpu/model.rs]
-                            GpuModel.add_scaled  [src/gpu/model.rs]
-                            GpuModel.shared_expert  [src/gpu/model.rs]  ...
-                            GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
-                      GpuModel.run_dflash_fill  [src/gpu/model.rs]
-                        GpuModel.fill_context  [src/gpu/model.rs]
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                        Gpu.multiply  [src/gpu/mod.rs]  ...
-                        dflash_layer_name  [src/gpu/model.rs]
-                        GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        GpuModel.rotary_with  [src/gpu/model.rs]  ...
-                        GpuModel.kv_append  [src/gpu/model.rs]
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.run_check  [src/gpu/model.rs]
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        GpuModel.mix  [src/gpu/model.rs]  ...
-                        Gpu.multiply  [src/gpu/mod.rs]  ...
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.gather_hidden  [src/gpu/model.rs]
-                        GpuModel.streams_len  [src/gpu/model.rs]
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        Gpu.view_of  [src/gpu/mod.rs]
-                      GpuModel.column  [src/gpu/model.rs]  ...
-                      GpuModel.copy_back  [src/gpu/model.rs]
-                      GpuModel.run_mtp  [src/gpu/model.rs]
-                        GpuModel.upload  [src/gpu/model.rs]
-                        GpuModel.fuse  [src/gpu/model.rs]
-                          GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                          GpuModel.streams_len  [src/gpu/model.rs]
-                          GpuModel.column  [src/gpu/model.rs]  ...
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          GpuModel.add  [src/gpu/model.rs]
-                        GpuModel.run_layer  [src/gpu/model.rs]  ...
-                    Gpu.end_capture  [src/gpu/mod.rs]
-                      Gpu.take_marks  [src/gpu/mod.rs]
-                        Timer.take_plan  [src/gpu/timer.rs]  (guess)
-                  Gpu.launch_graph  [src/gpu/mod.rs]
-                    Gpu.launch  [src/gpu/mod.rs]
-                    Gpu.with_timer  [src/gpu/mod.rs]
-                    Timer.collect  [src/gpu/timer.rs]  (guess)
-                  GpuModel.upload_inputs  [src/gpu/model.rs]  ...
-                  GpuModel.run_round  [src/gpu/model.rs]  ...
-                  GpuModel.finish_round  [src/gpu/model.rs]
-                GpuModel.new_round  [src/gpu/model.rs]  ...
-        Profiled.feed_round  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]
-            milliseconds  [src/bin/profile.rs]
-      Engine.scores  [src/answer.rs]
-        GpuEngine.scores  [src/answer.rs]  (impl)
-          GpuModel.scores  [src/gpu/model.rs]
-            Gpu.host_time  [src/gpu/mod.rs]  ...
-            GpuModel.final_mix  [src/gpu/model.rs]
-              GpuModel.mix  [src/gpu/model.rs]  ...
-            Gpu.multiply  [src/gpu/mod.rs]  ...
-        Profiled.scores  [src/bin/profile.rs]  (impl)
-          Profiled.reading_section  [src/bin/profile.rs]
-            milliseconds  [src/bin/profile.rs]
-            GpuModel.take_timings  [src/gpu/model.rs]
-              Gpu.take_timings  [src/gpu/mod.rs]
-                Timer.take  [src/gpu/timer.rs]  (guess)
-            GpuEngine.pick_homes  [src/answer.rs]
-              GpuModel.pick_homes  [src/gpu/model.rs]
-                Gpu.read_pick_homes  [src/gpu/mod.rs]
-                  Gpu.count_tables  [src/gpu/mod.rs]
-                    layer_number  [src/gpu/mod.rs]
-                      ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
-                  Gpu.expert_layer  [src/gpu/mod.rs]
-          Profiled.timed  [src/bin/profile.rs]  ...
-      argmax  [src/answer.rs]
-        top_index  [src/cpu/check.rs]
-      Run.choose  [src/answer.rs]
-        decode  [src/answer.rs]
-        printable_text  [src/answer.rs]
-        send_piece  [src/answer.rs]
-      Engine.draft_width  [src/answer.rs]
-        GpuEngine.draft_width  [src/answer.rs]  (impl)
-          GpuModel.draft_width  [src/gpu/model.rs]
-        Profiled.draft_width  [src/bin/profile.rs]  (impl)
-          GpuEngine.draft_width  [src/answer.rs]  ...
-      Engine.feed  [src/answer.rs]
-        GpuEngine.feed  [src/answer.rs]  (impl)
-          GpuModel.feed  [src/gpu/model.rs]
-            GpuModel.feed_round  [src/gpu/model.rs]  ...
-        Profiled.feed  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Engine.draft  [src/answer.rs]
-        GpuEngine.draft  [src/answer.rs]  (impl)
-          GpuModel.has_dflash  [src/gpu/model.rs]
-          GpuModel.draft_block  [src/gpu/model.rs]
-            GpuModel.draft_block_with  [src/gpu/model.rs]
-              GpuModel.new_block  [src/gpu/model.rs]
-                dflash_key_value_width  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.stage_block  [src/gpu/model.rs]
-                embedding_streams  [src/cpu/model.rs]  ...
-              GpuModel.capture_block  [src/gpu/model.rs]
-                Gpu.begin_capture  [src/gpu/mod.rs]  ...
-                GpuModel.run_block  [src/gpu/model.rs]
-                  GpuModel.upload  [src/gpu/model.rs]
-                  GpuModel.block_attention  [src/gpu/model.rs]
-                    dflash_layer_name  [src/gpu/model.rs]
-                    GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    GpuModel.grouped_conv  [src/gpu/model.rs]
-                    GpuModel.block_column  [src/gpu/model.rs]
-                      GpuModel.column  [src/gpu/model.rs]  ...
-                      GpuModel.rotary_with  [src/gpu/model.rs]  ...
-                      GpuModel.kv_append  [src/gpu/model.rs]
-                      GpuModel.attend_with  [src/gpu/model.rs]  ...
-                      dflash_key_value_width  [src/gpu/model.rs]
-                    GpuModel.add_scaled  [src/gpu/model.rs]
-                  GpuModel.block_mlp  [src/gpu/model.rs]
-                    dflash_layer_name  [src/gpu/model.rs]
-                    GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    GpuModel.grouped_conv  [src/gpu/model.rs]
-                    GpuModel.swiglu  [src/gpu/model.rs]
-                    GpuModel.add_scaled  [src/gpu/model.rs]
-                  Gpu.mark  [src/gpu/mod.rs]  ...
-                  GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                  GpuModel.block_scores  [src/gpu/model.rs]
-                    Gpu.view_of  [src/gpu/mod.rs]
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    Gpu.mark  [src/gpu/mod.rs]  ...
-                Gpu.end_capture  [src/gpu/mod.rs]  ...
-              Gpu.launch_graph  [src/gpu/mod.rs]  ...
-              GpuModel.run_block  [src/gpu/model.rs]  ...
-              GpuModel.pick_block  [src/gpu/model.rs]
-                Gpu.host_time  [src/gpu/mod.rs]  ...
-                WeightSet.bytes  [src/weights.rs]
-                select  [src/gpu/selector.rs]
-                  top_candidates  [src/gpu/selector.rs]
-                    ranking  [src/gpu/selector.rs]
-                  codebook_row  [src/gpu/selector.rs]
-                    bf16_bytes_to_f32  [src/formats.rs]  ...
-                  best_candidate  [src/gpu/selector.rs]
-                    codebook_row  [src/gpu/selector.rs]  ...
-                    path_score  [src/gpu/selector.rs]
-                    ranking  [src/gpu/selector.rs]
-          GpuModel.draft  [src/gpu/model.rs]
-            GpuModel.draft_with  [src/gpu/model.rs]
-              GpuModel.has_drafter  [src/gpu/model.rs]
-              GpuModel.stage_draft  [src/gpu/model.rs]
-                GpuModel.streams_len  [src/gpu/model.rs]
-                embedding_streams  [src/cpu/model.rs]  ...
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.capture_draft  [src/gpu/model.rs]
-                Gpu.begin_capture  [src/gpu/mod.rs]  ...
-                GpuModel.run_draft  [src/gpu/model.rs]
-                  GpuModel.upload_fuse_embedding  [src/gpu/model.rs]  ...
-                  GpuModel.gather_hidden  [src/gpu/model.rs]  ...
-                  GpuModel.run_mtp  [src/gpu/model.rs]  ...
-                  GpuModel.mix  [src/gpu/model.rs]  ...
-                  Gpu.multiply  [src/gpu/mod.rs]  ...
-                Gpu.end_capture  [src/gpu/mod.rs]  ...
-              Gpu.launch_graph  [src/gpu/mod.rs]  ...
-              GpuModel.run_draft  [src/gpu/model.rs]  ...
-              top_index  [src/cpu/check.rs]
-        Profiled.draft  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Engine.check  [src/answer.rs]
-        GpuEngine.check  [src/answer.rs]  (impl)
-          GpuModel.check  [src/gpu/model.rs]
-            GpuModel.check_with  [src/gpu/model.rs]
-              check_round_limit  [src/gpu/model.rs]
-              GpuModel.new_round  [src/gpu/model.rs]  ...
-              GpuModel.ensure_saved  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-              GpuModel.feed_lane  [src/gpu/model.rs]  ...
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.check_rows  [src/gpu/model.rs]
-        Profiled.check  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      leading_matches  [src/answer.rs]
-        argmax  [src/answer.rs]  ...
-      Engine.keep  [src/answer.rs]
-        GpuEngine.keep  [src/answer.rs]  (impl)
-          GpuModel.keep  [src/gpu/model.rs]
-            Gpu.host_time  [src/gpu/mod.rs]  ...
-            GpuModel.roll_back  [src/gpu/model.rs]
-              GpuModel.copy_back  [src/gpu/model.rs]
-              GpuModel.column  [src/gpu/model.rs]  ...
-              Gpu.timer_on  [src/gpu/mod.rs]
-        Profiled.keep  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Run.choose_drafts  [src/answer.rs]
-        Run.choose  [src/answer.rs]  ...
-      decode  [src/answer.rs]
-      send_piece  [src/answer.rs]
+            Gpu.quantized  [src/gpu/dense.rs]  ...
 
 main  [src/bin/inventory.rs]
   read_headers  [src/bin/inventory.rs]
@@ -773,6 +444,11 @@ main  [src/bin/profile.rs]
   profile_on_gpu  [src/bin/profile.rs]
     open_model  [src/answer.rs]
       GpuModel.open_with_dflash  [src/gpu/model.rs]
+        Steps.from_environment  [src/gpu/model.rs]
+          Steps.from_names  [src/gpu/model.rs]
+            Steps.from_list  [src/gpu/model.rs]
+              unknown_step  [src/gpu/model.rs]
+          unknown_step  [src/gpu/model.rs]
         WeightSet.open_dir  [src/weights.rs]
           safetensors_paths  [src/weights.rs]
           WeightFile.open  [src/weights.rs]
@@ -819,8 +495,11 @@ main  [src/bin/profile.rs]
         read_use  [src/gpu/expert_use.rs]
           ExpertUse.parse  [src/gpu/expert_use.rs]
             line_counts  [src/gpu/expert_use.rs]
-        Gpu.open_with_dflash  [src/gpu/mod.rs]
+        Steps.swaps_on  [src/gpu/model.rs]  (guess)
+        Gpu.open_with_options  [src/gpu/mod.rs]
           Gpu.start  [src/gpu/mod.rs]
+            Swaps.new  [src/gpu/swaps.rs]
+              Usage.new  [src/gpu/swaps.rs]
           Gpu.load_weights  [src/gpu/mod.rs]  (guess)
         report_placement  [src/gpu/model.rs]
           Placement.vram_experts  [src/gpu/mod.rs]
@@ -851,428 +530,98 @@ main  [src/bin/profile.rs]
       Gpu.start_timer  [src/gpu/mod.rs]
     Profiled.new  [src/bin/profile.rs]
       GpuEngine.new  [src/answer.rs]
-        GpuModel.new_state  [src/gpu/model.rs]
-          GpuModel.kept  [src/gpu/model.rs]
-            GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.streams_len  [src/gpu/model.rs]
-            GpuModel.ple_history_len  [src/gpu/model.rs]
-            new_recent_ids  [src/cpu/ngram.rs]
-            GpuModel.experts_count  [src/gpu/model.rs]
-              GpuModel.tensor  [src/gpu/model.rs]
-                WeightSet.tensor  [src/weights.rs]
-              mlp_name  [src/gpu/model.rs]
-                layer_prefix  [src/gpu/model.rs]
-            Gpu.expert_work  [src/gpu/mod.rs]
-            GpuModel.delta_layers  [src/gpu/model.rs]
-              GpuModel.delta_layer  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-                GpuModel.delta_channels  [src/gpu/model.rs]
-            GpuModel.attention_layers  [src/gpu/model.rs]
-              key_value_width  [src/gpu/model.rs]
-              GpuModel.attention_layer  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.dflash_layers  [src/gpu/model.rs]
-              dflash_key_value_width  [src/gpu/model.rs]
-              GpuModel.attention_layer  [src/gpu/model.rs]  ...
-          GpuModel.zeroed  [src/gpu/model.rs]
-          GpuModel.streams_len  [src/gpu/model.rs]
-          GpuModel.new_round  [src/gpu/model.rs]
-            GpuModel.streams_len  [src/gpu/model.rs]
-            GpuModel.tensor  [src/gpu/model.rs]  ...
-            GpuModel.ple_scratch  [src/gpu/model.rs]
-              GpuModel.tensor  [src/gpu/model.rs]  ...
-              ple_name  [src/cpu/ngram.rs]
-              GpuModel.streams_len  [src/gpu/model.rs]
+        GpuEngine.with_drafts  [src/answer.rs]
+          GpuModel.new_state  [src/gpu/model.rs]
+            GpuModel.kept  [src/gpu/model.rs]
               GpuModel.zeroed  [src/gpu/model.rs]
+              GpuModel.streams_len  [src/gpu/model.rs]
               GpuModel.ple_history_len  [src/gpu/model.rs]
-            GpuModel.new_fuse  [src/gpu/model.rs]
-              GpuModel.streams_len  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.new_check  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-              GpuModel.streams_len  [src/gpu/model.rs]
+              new_recent_ids  [src/cpu/ngram.rs]
+              GpuModel.delta_pool  [src/gpu/model.rs]
+                GpuModel.delta_layer_indices  [src/gpu/model.rs]
+                  GpuModel.layer_kind  [src/gpu/model.rs]
+                GpuModel.delta_heads_len  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.view_of  [src/gpu/mod.rs]
+                GpuModel.copy_back  [src/gpu/model.rs]
+                delta_name  [src/gpu/model.rs]
+                  layer_prefix  [src/gpu/model.rs]
+                GpuModel.delta_channels  [src/gpu/model.rs]
+                GpuModel.delta_memory_len  [src/gpu/model.rs]
+                GpuModel.delta_history_len  [src/gpu/model.rs]
+                  GpuModel.delta_channels  [src/gpu/model.rs]
+              GpuModel.experts_count  [src/gpu/model.rs]
+                GpuModel.tensor  [src/gpu/model.rs]
+                  WeightSet.tensor  [src/weights.rs]
+                mlp_name  [src/gpu/model.rs]
+                  layer_prefix  [src/gpu/model.rs]
+              Gpu.expert_work  [src/gpu/mod.rs]
+                Swaps.restart_counts  [src/gpu/swaps.rs]  (guess)
+              GpuModel.delta_layers  [src/gpu/model.rs]
+                GpuModel.delta_memory_len  [src/gpu/model.rs]
+                GpuModel.delta_history_len  [src/gpu/model.rs]  ...
+                GpuModel.delta_layer_indices  [src/gpu/model.rs]  ...
+                Gpu.view_of  [src/gpu/mod.rs]
+              GpuModel.attention_layers  [src/gpu/model.rs]
+                key_value_width  [src/gpu/model.rs]
+                GpuModel.attention_layer  [src/gpu/model.rs]
+                  GpuModel.zeroed  [src/gpu/model.rs]
+              GpuModel.dflash_layers  [src/gpu/model.rs]
+                dflash_key_value_width  [src/gpu/model.rs]
+                GpuModel.attention_layer  [src/gpu/model.rs]  ...
             GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.delta_scratch  [src/gpu/model.rs]
-              GpuModel.delta_channels  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.attention_scratch  [src/gpu/model.rs]
-              query_width  [src/gpu/model.rs]
-              key_value_width  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.moe_scratch  [src/gpu/model.rs]
-              GpuModel.experts_count  [src/gpu/model.rs]  ...
+            GpuModel.streams_len  [src/gpu/model.rs]
+            GpuModel.new_round  [src/gpu/model.rs]
+              GpuModel.streams_len  [src/gpu/model.rs]
               GpuModel.tensor  [src/gpu/model.rs]  ...
-              mlp_name  [src/gpu/model.rs]  ...
+              GpuModel.ple_scratch  [src/gpu/model.rs]
+                GpuModel.tensor  [src/gpu/model.rs]  ...
+                ple_name  [src/cpu/ngram.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                GpuModel.ple_history_len  [src/gpu/model.rs]
+              GpuModel.new_fuse  [src/gpu/model.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]
+                  quantized_words  [src/gpu/dense.rs]
+              GpuModel.new_check  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
               GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.new_dflash_round  [src/gpu/model.rs]
-              dflash_key_value_width  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-    answer  [src/answer.rs]
-      Engine.feed_round  [src/answer.rs]
-        GpuEngine.feed_round  [src/answer.rs]  (impl)
-          GpuModel.feed_round  [src/gpu/model.rs]
-            GpuModel.feed_round_with  [src/gpu/model.rs]
-              check_round_limit  [src/gpu/model.rs]
-              GpuModel.feed_in_round  [src/gpu/model.rs]
-                GpuModel.feed_lane  [src/gpu/model.rs]
-                  Gpu.host_time  [src/gpu/mod.rs]
-                    Gpu.timer_on  [src/gpu/mod.rs]
-                    Gpu.with_timer  [src/gpu/mod.rs]
-                    Timer.add_host  [src/gpu/timer.rs]  (guess)
-                  GpuModel.stage_round  [src/gpu/model.rs]
-                    GpuModel.streams_len  [src/gpu/model.rs]
-                    embedding_streams  [src/cpu/model.rs]
-                      bf16_weight  [src/cpu/math.rs]
-                        WeightSet.tensor  [src/weights.rs]
-                        Dtype.name  [src/weights.rs]
-                        WeightSet.bytes  [src/weights.rs]
-                      bf16_bytes_to_f32  [src/formats.rs]  ...
-                    ple_embeddings  [src/cpu/ngram.rs]
-                      ngram_embeddings  [src/cpu/ngram.rs]
-                        shifted_token  [src/cpu/ngram.rs]
-                        read_hashing  [src/cpu/ngram.rs]
-                          i64_values  [src/cpu/ngram.rs]
-                            WeightSet.bytes  [src/weights.rs]
-                          ple_name  [src/cpu/ngram.rs]
-                        row_ids  [src/cpu/ngram.rs]
-                          mixed_hash  [src/cpu/ngram.rs]
-                        ngram_row  [src/cpu/ngram.rs]
-                          WeightSet.tensor  [src/weights.rs]
-                          shard_name  [src/cpu/ngram.rs]
-                            ple_name  [src/cpu/ngram.rs]
-                          WeightSet.bytes  [src/weights.rs]
-                          Dtype.size  [src/weights.rs]  (guess)
-                          bf16_bytes_to_f32  [src/formats.rs]  ...
-                          f32_at  [src/cpu/ngram.rs]
-                            Dtype.size  [src/weights.rs]  (guess)
-                          from_fp8  [src/formats.rs]
-                  GpuModel.capture_round  [src/gpu/model.rs]
-                    Gpu.begin_capture  [src/gpu/mod.rs]
-                      Timer.clear_plan  [src/gpu/timer.rs]
-                      Gpu.with_timer  [src/gpu/mod.rs]
-                      Gpu.mark  [src/gpu/mod.rs]
-                        Gpu.timer_on  [src/gpu/mod.rs]
-                        Gpu.is_capturing  [src/gpu/mod.rs]
-                        Gpu.with_timer  [src/gpu/mod.rs]
-                        Timer.mark  [src/gpu/timer.rs]  (guess)
-                    GpuModel.upload_inputs  [src/gpu/model.rs]
-                      GpuModel.upload  [src/gpu/model.rs]
-                      GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
-                        GpuModel.upload  [src/gpu/model.rs]
-                    GpuModel.run_round  [src/gpu/model.rs]
-                      GpuModel.run_layer  [src/gpu/model.rs]
-                        GpuModel.ple  [src/gpu/model.rs]
-                          GpuModel.ple_gated  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]
-                              Gpu.matrix  [src/gpu/mod.rs]
-                              checked_columns  [src/gpu/mod.rs]
-                              Gpu.launch_bf16  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                              bf16_kernel_for  [src/gpu/mod.rs]
-                              Gpu.launch_int8  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                              int8_kernel_for  [src/gpu/mod.rs]
-                              Gpu.launch_int8_matmul  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                            ple_name  [src/cpu/ngram.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]
-                              GpuModel.rms_norm_with  [src/gpu/model.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                          GpuModel.ple_conv  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            ple_name  [src/cpu/ngram.rs]
-                            GpuModel.column  [src/gpu/model.rs]
-                              Gpu.view_of  [src/gpu/mod.rs]
-                            GpuModel.copy_back  [src/gpu/model.rs]
-                          GpuModel.add  [src/gpu/model.rs]
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                        GpuModel.hyper_mix  [src/gpu/model.rs]
-                          layer_prefix  [src/gpu/model.rs]
-                          GpuModel.mix  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                        GpuModel.save_tap  [src/gpu/model.rs]
-                          GpuModel.column  [src/gpu/model.rs]  ...
-                          Gpu.view_of  [src/gpu/mod.rs]
-                          GpuModel.copy_back  [src/gpu/model.rs]
-                          Gpu.mark  [src/gpu/mod.rs]  ...
-                        GpuModel.block_output  [src/gpu/model.rs]
-                          GpuModel.layer_kind  [src/gpu/model.rs]
-                          GpuModel.delta_net  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                            delta_name  [src/gpu/model.rs]
-                              layer_prefix  [src/gpu/model.rs]
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.delta_conv  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              GpuModel.copy_back  [src/gpu/model.rs]
-                              Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.delta_step  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              launch_blocks  [src/gpu/mod.rs]
-                              Gpu.mark  [src/gpu/mod.rs]  ...
-                              GpuModel.copy_back  [src/gpu/model.rs]
-                            GpuModel.delta_gated_norm  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                          GpuModel.attention  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                            attention_name  [src/gpu/model.rs]
-                              layer_prefix  [src/gpu/model.rs]
-                            GpuModel.split_query_gate  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.attention_column  [src/gpu/model.rs]
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              GpuModel.rotary  [src/gpu/model.rs]
-                                GpuModel.rotary_with  [src/gpu/model.rs]
-                                  GpuModel.rotary  [src/gpu/model.rs]  ...
-                              GpuModel.kv_append  [src/gpu/model.rs]
-                              GpuModel.attend  [src/gpu/model.rs]
-                                GpuModel.attend_with  [src/gpu/model.rs]
-                                  GpuModel.attend  [src/gpu/model.rs]  ...
-                                  launch_blocks  [src/gpu/mod.rs]
-                                key_value_width  [src/gpu/model.rs]
-                            GpuModel.mul_sigmoid  [src/gpu/model.rs]
-                        GpuModel.inject  [src/gpu/model.rs]
-                        GpuModel.moe  [src/gpu/model.rs]
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          mlp_name  [src/gpu/model.rs]  ...
-                          GpuModel.tensor  [src/gpu/model.rs]  ...
-                          Gpu.mark  [src/gpu/mod.rs]  ...
-                          GpuModel.moe_batched  [src/gpu/model.rs]
-                            mlp_name  [src/gpu/model.rs]  ...
-                            GpuModel.shared_expert  [src/gpu/model.rs]
-                              Gpu.multiply  [src/gpu/mod.rs]  ...
-                              mlp_name  [src/gpu/model.rs]  ...
-                              GpuModel.swiglu  [src/gpu/model.rs]
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            Gpu.choose_experts  [src/gpu/mod.rs]
-                              Gpu.expert_layer  [src/gpu/mod.rs]
-                              round_columns  [src/gpu/mod.rs]
-                              launch_blocks  [src/gpu/mod.rs]
-                            Gpu.multiply_experts  [src/gpu/mod.rs]
-                              Gpu.expert_layer  [src/gpu/mod.rs]
-                              round_columns  [src/gpu/mod.rs]
-                              Gpu.pinned_view  [src/gpu/mod.rs]
-                              launch_blocks  [src/gpu/mod.rs]
-                            Gpu.combine_experts  [src/gpu/mod.rs]
-                          GpuModel.read_router  [src/gpu/model.rs]
-                          pick_experts  [src/gpu/mod.rs]
-                            ranks_of  [src/gpu/mod.rs]
-                              rank_in_column  [src/gpu/mod.rs]
-                                Timer.take  [src/gpu/timer.rs]  (guess)
-                            count_picks  [src/gpu/mod.rs]
-                            ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
-                            flags_below  [src/gpu/mod.rs]
-                          GpuModel.moe_one_by_one  [src/gpu/model.rs]
-                            GpuModel.routed_expert  [src/gpu/model.rs]
-                              GpuModel.expert_multiply  [src/gpu/model.rs]
-                                GpuModel.tensor  [src/gpu/model.rs]  ...
-                                WeightSet.bytes  [src/weights.rs]
-                                Gpu.multiply_bf16_expert  [src/gpu/mod.rs]
-                              mlp_name  [src/gpu/model.rs]  ...
-                              GpuModel.swiglu  [src/gpu/model.rs]
-                            GpuModel.add_scaled  [src/gpu/model.rs]
-                            GpuModel.shared_expert  [src/gpu/model.rs]  ...
-                            GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
-                      GpuModel.run_dflash_fill  [src/gpu/model.rs]
-                        GpuModel.fill_context  [src/gpu/model.rs]
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                        Gpu.multiply  [src/gpu/mod.rs]  ...
-                        dflash_layer_name  [src/gpu/model.rs]
-                        GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        GpuModel.rotary_with  [src/gpu/model.rs]  ...
-                        GpuModel.kv_append  [src/gpu/model.rs]
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.run_check  [src/gpu/model.rs]
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        GpuModel.mix  [src/gpu/model.rs]  ...
-                        Gpu.multiply  [src/gpu/mod.rs]  ...
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.gather_hidden  [src/gpu/model.rs]
-                        GpuModel.streams_len  [src/gpu/model.rs]
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        Gpu.view_of  [src/gpu/mod.rs]
-                      GpuModel.column  [src/gpu/model.rs]  ...
-                      GpuModel.copy_back  [src/gpu/model.rs]
-                      GpuModel.run_mtp  [src/gpu/model.rs]
-                        GpuModel.upload  [src/gpu/model.rs]
-                        GpuModel.fuse  [src/gpu/model.rs]
-                          GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                          GpuModel.streams_len  [src/gpu/model.rs]
-                          GpuModel.column  [src/gpu/model.rs]  ...
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          GpuModel.add  [src/gpu/model.rs]
-                        GpuModel.run_layer  [src/gpu/model.rs]  ...
-                    Gpu.end_capture  [src/gpu/mod.rs]
-                      Gpu.take_marks  [src/gpu/mod.rs]
-                        Timer.take_plan  [src/gpu/timer.rs]  (guess)
-                  Gpu.launch_graph  [src/gpu/mod.rs]
-                    Gpu.launch  [src/gpu/mod.rs]
-                    Gpu.with_timer  [src/gpu/mod.rs]
-                    Timer.collect  [src/gpu/timer.rs]  (guess)
-                  GpuModel.upload_inputs  [src/gpu/model.rs]  ...
-                  GpuModel.run_round  [src/gpu/model.rs]  ...
-                  GpuModel.finish_round  [src/gpu/model.rs]
-                GpuModel.new_round  [src/gpu/model.rs]  ...
-        Profiled.feed_round  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]
-            milliseconds  [src/bin/profile.rs]
-      Engine.scores  [src/answer.rs]
-        GpuEngine.scores  [src/answer.rs]  (impl)
-          GpuModel.scores  [src/gpu/model.rs]
-            Gpu.host_time  [src/gpu/mod.rs]  ...
-            GpuModel.final_mix  [src/gpu/model.rs]
-              GpuModel.mix  [src/gpu/model.rs]  ...
-            Gpu.multiply  [src/gpu/mod.rs]  ...
-        Profiled.scores  [src/bin/profile.rs]  (impl)
-          Profiled.reading_section  [src/bin/profile.rs]
-            milliseconds  [src/bin/profile.rs]
-            GpuModel.take_timings  [src/gpu/model.rs]
-              Gpu.take_timings  [src/gpu/mod.rs]
-                Timer.take  [src/gpu/timer.rs]  (guess)
-            GpuEngine.pick_homes  [src/answer.rs]
-              GpuModel.pick_homes  [src/gpu/model.rs]
-                Gpu.read_pick_homes  [src/gpu/mod.rs]
-                  Gpu.count_tables  [src/gpu/mod.rs]
-                    layer_number  [src/gpu/mod.rs]
-                      ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
-                  Gpu.expert_layer  [src/gpu/mod.rs]
-          Profiled.timed  [src/bin/profile.rs]  ...
-      argmax  [src/answer.rs]
-        top_index  [src/cpu/check.rs]
-      Run.choose  [src/answer.rs]
-        decode  [src/answer.rs]
-        printable_text  [src/answer.rs]
-        send_piece  [src/answer.rs]
-      Engine.draft_width  [src/answer.rs]
-        GpuEngine.draft_width  [src/answer.rs]  (impl)
-          GpuModel.draft_width  [src/gpu/model.rs]
-        Profiled.draft_width  [src/bin/profile.rs]  (impl)
-          GpuEngine.draft_width  [src/answer.rs]  ...
-      Engine.feed  [src/answer.rs]
-        GpuEngine.feed  [src/answer.rs]  (impl)
-          GpuModel.feed  [src/gpu/model.rs]
-            GpuModel.feed_round  [src/gpu/model.rs]  ...
-        Profiled.feed  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Engine.draft  [src/answer.rs]
-        GpuEngine.draft  [src/answer.rs]  (impl)
-          GpuModel.has_dflash  [src/gpu/model.rs]
-          GpuModel.draft_block  [src/gpu/model.rs]
-            GpuModel.draft_block_with  [src/gpu/model.rs]
-              GpuModel.new_block  [src/gpu/model.rs]
+              Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.delta_scratch  [src/gpu/model.rs]
+                GpuModel.delta_channels  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.attention_scratch  [src/gpu/model.rs]
+                query_width  [src/gpu/model.rs]
+                key_value_width  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.moe_scratch  [src/gpu/model.rs]
+                GpuModel.experts_count  [src/gpu/model.rs]  ...
+                GpuModel.tensor  [src/gpu/model.rs]  ...
+                mlp_name  [src/gpu/model.rs]  ...
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.new_dflash_round  [src/gpu/model.rs]
                 dflash_key_value_width  [src/gpu/model.rs]
                 GpuModel.zeroed  [src/gpu/model.rs]
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.stage_block  [src/gpu/model.rs]
-                embedding_streams  [src/cpu/model.rs]  ...
-              GpuModel.capture_block  [src/gpu/model.rs]
-                Gpu.begin_capture  [src/gpu/mod.rs]  ...
-                GpuModel.run_block  [src/gpu/model.rs]
-                  GpuModel.upload  [src/gpu/model.rs]
-                  GpuModel.block_attention  [src/gpu/model.rs]
-                    dflash_layer_name  [src/gpu/model.rs]
-                    GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    GpuModel.grouped_conv  [src/gpu/model.rs]
-                    GpuModel.block_column  [src/gpu/model.rs]
-                      GpuModel.column  [src/gpu/model.rs]  ...
-                      GpuModel.rotary_with  [src/gpu/model.rs]  ...
-                      GpuModel.kv_append  [src/gpu/model.rs]
-                      GpuModel.attend_with  [src/gpu/model.rs]  ...
-                      dflash_key_value_width  [src/gpu/model.rs]
-                    GpuModel.add_scaled  [src/gpu/model.rs]
-                  GpuModel.block_mlp  [src/gpu/model.rs]
-                    dflash_layer_name  [src/gpu/model.rs]
-                    GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    GpuModel.grouped_conv  [src/gpu/model.rs]
-                    GpuModel.swiglu  [src/gpu/model.rs]
-                    GpuModel.add_scaled  [src/gpu/model.rs]
-                  Gpu.mark  [src/gpu/mod.rs]  ...
-                  GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                  GpuModel.block_scores  [src/gpu/model.rs]
-                    Gpu.view_of  [src/gpu/mod.rs]
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    Gpu.mark  [src/gpu/mod.rs]  ...
-                Gpu.end_capture  [src/gpu/mod.rs]  ...
-              Gpu.launch_graph  [src/gpu/mod.rs]  ...
-              GpuModel.run_block  [src/gpu/model.rs]  ...
-              GpuModel.pick_block  [src/gpu/model.rs]
-                Gpu.host_time  [src/gpu/mod.rs]  ...
-                WeightSet.bytes  [src/weights.rs]
-                select  [src/gpu/selector.rs]
-                  top_candidates  [src/gpu/selector.rs]
-                    ranking  [src/gpu/selector.rs]
-                  codebook_row  [src/gpu/selector.rs]
-                    bf16_bytes_to_f32  [src/formats.rs]  ...
-                  best_candidate  [src/gpu/selector.rs]
-                    codebook_row  [src/gpu/selector.rs]  ...
-                    path_score  [src/gpu/selector.rs]
-                    ranking  [src/gpu/selector.rs]
-          GpuModel.draft  [src/gpu/model.rs]
-            GpuModel.draft_with  [src/gpu/model.rs]
-              GpuModel.has_drafter  [src/gpu/model.rs]
-              GpuModel.stage_draft  [src/gpu/model.rs]
-                GpuModel.streams_len  [src/gpu/model.rs]
-                embedding_streams  [src/cpu/model.rs]  ...
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.capture_draft  [src/gpu/model.rs]
-                Gpu.begin_capture  [src/gpu/mod.rs]  ...
-                GpuModel.run_draft  [src/gpu/model.rs]
-                  GpuModel.upload_fuse_embedding  [src/gpu/model.rs]  ...
-                  GpuModel.gather_hidden  [src/gpu/model.rs]  ...
-                  GpuModel.run_mtp  [src/gpu/model.rs]  ...
-                  GpuModel.mix  [src/gpu/model.rs]  ...
-                  Gpu.multiply  [src/gpu/mod.rs]  ...
-                Gpu.end_capture  [src/gpu/mod.rs]  ...
-              Gpu.launch_graph  [src/gpu/mod.rs]  ...
-              GpuModel.run_draft  [src/gpu/model.rs]  ...
-              top_index  [src/cpu/check.rs]
-        Profiled.draft  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Engine.check  [src/answer.rs]
-        GpuEngine.check  [src/answer.rs]  (impl)
-          GpuModel.check  [src/gpu/model.rs]
-            GpuModel.check_with  [src/gpu/model.rs]
-              check_round_limit  [src/gpu/model.rs]
-              GpuModel.new_round  [src/gpu/model.rs]  ...
-              GpuModel.ensure_saved  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-              GpuModel.feed_lane  [src/gpu/model.rs]  ...
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.check_rows  [src/gpu/model.rs]
-        Profiled.check  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      leading_matches  [src/answer.rs]
-        argmax  [src/answer.rs]  ...
-      Engine.keep  [src/answer.rs]
-        GpuEngine.keep  [src/answer.rs]  (impl)
-          GpuModel.keep  [src/gpu/model.rs]
-            Gpu.host_time  [src/gpu/mod.rs]  ...
-            GpuModel.roll_back  [src/gpu/model.rs]
-              GpuModel.copy_back  [src/gpu/model.rs]
-              GpuModel.column  [src/gpu/model.rs]  ...
-              Gpu.timer_on  [src/gpu/mod.rs]
-        Profiled.keep  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Run.choose_drafts  [src/answer.rs]
-        Run.choose  [src/answer.rs]  ...
-      decode  [src/answer.rs]
-      send_piece  [src/answer.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
     Profiled.into_sections  [src/bin/profile.rs]
       milliseconds  [src/bin/profile.rs]
-      GpuModel.take_timings  [src/gpu/model.rs]  ...
+      GpuModel.take_timings  [src/gpu/model.rs]
+        Gpu.take_timings  [src/gpu/mod.rs]
+          Timer.take  [src/gpu/timer.rs]  (guess)
+      GpuEngine.pick_homes  [src/answer.rs]
+        GpuModel.pick_homes  [src/gpu/model.rs]
+          Gpu.read_pick_homes  [src/gpu/mod.rs]
+            Gpu.count_tables  [src/gpu/mod.rs]
+              layer_number  [src/gpu/mod.rs]
+                ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
+            Gpu.expert_layer  [src/gpu/mod.rs]
       PickHomes.since  [src/gpu/mod.rs]  (guess)
-      GpuEngine.pick_homes  [src/answer.rs]  ...
     section_table  [src/bin/profile.rs]
       section_rows  [src/bin/profile.rs]
         Timings.ms  [src/gpu/timer.rs]
@@ -1281,7 +630,14 @@ main  [src/bin/profile.rs]
           Timings.ms  [src/gpu/timer.rs]
         Part.is_card  [src/gpu/timer.rs]  (guess)
         Part.name  [src/gpu/timer.rs]  (guess)
-      ms_a_round  [src/bin/profile.rs]
+        traffic_of  [src/bin/profile.rs]
+          experts_traffic  [src/bin/profile.rs]
+            traffic_at  [src/bin/profile.rs]
+          traffic_at  [src/bin/profile.rs]
+          Timings.bytes  [src/gpu/timer.rs]
+      a_round  [src/bin/profile.rs]
+      traffic_cells  [src/bin/profile.rs]
+        a_round  [src/bin/profile.rs]
       card_timer_ratio  [src/bin/profile.rs]
         Timings.ms  [src/gpu/timer.rs]
         card_spans_ms  [src/bin/profile.rs]  ...
@@ -1337,6 +693,11 @@ main  [src/bin/record_expert_use.rs]
   GpuModel.open  [src/gpu/model.rs]
     GpuModel.open_with_budget  [src/gpu/model.rs]
       GpuModel.open_with_dflash  [src/gpu/model.rs]
+        Steps.from_environment  [src/gpu/model.rs]
+          Steps.from_names  [src/gpu/model.rs]
+            Steps.from_list  [src/gpu/model.rs]
+              unknown_step  [src/gpu/model.rs]
+          unknown_step  [src/gpu/model.rs]
         WeightSet.open_dir  [src/weights.rs]
           safetensors_paths  [src/weights.rs]
           WeightFile.open  [src/weights.rs]
@@ -1383,8 +744,11 @@ main  [src/bin/record_expert_use.rs]
         read_use  [src/gpu/expert_use.rs]
           ExpertUse.parse  [src/gpu/expert_use.rs]
             line_counts  [src/gpu/expert_use.rs]
-        Gpu.open_with_dflash  [src/gpu/mod.rs]
+        Steps.swaps_on  [src/gpu/model.rs]  (guess)
+        Gpu.open_with_options  [src/gpu/mod.rs]
           Gpu.start  [src/gpu/mod.rs]
+            Swaps.new  [src/gpu/swaps.rs]
+              Usage.new  [src/gpu/swaps.rs]
           Gpu.load_weights  [src/gpu/mod.rs]  (guess)
         report_placement  [src/gpu/model.rs]
           Placement.vram_experts  [src/gpu/mod.rs]
@@ -1413,63 +777,6 @@ main  [src/bin/record_expert_use.rs]
             WeightSet.read_through  [src/weights.rs]
   record_prompts  [src/bin/record_expert_use.rs]
     empty_use  [src/bin/record_expert_use.rs]
-      GpuEngine.new  [src/answer.rs]
-        GpuModel.new_state  [src/gpu/model.rs]
-          GpuModel.kept  [src/gpu/model.rs]
-            GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.streams_len  [src/gpu/model.rs]
-            GpuModel.ple_history_len  [src/gpu/model.rs]
-            new_recent_ids  [src/cpu/ngram.rs]
-            GpuModel.experts_count  [src/gpu/model.rs]
-              GpuModel.tensor  [src/gpu/model.rs]
-                WeightSet.tensor  [src/weights.rs]
-              mlp_name  [src/gpu/model.rs]
-                layer_prefix  [src/gpu/model.rs]
-            Gpu.expert_work  [src/gpu/mod.rs]
-            GpuModel.delta_layers  [src/gpu/model.rs]
-              GpuModel.delta_layer  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-                GpuModel.delta_channels  [src/gpu/model.rs]
-            GpuModel.attention_layers  [src/gpu/model.rs]
-              key_value_width  [src/gpu/model.rs]
-              GpuModel.attention_layer  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.dflash_layers  [src/gpu/model.rs]
-              dflash_key_value_width  [src/gpu/model.rs]
-              GpuModel.attention_layer  [src/gpu/model.rs]  ...
-          GpuModel.zeroed  [src/gpu/model.rs]
-          GpuModel.streams_len  [src/gpu/model.rs]
-          GpuModel.new_round  [src/gpu/model.rs]
-            GpuModel.streams_len  [src/gpu/model.rs]
-            GpuModel.tensor  [src/gpu/model.rs]  ...
-            GpuModel.ple_scratch  [src/gpu/model.rs]
-              GpuModel.tensor  [src/gpu/model.rs]  ...
-              ple_name  [src/cpu/ngram.rs]
-              GpuModel.streams_len  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-              GpuModel.ple_history_len  [src/gpu/model.rs]
-            GpuModel.new_fuse  [src/gpu/model.rs]
-              GpuModel.streams_len  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.new_check  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-              GpuModel.streams_len  [src/gpu/model.rs]
-            GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.delta_scratch  [src/gpu/model.rs]
-              GpuModel.delta_channels  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.attention_scratch  [src/gpu/model.rs]
-              query_width  [src/gpu/model.rs]
-              key_value_width  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.moe_scratch  [src/gpu/model.rs]
-              GpuModel.experts_count  [src/gpu/model.rs]  ...
-              GpuModel.tensor  [src/gpu/model.rs]  ...
-              mlp_name  [src/gpu/model.rs]  ...
-              GpuModel.zeroed  [src/gpu/model.rs]
-            GpuModel.new_dflash_round  [src/gpu/model.rs]
-              dflash_key_value_width  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
       GpuEngine.expert_use  [src/answer.rs]
         GpuModel.expert_use  [src/gpu/model.rs]
           Gpu.read_counts  [src/gpu/mod.rs]
@@ -1477,6 +784,86 @@ main  [src/bin/record_expert_use.rs]
             Gpu.count_tables  [src/gpu/mod.rs]
               layer_number  [src/gpu/mod.rs]
                 ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
+      GpuEngine.new  [src/answer.rs]
+        GpuEngine.with_drafts  [src/answer.rs]
+          GpuModel.new_state  [src/gpu/model.rs]
+            GpuModel.kept  [src/gpu/model.rs]
+              GpuModel.zeroed  [src/gpu/model.rs]
+              GpuModel.streams_len  [src/gpu/model.rs]
+              GpuModel.ple_history_len  [src/gpu/model.rs]
+              new_recent_ids  [src/cpu/ngram.rs]
+              GpuModel.delta_pool  [src/gpu/model.rs]
+                GpuModel.delta_layer_indices  [src/gpu/model.rs]
+                  GpuModel.layer_kind  [src/gpu/model.rs]
+                GpuModel.delta_heads_len  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.view_of  [src/gpu/mod.rs]
+                GpuModel.copy_back  [src/gpu/model.rs]
+                delta_name  [src/gpu/model.rs]
+                  layer_prefix  [src/gpu/model.rs]
+                GpuModel.delta_channels  [src/gpu/model.rs]
+                GpuModel.delta_memory_len  [src/gpu/model.rs]
+                GpuModel.delta_history_len  [src/gpu/model.rs]
+                  GpuModel.delta_channels  [src/gpu/model.rs]
+              GpuModel.experts_count  [src/gpu/model.rs]
+                GpuModel.tensor  [src/gpu/model.rs]
+                  WeightSet.tensor  [src/weights.rs]
+                mlp_name  [src/gpu/model.rs]
+                  layer_prefix  [src/gpu/model.rs]
+              Gpu.expert_work  [src/gpu/mod.rs]
+                Swaps.restart_counts  [src/gpu/swaps.rs]  (guess)
+              GpuModel.delta_layers  [src/gpu/model.rs]
+                GpuModel.delta_memory_len  [src/gpu/model.rs]
+                GpuModel.delta_history_len  [src/gpu/model.rs]  ...
+                GpuModel.delta_layer_indices  [src/gpu/model.rs]  ...
+                Gpu.view_of  [src/gpu/mod.rs]
+              GpuModel.attention_layers  [src/gpu/model.rs]
+                key_value_width  [src/gpu/model.rs]
+                GpuModel.attention_layer  [src/gpu/model.rs]
+                  GpuModel.zeroed  [src/gpu/model.rs]
+              GpuModel.dflash_layers  [src/gpu/model.rs]
+                dflash_key_value_width  [src/gpu/model.rs]
+                GpuModel.attention_layer  [src/gpu/model.rs]  ...
+            GpuModel.zeroed  [src/gpu/model.rs]
+            GpuModel.streams_len  [src/gpu/model.rs]
+            GpuModel.new_round  [src/gpu/model.rs]
+              GpuModel.streams_len  [src/gpu/model.rs]
+              GpuModel.tensor  [src/gpu/model.rs]  ...
+              GpuModel.ple_scratch  [src/gpu/model.rs]
+                GpuModel.tensor  [src/gpu/model.rs]  ...
+                ple_name  [src/cpu/ngram.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                GpuModel.ple_history_len  [src/gpu/model.rs]
+              GpuModel.new_fuse  [src/gpu/model.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]
+                  quantized_words  [src/gpu/dense.rs]
+              GpuModel.new_check  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
+              GpuModel.zeroed  [src/gpu/model.rs]
+              Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.delta_scratch  [src/gpu/model.rs]
+                GpuModel.delta_channels  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.attention_scratch  [src/gpu/model.rs]
+                query_width  [src/gpu/model.rs]
+                key_value_width  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.moe_scratch  [src/gpu/model.rs]
+                GpuModel.experts_count  [src/gpu/model.rs]  ...
+                GpuModel.tensor  [src/gpu/model.rs]  ...
+                mlp_name  [src/gpu/model.rs]  ...
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.new_dflash_round  [src/gpu/model.rs]
+                dflash_key_value_width  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
     chat_ids  [src/chat.rs]
       turn_start  [src/chat.rs]
         encode  [src/chat.rs]
@@ -1496,365 +883,6 @@ main  [src/bin/record_expert_use.rs]
         turn_end  [src/chat.rs]  ...
       assistant_start  [src/chat.rs]  ...
     GpuEngine.new  [src/answer.rs]  ...
-    answer  [src/answer.rs]
-      Engine.feed_round  [src/answer.rs]
-        GpuEngine.feed_round  [src/answer.rs]  (impl)
-          GpuModel.feed_round  [src/gpu/model.rs]
-            GpuModel.feed_round_with  [src/gpu/model.rs]
-              check_round_limit  [src/gpu/model.rs]
-              GpuModel.feed_in_round  [src/gpu/model.rs]
-                GpuModel.feed_lane  [src/gpu/model.rs]
-                  Gpu.host_time  [src/gpu/mod.rs]
-                    Gpu.timer_on  [src/gpu/mod.rs]
-                    Gpu.with_timer  [src/gpu/mod.rs]
-                    Timer.add_host  [src/gpu/timer.rs]  (guess)
-                  GpuModel.stage_round  [src/gpu/model.rs]
-                    GpuModel.streams_len  [src/gpu/model.rs]
-                    embedding_streams  [src/cpu/model.rs]
-                      bf16_weight  [src/cpu/math.rs]
-                        WeightSet.tensor  [src/weights.rs]
-                        Dtype.name  [src/weights.rs]
-                        WeightSet.bytes  [src/weights.rs]
-                      bf16_bytes_to_f32  [src/formats.rs]  ...
-                    ple_embeddings  [src/cpu/ngram.rs]
-                      ngram_embeddings  [src/cpu/ngram.rs]
-                        shifted_token  [src/cpu/ngram.rs]
-                        read_hashing  [src/cpu/ngram.rs]
-                          i64_values  [src/cpu/ngram.rs]
-                            WeightSet.bytes  [src/weights.rs]
-                          ple_name  [src/cpu/ngram.rs]
-                        row_ids  [src/cpu/ngram.rs]
-                          mixed_hash  [src/cpu/ngram.rs]
-                        ngram_row  [src/cpu/ngram.rs]
-                          WeightSet.tensor  [src/weights.rs]
-                          shard_name  [src/cpu/ngram.rs]
-                            ple_name  [src/cpu/ngram.rs]
-                          WeightSet.bytes  [src/weights.rs]
-                          Dtype.size  [src/weights.rs]  (guess)
-                          bf16_bytes_to_f32  [src/formats.rs]  ...
-                          f32_at  [src/cpu/ngram.rs]
-                            Dtype.size  [src/weights.rs]  (guess)
-                          from_fp8  [src/formats.rs]
-                  GpuModel.capture_round  [src/gpu/model.rs]
-                    Gpu.begin_capture  [src/gpu/mod.rs]
-                      Timer.clear_plan  [src/gpu/timer.rs]
-                      Gpu.with_timer  [src/gpu/mod.rs]
-                      Gpu.mark  [src/gpu/mod.rs]
-                        Gpu.timer_on  [src/gpu/mod.rs]
-                        Gpu.is_capturing  [src/gpu/mod.rs]
-                        Gpu.with_timer  [src/gpu/mod.rs]
-                        Timer.mark  [src/gpu/timer.rs]  (guess)
-                    GpuModel.upload_inputs  [src/gpu/model.rs]
-                      GpuModel.upload  [src/gpu/model.rs]
-                      GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
-                        GpuModel.upload  [src/gpu/model.rs]
-                    GpuModel.run_round  [src/gpu/model.rs]
-                      GpuModel.run_layer  [src/gpu/model.rs]
-                        GpuModel.ple  [src/gpu/model.rs]
-                          GpuModel.ple_gated  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]
-                              Gpu.matrix  [src/gpu/mod.rs]
-                              checked_columns  [src/gpu/mod.rs]
-                              Gpu.launch_bf16  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                              bf16_kernel_for  [src/gpu/mod.rs]
-                              Gpu.launch_int8  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                              int8_kernel_for  [src/gpu/mod.rs]
-                              Gpu.launch_int8_matmul  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                            ple_name  [src/cpu/ngram.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]
-                              GpuModel.rms_norm_with  [src/gpu/model.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                          GpuModel.ple_conv  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            ple_name  [src/cpu/ngram.rs]
-                            GpuModel.column  [src/gpu/model.rs]
-                              Gpu.view_of  [src/gpu/mod.rs]
-                            GpuModel.copy_back  [src/gpu/model.rs]
-                          GpuModel.add  [src/gpu/model.rs]
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                        GpuModel.hyper_mix  [src/gpu/model.rs]
-                          layer_prefix  [src/gpu/model.rs]
-                          GpuModel.mix  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                        GpuModel.save_tap  [src/gpu/model.rs]
-                          GpuModel.column  [src/gpu/model.rs]  ...
-                          Gpu.view_of  [src/gpu/mod.rs]
-                          GpuModel.copy_back  [src/gpu/model.rs]
-                          Gpu.mark  [src/gpu/mod.rs]  ...
-                        GpuModel.block_output  [src/gpu/model.rs]
-                          GpuModel.layer_kind  [src/gpu/model.rs]
-                          GpuModel.delta_net  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                            delta_name  [src/gpu/model.rs]
-                              layer_prefix  [src/gpu/model.rs]
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.delta_conv  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              GpuModel.copy_back  [src/gpu/model.rs]
-                              Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.delta_step  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              launch_blocks  [src/gpu/mod.rs]
-                              Gpu.mark  [src/gpu/mod.rs]  ...
-                              GpuModel.copy_back  [src/gpu/model.rs]
-                            GpuModel.delta_gated_norm  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                          GpuModel.attention  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                            attention_name  [src/gpu/model.rs]
-                              layer_prefix  [src/gpu/model.rs]
-                            GpuModel.split_query_gate  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.attention_column  [src/gpu/model.rs]
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              GpuModel.rotary  [src/gpu/model.rs]
-                                GpuModel.rotary_with  [src/gpu/model.rs]
-                                  GpuModel.rotary  [src/gpu/model.rs]  ...
-                              GpuModel.kv_append  [src/gpu/model.rs]
-                              GpuModel.attend  [src/gpu/model.rs]
-                                GpuModel.attend_with  [src/gpu/model.rs]
-                                  GpuModel.attend  [src/gpu/model.rs]  ...
-                                  launch_blocks  [src/gpu/mod.rs]
-                                key_value_width  [src/gpu/model.rs]
-                            GpuModel.mul_sigmoid  [src/gpu/model.rs]
-                        GpuModel.inject  [src/gpu/model.rs]
-                        GpuModel.moe  [src/gpu/model.rs]
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          mlp_name  [src/gpu/model.rs]  ...
-                          GpuModel.tensor  [src/gpu/model.rs]  ...
-                          Gpu.mark  [src/gpu/mod.rs]  ...
-                          GpuModel.moe_batched  [src/gpu/model.rs]
-                            mlp_name  [src/gpu/model.rs]  ...
-                            GpuModel.shared_expert  [src/gpu/model.rs]
-                              Gpu.multiply  [src/gpu/mod.rs]  ...
-                              mlp_name  [src/gpu/model.rs]  ...
-                              GpuModel.swiglu  [src/gpu/model.rs]
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            Gpu.choose_experts  [src/gpu/mod.rs]
-                              Gpu.expert_layer  [src/gpu/mod.rs]
-                              round_columns  [src/gpu/mod.rs]
-                              launch_blocks  [src/gpu/mod.rs]
-                            Gpu.multiply_experts  [src/gpu/mod.rs]
-                              Gpu.expert_layer  [src/gpu/mod.rs]
-                              round_columns  [src/gpu/mod.rs]
-                              Gpu.pinned_view  [src/gpu/mod.rs]
-                              launch_blocks  [src/gpu/mod.rs]
-                            Gpu.combine_experts  [src/gpu/mod.rs]
-                          GpuModel.read_router  [src/gpu/model.rs]
-                          pick_experts  [src/gpu/mod.rs]
-                            ranks_of  [src/gpu/mod.rs]
-                              rank_in_column  [src/gpu/mod.rs]
-                                Timer.take  [src/gpu/timer.rs]  (guess)
-                            count_picks  [src/gpu/mod.rs]
-                            ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
-                            flags_below  [src/gpu/mod.rs]
-                          GpuModel.moe_one_by_one  [src/gpu/model.rs]
-                            GpuModel.routed_expert  [src/gpu/model.rs]
-                              GpuModel.expert_multiply  [src/gpu/model.rs]
-                                GpuModel.tensor  [src/gpu/model.rs]  ...
-                                WeightSet.bytes  [src/weights.rs]
-                                Gpu.multiply_bf16_expert  [src/gpu/mod.rs]
-                              mlp_name  [src/gpu/model.rs]  ...
-                              GpuModel.swiglu  [src/gpu/model.rs]
-                            GpuModel.add_scaled  [src/gpu/model.rs]
-                            GpuModel.shared_expert  [src/gpu/model.rs]  ...
-                            GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
-                      GpuModel.run_dflash_fill  [src/gpu/model.rs]
-                        GpuModel.fill_context  [src/gpu/model.rs]
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                        Gpu.multiply  [src/gpu/mod.rs]  ...
-                        dflash_layer_name  [src/gpu/model.rs]
-                        GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        GpuModel.rotary_with  [src/gpu/model.rs]  ...
-                        GpuModel.kv_append  [src/gpu/model.rs]
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.run_check  [src/gpu/model.rs]
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        GpuModel.mix  [src/gpu/model.rs]  ...
-                        Gpu.multiply  [src/gpu/mod.rs]  ...
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.gather_hidden  [src/gpu/model.rs]
-                        GpuModel.streams_len  [src/gpu/model.rs]
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        Gpu.view_of  [src/gpu/mod.rs]
-                      GpuModel.column  [src/gpu/model.rs]  ...
-                      GpuModel.copy_back  [src/gpu/model.rs]
-                      GpuModel.run_mtp  [src/gpu/model.rs]
-                        GpuModel.upload  [src/gpu/model.rs]
-                        GpuModel.fuse  [src/gpu/model.rs]
-                          GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                          GpuModel.streams_len  [src/gpu/model.rs]
-                          GpuModel.column  [src/gpu/model.rs]  ...
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          GpuModel.add  [src/gpu/model.rs]
-                        GpuModel.run_layer  [src/gpu/model.rs]  ...
-                    Gpu.end_capture  [src/gpu/mod.rs]
-                      Gpu.take_marks  [src/gpu/mod.rs]
-                        Timer.take_plan  [src/gpu/timer.rs]  (guess)
-                  Gpu.launch_graph  [src/gpu/mod.rs]
-                    Gpu.launch  [src/gpu/mod.rs]
-                    Gpu.with_timer  [src/gpu/mod.rs]
-                    Timer.collect  [src/gpu/timer.rs]  (guess)
-                  GpuModel.upload_inputs  [src/gpu/model.rs]  ...
-                  GpuModel.run_round  [src/gpu/model.rs]  ...
-                  GpuModel.finish_round  [src/gpu/model.rs]
-                GpuModel.new_round  [src/gpu/model.rs]  ...
-        Profiled.feed_round  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]
-            milliseconds  [src/bin/profile.rs]
-      Engine.scores  [src/answer.rs]
-        GpuEngine.scores  [src/answer.rs]  (impl)
-          GpuModel.scores  [src/gpu/model.rs]
-            Gpu.host_time  [src/gpu/mod.rs]  ...
-            GpuModel.final_mix  [src/gpu/model.rs]
-              GpuModel.mix  [src/gpu/model.rs]  ...
-            Gpu.multiply  [src/gpu/mod.rs]  ...
-        Profiled.scores  [src/bin/profile.rs]  (impl)
-          Profiled.reading_section  [src/bin/profile.rs]
-            milliseconds  [src/bin/profile.rs]
-            GpuModel.take_timings  [src/gpu/model.rs]
-              Gpu.take_timings  [src/gpu/mod.rs]
-                Timer.take  [src/gpu/timer.rs]  (guess)
-            GpuEngine.pick_homes  [src/answer.rs]
-              GpuModel.pick_homes  [src/gpu/model.rs]
-                Gpu.read_pick_homes  [src/gpu/mod.rs]
-                  Gpu.count_tables  [src/gpu/mod.rs]  ...
-                  Gpu.expert_layer  [src/gpu/mod.rs]
-          Profiled.timed  [src/bin/profile.rs]  ...
-      argmax  [src/answer.rs]
-        top_index  [src/cpu/check.rs]
-      Run.choose  [src/answer.rs]
-        decode  [src/answer.rs]
-        printable_text  [src/answer.rs]
-        send_piece  [src/answer.rs]
-      Engine.draft_width  [src/answer.rs]
-        GpuEngine.draft_width  [src/answer.rs]  (impl)
-          GpuModel.draft_width  [src/gpu/model.rs]
-        Profiled.draft_width  [src/bin/profile.rs]  (impl)
-          GpuEngine.draft_width  [src/answer.rs]  ...
-      Engine.feed  [src/answer.rs]
-        GpuEngine.feed  [src/answer.rs]  (impl)
-          GpuModel.feed  [src/gpu/model.rs]
-            GpuModel.feed_round  [src/gpu/model.rs]  ...
-        Profiled.feed  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Engine.draft  [src/answer.rs]
-        GpuEngine.draft  [src/answer.rs]  (impl)
-          GpuModel.has_dflash  [src/gpu/model.rs]
-          GpuModel.draft_block  [src/gpu/model.rs]
-            GpuModel.draft_block_with  [src/gpu/model.rs]
-              GpuModel.new_block  [src/gpu/model.rs]
-                dflash_key_value_width  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.stage_block  [src/gpu/model.rs]
-                embedding_streams  [src/cpu/model.rs]  ...
-              GpuModel.capture_block  [src/gpu/model.rs]
-                Gpu.begin_capture  [src/gpu/mod.rs]  ...
-                GpuModel.run_block  [src/gpu/model.rs]
-                  GpuModel.upload  [src/gpu/model.rs]
-                  GpuModel.block_attention  [src/gpu/model.rs]
-                    dflash_layer_name  [src/gpu/model.rs]
-                    GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    GpuModel.grouped_conv  [src/gpu/model.rs]
-                    GpuModel.block_column  [src/gpu/model.rs]
-                      GpuModel.column  [src/gpu/model.rs]  ...
-                      GpuModel.rotary_with  [src/gpu/model.rs]  ...
-                      GpuModel.kv_append  [src/gpu/model.rs]
-                      GpuModel.attend_with  [src/gpu/model.rs]  ...
-                      dflash_key_value_width  [src/gpu/model.rs]
-                    GpuModel.add_scaled  [src/gpu/model.rs]
-                  GpuModel.block_mlp  [src/gpu/model.rs]
-                    dflash_layer_name  [src/gpu/model.rs]
-                    GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    GpuModel.grouped_conv  [src/gpu/model.rs]
-                    GpuModel.swiglu  [src/gpu/model.rs]
-                    GpuModel.add_scaled  [src/gpu/model.rs]
-                  Gpu.mark  [src/gpu/mod.rs]  ...
-                  GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                  GpuModel.block_scores  [src/gpu/model.rs]
-                    Gpu.view_of  [src/gpu/mod.rs]
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    Gpu.mark  [src/gpu/mod.rs]  ...
-                Gpu.end_capture  [src/gpu/mod.rs]  ...
-              Gpu.launch_graph  [src/gpu/mod.rs]  ...
-              GpuModel.run_block  [src/gpu/model.rs]  ...
-              GpuModel.pick_block  [src/gpu/model.rs]
-                Gpu.host_time  [src/gpu/mod.rs]  ...
-                WeightSet.bytes  [src/weights.rs]
-                select  [src/gpu/selector.rs]
-                  top_candidates  [src/gpu/selector.rs]
-                    ranking  [src/gpu/selector.rs]
-                  codebook_row  [src/gpu/selector.rs]
-                    bf16_bytes_to_f32  [src/formats.rs]  ...
-                  best_candidate  [src/gpu/selector.rs]
-                    codebook_row  [src/gpu/selector.rs]  ...
-                    path_score  [src/gpu/selector.rs]
-                    ranking  [src/gpu/selector.rs]
-          GpuModel.draft  [src/gpu/model.rs]
-            GpuModel.draft_with  [src/gpu/model.rs]
-              GpuModel.has_drafter  [src/gpu/model.rs]
-              GpuModel.stage_draft  [src/gpu/model.rs]
-                GpuModel.streams_len  [src/gpu/model.rs]
-                embedding_streams  [src/cpu/model.rs]  ...
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.capture_draft  [src/gpu/model.rs]
-                Gpu.begin_capture  [src/gpu/mod.rs]  ...
-                GpuModel.run_draft  [src/gpu/model.rs]
-                  GpuModel.upload_fuse_embedding  [src/gpu/model.rs]  ...
-                  GpuModel.gather_hidden  [src/gpu/model.rs]  ...
-                  GpuModel.run_mtp  [src/gpu/model.rs]  ...
-                  GpuModel.mix  [src/gpu/model.rs]  ...
-                  Gpu.multiply  [src/gpu/mod.rs]  ...
-                Gpu.end_capture  [src/gpu/mod.rs]  ...
-              Gpu.launch_graph  [src/gpu/mod.rs]  ...
-              GpuModel.run_draft  [src/gpu/model.rs]  ...
-              top_index  [src/cpu/check.rs]
-        Profiled.draft  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Engine.check  [src/answer.rs]
-        GpuEngine.check  [src/answer.rs]  (impl)
-          GpuModel.check  [src/gpu/model.rs]
-            GpuModel.check_with  [src/gpu/model.rs]
-              check_round_limit  [src/gpu/model.rs]
-              GpuModel.new_round  [src/gpu/model.rs]  ...
-              GpuModel.ensure_saved  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-              GpuModel.feed_lane  [src/gpu/model.rs]  ...
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.check_rows  [src/gpu/model.rs]
-        Profiled.check  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      leading_matches  [src/answer.rs]
-        argmax  [src/answer.rs]  ...
-      Engine.keep  [src/answer.rs]
-        GpuEngine.keep  [src/answer.rs]  (impl)
-          GpuModel.keep  [src/gpu/model.rs]
-            Gpu.host_time  [src/gpu/mod.rs]  ...
-            GpuModel.roll_back  [src/gpu/model.rs]
-              GpuModel.copy_back  [src/gpu/model.rs]
-              GpuModel.column  [src/gpu/model.rs]  ...
-              Gpu.timer_on  [src/gpu/mod.rs]
-        Profiled.keep  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Run.choose_drafts  [src/answer.rs]
-        Run.choose  [src/answer.rs]  ...
-      decode  [src/answer.rs]
-      send_piece  [src/answer.rs]
     GpuEngine.expert_use  [src/answer.rs]  ...
   ExpertUse.text  [src/gpu/expert_use.rs]
   report_held_out  [src/bin/record_expert_use.rs]
@@ -1928,10 +956,18 @@ POST /v1/chat/completions  [src/bin/serve.rs]
         model_stopped  [src/bin/serve.rs]  ...
 
 main  [src/bin/serve.rs]
+  drafts_to_check  [src/bin/serve.rs]
+    command_of  [src/answer.rs]
+      drafts_of  [src/answer.rs]
   load_tokenizers  [src/chat.rs]
     tokenizer_of  [src/chat.rs]
   open_model  [src/answer.rs]
     GpuModel.open_with_dflash  [src/gpu/model.rs]
+      Steps.from_environment  [src/gpu/model.rs]
+        Steps.from_names  [src/gpu/model.rs]
+          Steps.from_list  [src/gpu/model.rs]
+            unknown_step  [src/gpu/model.rs]
+        unknown_step  [src/gpu/model.rs]
       WeightSet.open_dir  [src/weights.rs]
         safetensors_paths  [src/weights.rs]
         WeightFile.open  [src/weights.rs]
@@ -1978,8 +1014,11 @@ main  [src/bin/serve.rs]
       read_use  [src/gpu/expert_use.rs]
         ExpertUse.parse  [src/gpu/expert_use.rs]
           line_counts  [src/gpu/expert_use.rs]
-      Gpu.open_with_dflash  [src/gpu/mod.rs]
+      Steps.swaps_on  [src/gpu/model.rs]  (guess)
+      Gpu.open_with_options  [src/gpu/mod.rs]
         Gpu.start  [src/gpu/mod.rs]
+          Swaps.new  [src/gpu/swaps.rs]
+            Usage.new  [src/gpu/swaps.rs]
         Gpu.load_weights  [src/gpu/mod.rs]  (guess)
       report_placement  [src/gpu/model.rs]
         Placement.vram_experts  [src/gpu/mod.rs]
@@ -2012,23 +1051,38 @@ main  [src/bin/serve.rs]
     finish_job  [src/bin/serve.rs]
       finish_name  [src/bin/serve.rs]
   answer_job  [src/bin/serve.rs]
-    GpuEngine.new  [src/answer.rs]
+    GpuEngine.with_drafts  [src/answer.rs]
       GpuModel.new_state  [src/gpu/model.rs]
         GpuModel.kept  [src/gpu/model.rs]
           GpuModel.zeroed  [src/gpu/model.rs]
           GpuModel.streams_len  [src/gpu/model.rs]
           GpuModel.ple_history_len  [src/gpu/model.rs]
           new_recent_ids  [src/cpu/ngram.rs]
+          GpuModel.delta_pool  [src/gpu/model.rs]
+            GpuModel.delta_layer_indices  [src/gpu/model.rs]
+              GpuModel.layer_kind  [src/gpu/model.rs]
+            GpuModel.delta_heads_len  [src/gpu/model.rs]
+            GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.view_of  [src/gpu/mod.rs]
+            GpuModel.copy_back  [src/gpu/model.rs]
+            delta_name  [src/gpu/model.rs]
+              layer_prefix  [src/gpu/model.rs]
+            GpuModel.delta_channels  [src/gpu/model.rs]
+            GpuModel.delta_memory_len  [src/gpu/model.rs]
+            GpuModel.delta_history_len  [src/gpu/model.rs]
+              GpuModel.delta_channels  [src/gpu/model.rs]
           GpuModel.experts_count  [src/gpu/model.rs]
             GpuModel.tensor  [src/gpu/model.rs]
               WeightSet.tensor  [src/weights.rs]
             mlp_name  [src/gpu/model.rs]
               layer_prefix  [src/gpu/model.rs]
           Gpu.expert_work  [src/gpu/mod.rs]
+            Swaps.restart_counts  [src/gpu/swaps.rs]  (guess)
           GpuModel.delta_layers  [src/gpu/model.rs]
-            GpuModel.delta_layer  [src/gpu/model.rs]
-              GpuModel.zeroed  [src/gpu/model.rs]
-              GpuModel.delta_channels  [src/gpu/model.rs]
+            GpuModel.delta_memory_len  [src/gpu/model.rs]
+            GpuModel.delta_history_len  [src/gpu/model.rs]  ...
+            GpuModel.delta_layer_indices  [src/gpu/model.rs]  ...
+            Gpu.view_of  [src/gpu/mod.rs]
           GpuModel.attention_layers  [src/gpu/model.rs]
             key_value_width  [src/gpu/model.rs]
             GpuModel.attention_layer  [src/gpu/model.rs]
@@ -2050,387 +1104,33 @@ main  [src/bin/serve.rs]
           GpuModel.new_fuse  [src/gpu/model.rs]
             GpuModel.streams_len  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]
+              quantized_words  [src/gpu/dense.rs]
           GpuModel.new_check  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
             GpuModel.streams_len  [src/gpu/model.rs]
           GpuModel.zeroed  [src/gpu/model.rs]
+          Gpu.quantized  [src/gpu/dense.rs]  ...
           GpuModel.delta_scratch  [src/gpu/model.rs]
             GpuModel.delta_channels  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]  ...
           GpuModel.attention_scratch  [src/gpu/model.rs]
             query_width  [src/gpu/model.rs]
             key_value_width  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]  ...
           GpuModel.moe_scratch  [src/gpu/model.rs]
             GpuModel.experts_count  [src/gpu/model.rs]  ...
             GpuModel.tensor  [src/gpu/model.rs]  ...
             mlp_name  [src/gpu/model.rs]  ...
             GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]  ...
           GpuModel.new_dflash_round  [src/gpu/model.rs]
             dflash_key_value_width  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]  ...
     on_progress  [src/bin/serve.rs]
-    answer  [src/answer.rs]
-      Engine.feed_round  [src/answer.rs]
-        GpuEngine.feed_round  [src/answer.rs]  (impl)
-          GpuModel.feed_round  [src/gpu/model.rs]
-            GpuModel.feed_round_with  [src/gpu/model.rs]
-              check_round_limit  [src/gpu/model.rs]
-              GpuModel.feed_in_round  [src/gpu/model.rs]
-                GpuModel.feed_lane  [src/gpu/model.rs]
-                  Gpu.host_time  [src/gpu/mod.rs]
-                    Gpu.timer_on  [src/gpu/mod.rs]
-                    Gpu.with_timer  [src/gpu/mod.rs]
-                    Timer.add_host  [src/gpu/timer.rs]  (guess)
-                  GpuModel.stage_round  [src/gpu/model.rs]
-                    GpuModel.streams_len  [src/gpu/model.rs]
-                    embedding_streams  [src/cpu/model.rs]
-                      bf16_weight  [src/cpu/math.rs]
-                        WeightSet.tensor  [src/weights.rs]
-                        Dtype.name  [src/weights.rs]
-                        WeightSet.bytes  [src/weights.rs]
-                      bf16_bytes_to_f32  [src/formats.rs]  ...
-                    ple_embeddings  [src/cpu/ngram.rs]
-                      ngram_embeddings  [src/cpu/ngram.rs]
-                        shifted_token  [src/cpu/ngram.rs]
-                        read_hashing  [src/cpu/ngram.rs]
-                          i64_values  [src/cpu/ngram.rs]
-                            WeightSet.bytes  [src/weights.rs]
-                          ple_name  [src/cpu/ngram.rs]
-                        row_ids  [src/cpu/ngram.rs]
-                          mixed_hash  [src/cpu/ngram.rs]
-                        ngram_row  [src/cpu/ngram.rs]
-                          WeightSet.tensor  [src/weights.rs]
-                          shard_name  [src/cpu/ngram.rs]
-                            ple_name  [src/cpu/ngram.rs]
-                          WeightSet.bytes  [src/weights.rs]
-                          Dtype.size  [src/weights.rs]  (guess)
-                          bf16_bytes_to_f32  [src/formats.rs]  ...
-                          f32_at  [src/cpu/ngram.rs]
-                            Dtype.size  [src/weights.rs]  (guess)
-                          from_fp8  [src/formats.rs]
-                  GpuModel.capture_round  [src/gpu/model.rs]
-                    Gpu.begin_capture  [src/gpu/mod.rs]
-                      Timer.clear_plan  [src/gpu/timer.rs]
-                      Gpu.with_timer  [src/gpu/mod.rs]
-                      Gpu.mark  [src/gpu/mod.rs]
-                        Gpu.timer_on  [src/gpu/mod.rs]
-                        Gpu.is_capturing  [src/gpu/mod.rs]
-                        Gpu.with_timer  [src/gpu/mod.rs]
-                        Timer.mark  [src/gpu/timer.rs]  (guess)
-                    GpuModel.upload_inputs  [src/gpu/model.rs]
-                      GpuModel.upload  [src/gpu/model.rs]
-                      GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
-                        GpuModel.upload  [src/gpu/model.rs]
-                    GpuModel.run_round  [src/gpu/model.rs]
-                      GpuModel.run_layer  [src/gpu/model.rs]
-                        GpuModel.ple  [src/gpu/model.rs]
-                          GpuModel.ple_gated  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]
-                              Gpu.matrix  [src/gpu/mod.rs]
-                              checked_columns  [src/gpu/mod.rs]
-                              Gpu.launch_bf16  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                              bf16_kernel_for  [src/gpu/mod.rs]
-                              Gpu.launch_int8  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                              int8_kernel_for  [src/gpu/mod.rs]
-                              Gpu.launch_int8_matmul  [src/gpu/mod.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                            ple_name  [src/cpu/ngram.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]
-                              GpuModel.rms_norm_with  [src/gpu/model.rs]
-                                launch_blocks  [src/gpu/mod.rs]
-                          GpuModel.ple_conv  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            ple_name  [src/cpu/ngram.rs]
-                            GpuModel.column  [src/gpu/model.rs]
-                              Gpu.view_of  [src/gpu/mod.rs]
-                            GpuModel.copy_back  [src/gpu/model.rs]
-                          GpuModel.add  [src/gpu/model.rs]
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                        GpuModel.hyper_mix  [src/gpu/model.rs]
-                          layer_prefix  [src/gpu/model.rs]
-                          GpuModel.mix  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                        GpuModel.save_tap  [src/gpu/model.rs]
-                          GpuModel.column  [src/gpu/model.rs]  ...
-                          Gpu.view_of  [src/gpu/mod.rs]
-                          GpuModel.copy_back  [src/gpu/model.rs]
-                          Gpu.mark  [src/gpu/mod.rs]  ...
-                        GpuModel.block_output  [src/gpu/model.rs]
-                          GpuModel.layer_kind  [src/gpu/model.rs]
-                          GpuModel.delta_net  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                            delta_name  [src/gpu/model.rs]
-                              layer_prefix  [src/gpu/model.rs]
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.delta_conv  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              GpuModel.copy_back  [src/gpu/model.rs]
-                              Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.delta_step  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              launch_blocks  [src/gpu/mod.rs]
-                              Gpu.mark  [src/gpu/mod.rs]  ...
-                              GpuModel.copy_back  [src/gpu/model.rs]
-                            GpuModel.delta_gated_norm  [src/gpu/model.rs]
-                              delta_name  [src/gpu/model.rs]  ...
-                          GpuModel.attention  [src/gpu/model.rs]
-                            Gpu.multiply  [src/gpu/mod.rs]  ...
-                            attention_name  [src/gpu/model.rs]
-                              layer_prefix  [src/gpu/model.rs]
-                            GpuModel.split_query_gate  [src/gpu/model.rs]
-                            GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            GpuModel.attention_column  [src/gpu/model.rs]
-                              GpuModel.column  [src/gpu/model.rs]  ...
-                              GpuModel.rotary  [src/gpu/model.rs]
-                                GpuModel.rotary_with  [src/gpu/model.rs]
-                                  GpuModel.rotary  [src/gpu/model.rs]  ...
-                              GpuModel.kv_append  [src/gpu/model.rs]
-                              GpuModel.attend  [src/gpu/model.rs]
-                                GpuModel.attend_with  [src/gpu/model.rs]
-                                  GpuModel.attend  [src/gpu/model.rs]  ...
-                                  launch_blocks  [src/gpu/mod.rs]
-                                key_value_width  [src/gpu/model.rs]
-                            GpuModel.mul_sigmoid  [src/gpu/model.rs]
-                        GpuModel.inject  [src/gpu/model.rs]
-                        GpuModel.moe  [src/gpu/model.rs]
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          mlp_name  [src/gpu/model.rs]  ...
-                          GpuModel.tensor  [src/gpu/model.rs]  ...
-                          Gpu.mark  [src/gpu/mod.rs]  ...
-                          GpuModel.moe_batched  [src/gpu/model.rs]
-                            mlp_name  [src/gpu/model.rs]  ...
-                            GpuModel.shared_expert  [src/gpu/model.rs]
-                              Gpu.multiply  [src/gpu/mod.rs]  ...
-                              mlp_name  [src/gpu/model.rs]  ...
-                              GpuModel.swiglu  [src/gpu/model.rs]
-                            Gpu.mark  [src/gpu/mod.rs]  ...
-                            Gpu.choose_experts  [src/gpu/mod.rs]
-                              Gpu.expert_layer  [src/gpu/mod.rs]
-                              round_columns  [src/gpu/mod.rs]
-                              launch_blocks  [src/gpu/mod.rs]
-                            Gpu.multiply_experts  [src/gpu/mod.rs]
-                              Gpu.expert_layer  [src/gpu/mod.rs]
-                              round_columns  [src/gpu/mod.rs]
-                              Gpu.pinned_view  [src/gpu/mod.rs]
-                              launch_blocks  [src/gpu/mod.rs]
-                            Gpu.combine_experts  [src/gpu/mod.rs]
-                          GpuModel.read_router  [src/gpu/model.rs]
-                          pick_experts  [src/gpu/mod.rs]
-                            ranks_of  [src/gpu/mod.rs]
-                              rank_in_column  [src/gpu/mod.rs]
-                                Timer.take  [src/gpu/timer.rs]  (guess)
-                            count_picks  [src/gpu/mod.rs]
-                            ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
-                            flags_below  [src/gpu/mod.rs]
-                          GpuModel.moe_one_by_one  [src/gpu/model.rs]
-                            GpuModel.routed_expert  [src/gpu/model.rs]
-                              GpuModel.expert_multiply  [src/gpu/model.rs]
-                                GpuModel.tensor  [src/gpu/model.rs]  ...
-                                WeightSet.bytes  [src/weights.rs]
-                                Gpu.multiply_bf16_expert  [src/gpu/mod.rs]
-                              mlp_name  [src/gpu/model.rs]  ...
-                              GpuModel.swiglu  [src/gpu/model.rs]
-                            GpuModel.add_scaled  [src/gpu/model.rs]
-                            GpuModel.shared_expert  [src/gpu/model.rs]  ...
-                            GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
-                      GpuModel.run_dflash_fill  [src/gpu/model.rs]
-                        GpuModel.fill_context  [src/gpu/model.rs]
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                        Gpu.multiply  [src/gpu/mod.rs]  ...
-                        dflash_layer_name  [src/gpu/model.rs]
-                        GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        GpuModel.rotary_with  [src/gpu/model.rs]  ...
-                        GpuModel.kv_append  [src/gpu/model.rs]
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.run_check  [src/gpu/model.rs]
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        GpuModel.mix  [src/gpu/model.rs]  ...
-                        Gpu.multiply  [src/gpu/mod.rs]  ...
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.gather_hidden  [src/gpu/model.rs]
-                        GpuModel.streams_len  [src/gpu/model.rs]
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        Gpu.view_of  [src/gpu/mod.rs]
-                      GpuModel.column  [src/gpu/model.rs]  ...
-                      GpuModel.copy_back  [src/gpu/model.rs]
-                      GpuModel.run_mtp  [src/gpu/model.rs]
-                        GpuModel.upload  [src/gpu/model.rs]
-                        GpuModel.fuse  [src/gpu/model.rs]
-                          GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                          GpuModel.streams_len  [src/gpu/model.rs]
-                          GpuModel.column  [src/gpu/model.rs]  ...
-                          Gpu.multiply  [src/gpu/mod.rs]  ...
-                          GpuModel.add  [src/gpu/model.rs]
-                        GpuModel.run_layer  [src/gpu/model.rs]  ...
-                    Gpu.end_capture  [src/gpu/mod.rs]
-                      Gpu.take_marks  [src/gpu/mod.rs]
-                        Timer.take_plan  [src/gpu/timer.rs]  (guess)
-                  Gpu.launch_graph  [src/gpu/mod.rs]
-                    Gpu.launch  [src/gpu/mod.rs]
-                    Gpu.with_timer  [src/gpu/mod.rs]
-                    Timer.collect  [src/gpu/timer.rs]  (guess)
-                  GpuModel.upload_inputs  [src/gpu/model.rs]  ...
-                  GpuModel.run_round  [src/gpu/model.rs]  ...
-                  GpuModel.finish_round  [src/gpu/model.rs]
-                GpuModel.new_round  [src/gpu/model.rs]  ...
-        Profiled.feed_round  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]
-            milliseconds  [src/bin/profile.rs]
-      Engine.scores  [src/answer.rs]
-        GpuEngine.scores  [src/answer.rs]  (impl)
-          GpuModel.scores  [src/gpu/model.rs]
-            Gpu.host_time  [src/gpu/mod.rs]  ...
-            GpuModel.final_mix  [src/gpu/model.rs]
-              GpuModel.mix  [src/gpu/model.rs]  ...
-            Gpu.multiply  [src/gpu/mod.rs]  ...
-        Profiled.scores  [src/bin/profile.rs]  (impl)
-          Profiled.reading_section  [src/bin/profile.rs]
-            milliseconds  [src/bin/profile.rs]
-            GpuModel.take_timings  [src/gpu/model.rs]
-              Gpu.take_timings  [src/gpu/mod.rs]
-                Timer.take  [src/gpu/timer.rs]  (guess)
-            GpuEngine.pick_homes  [src/answer.rs]
-              GpuModel.pick_homes  [src/gpu/model.rs]
-                Gpu.read_pick_homes  [src/gpu/mod.rs]
-                  Gpu.count_tables  [src/gpu/mod.rs]
-                    layer_number  [src/gpu/mod.rs]
-                      ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
-                  Gpu.expert_layer  [src/gpu/mod.rs]
-          Profiled.timed  [src/bin/profile.rs]  ...
-      argmax  [src/answer.rs]
-        top_index  [src/cpu/check.rs]
-      Run.choose  [src/answer.rs]
-        decode  [src/answer.rs]
-        printable_text  [src/answer.rs]
-        send_piece  [src/answer.rs]
-      Engine.draft_width  [src/answer.rs]
-        GpuEngine.draft_width  [src/answer.rs]  (impl)
-          GpuModel.draft_width  [src/gpu/model.rs]
-        Profiled.draft_width  [src/bin/profile.rs]  (impl)
-          GpuEngine.draft_width  [src/answer.rs]  ...
-      Engine.feed  [src/answer.rs]
-        GpuEngine.feed  [src/answer.rs]  (impl)
-          GpuModel.feed  [src/gpu/model.rs]
-            GpuModel.feed_round  [src/gpu/model.rs]  ...
-        Profiled.feed  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Engine.draft  [src/answer.rs]
-        GpuEngine.draft  [src/answer.rs]  (impl)
-          GpuModel.has_dflash  [src/gpu/model.rs]
-          GpuModel.draft_block  [src/gpu/model.rs]
-            GpuModel.draft_block_with  [src/gpu/model.rs]
-              GpuModel.new_block  [src/gpu/model.rs]
-                dflash_key_value_width  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.stage_block  [src/gpu/model.rs]
-                embedding_streams  [src/cpu/model.rs]  ...
-              GpuModel.capture_block  [src/gpu/model.rs]
-                Gpu.begin_capture  [src/gpu/mod.rs]  ...
-                GpuModel.run_block  [src/gpu/model.rs]
-                  GpuModel.upload  [src/gpu/model.rs]
-                  GpuModel.block_attention  [src/gpu/model.rs]
-                    dflash_layer_name  [src/gpu/model.rs]
-                    GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    GpuModel.grouped_conv  [src/gpu/model.rs]
-                    GpuModel.block_column  [src/gpu/model.rs]
-                      GpuModel.column  [src/gpu/model.rs]  ...
-                      GpuModel.rotary_with  [src/gpu/model.rs]  ...
-                      GpuModel.kv_append  [src/gpu/model.rs]
-                      GpuModel.attend_with  [src/gpu/model.rs]  ...
-                      dflash_key_value_width  [src/gpu/model.rs]
-                    GpuModel.add_scaled  [src/gpu/model.rs]
-                  GpuModel.block_mlp  [src/gpu/model.rs]
-                    dflash_layer_name  [src/gpu/model.rs]
-                    GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    GpuModel.grouped_conv  [src/gpu/model.rs]
-                    GpuModel.swiglu  [src/gpu/model.rs]
-                    GpuModel.add_scaled  [src/gpu/model.rs]
-                  Gpu.mark  [src/gpu/mod.rs]  ...
-                  GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                  GpuModel.block_scores  [src/gpu/model.rs]
-                    Gpu.view_of  [src/gpu/mod.rs]
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    Gpu.mark  [src/gpu/mod.rs]  ...
-                Gpu.end_capture  [src/gpu/mod.rs]  ...
-              Gpu.launch_graph  [src/gpu/mod.rs]  ...
-              GpuModel.run_block  [src/gpu/model.rs]  ...
-              GpuModel.pick_block  [src/gpu/model.rs]
-                Gpu.host_time  [src/gpu/mod.rs]  ...
-                WeightSet.bytes  [src/weights.rs]
-                select  [src/gpu/selector.rs]
-                  top_candidates  [src/gpu/selector.rs]
-                    ranking  [src/gpu/selector.rs]
-                  codebook_row  [src/gpu/selector.rs]
-                    bf16_bytes_to_f32  [src/formats.rs]  ...
-                  best_candidate  [src/gpu/selector.rs]
-                    codebook_row  [src/gpu/selector.rs]  ...
-                    path_score  [src/gpu/selector.rs]
-                    ranking  [src/gpu/selector.rs]
-          GpuModel.draft  [src/gpu/model.rs]
-            GpuModel.draft_with  [src/gpu/model.rs]
-              GpuModel.has_drafter  [src/gpu/model.rs]
-              GpuModel.stage_draft  [src/gpu/model.rs]
-                GpuModel.streams_len  [src/gpu/model.rs]
-                embedding_streams  [src/cpu/model.rs]  ...
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.capture_draft  [src/gpu/model.rs]
-                Gpu.begin_capture  [src/gpu/mod.rs]  ...
-                GpuModel.run_draft  [src/gpu/model.rs]
-                  GpuModel.upload_fuse_embedding  [src/gpu/model.rs]  ...
-                  GpuModel.gather_hidden  [src/gpu/model.rs]  ...
-                  GpuModel.run_mtp  [src/gpu/model.rs]  ...
-                  GpuModel.mix  [src/gpu/model.rs]  ...
-                  Gpu.multiply  [src/gpu/mod.rs]  ...
-                Gpu.end_capture  [src/gpu/mod.rs]  ...
-              Gpu.launch_graph  [src/gpu/mod.rs]  ...
-              GpuModel.run_draft  [src/gpu/model.rs]  ...
-              top_index  [src/cpu/check.rs]
-        Profiled.draft  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Engine.check  [src/answer.rs]
-        GpuEngine.check  [src/answer.rs]  (impl)
-          GpuModel.check  [src/gpu/model.rs]
-            GpuModel.check_with  [src/gpu/model.rs]
-              check_round_limit  [src/gpu/model.rs]
-              GpuModel.new_round  [src/gpu/model.rs]  ...
-              GpuModel.ensure_saved  [src/gpu/model.rs]
-                GpuModel.zeroed  [src/gpu/model.rs]
-              GpuModel.feed_lane  [src/gpu/model.rs]  ...
-              Gpu.host_time  [src/gpu/mod.rs]  ...
-              GpuModel.check_rows  [src/gpu/model.rs]
-        Profiled.check  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      leading_matches  [src/answer.rs]
-        argmax  [src/answer.rs]  ...
-      Engine.keep  [src/answer.rs]
-        GpuEngine.keep  [src/answer.rs]  (impl)
-          GpuModel.keep  [src/gpu/model.rs]
-            Gpu.host_time  [src/gpu/mod.rs]  ...
-            GpuModel.roll_back  [src/gpu/model.rs]
-              GpuModel.copy_back  [src/gpu/model.rs]
-              GpuModel.column  [src/gpu/model.rs]  ...
-              Gpu.timer_on  [src/gpu/mod.rs]
-        Profiled.keep  [src/bin/profile.rs]  (impl)
-          Profiled.timed  [src/bin/profile.rs]  ...
-      Run.choose_drafts  [src/answer.rs]
-        Run.choose  [src/answer.rs]  ...
-      decode  [src/answer.rs]
-      send_piece  [src/answer.rs]
 
 ChatTokenizer.__init__  [answer-key/chat.py]
 
@@ -2451,6 +1151,640 @@ hook  [answer-key/layerwise.py]
 
 hook  [answer-key/layerwise.py]
   as_rows  [answer-key/layerwise.py]
+
+answer  [src/answer.rs]
+  Engine.feed_round  [src/answer.rs]
+    GpuEngine.feed_round  [src/answer.rs]  (impl)
+      GpuModel.feed_round  [src/gpu/model.rs]
+        GpuModel.feed_round_with  [src/gpu/model.rs]
+          check_round_limit  [src/gpu/model.rs]
+          GpuModel.settle  [src/gpu/model.rs]
+            GpuModel.commit_delta  [src/gpu/model.rs]
+              GpuModel.delta_channels  [src/gpu/model.rs]
+              launch_blocks  [src/gpu/mod.rs]
+              Gpu.timer_on  [src/gpu/mod.rs]
+          GpuModel.feed_in_round  [src/gpu/model.rs]
+            GpuModel.feed_lane  [src/gpu/model.rs]
+              Gpu.host_time  [src/gpu/mod.rs]
+                Gpu.timer_on  [src/gpu/mod.rs]
+                Gpu.with_timer  [src/gpu/mod.rs]
+                Timer.add_host  [src/gpu/timer.rs]  (guess)
+              GpuModel.stage_head  [src/gpu/model.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
+                embedding_streams  [src/cpu/model.rs]
+                  bf16_weight  [src/cpu/math.rs]
+                    WeightSet.tensor  [src/weights.rs]
+                    Dtype.name  [src/weights.rs]
+                    WeightSet.bytes  [src/weights.rs]
+                  bf16_bytes_to_f32  [src/formats.rs]
+                    from_bf16  [src/formats.rs]
+              GpuModel.feed_overlapped  [src/gpu/model.rs]
+                Gpu.host_time  [src/gpu/mod.rs]  ...
+                GpuModel.capture_head  [src/gpu/model.rs]
+                  Gpu.begin_capture  [src/gpu/mod.rs]
+                    Timer.clear_plan  [src/gpu/timer.rs]
+                    Gpu.with_timer  [src/gpu/mod.rs]
+                    Gpu.mark  [src/gpu/mod.rs]
+                      Gpu.timer_on  [src/gpu/mod.rs]
+                      Gpu.is_capturing  [src/gpu/mod.rs]
+                      Gpu.with_timer  [src/gpu/mod.rs]
+                      Timer.mark  [src/gpu/timer.rs]  (guess)
+                  GpuModel.upload_head  [src/gpu/model.rs]
+                    GpuModel.upload  [src/gpu/model.rs]
+                    GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
+                      GpuModel.upload  [src/gpu/model.rs]
+                  GpuModel.run_layers  [src/gpu/model.rs]
+                    GpuModel.run_layer  [src/gpu/model.rs]
+                      GpuModel.next_read_norm  [src/gpu/model.rs]
+                        layer_prefix  [src/gpu/model.rs]
+                      GpuModel.ple  [src/gpu/model.rs]
+                        GpuModel.ple_gated  [src/gpu/model.rs]
+                          Gpu.multiply  [src/gpu/mod.rs]
+                            Gpu.matrix  [src/gpu/mod.rs]
+                            Gpu.count_reads  [src/gpu/mod.rs]
+                              Gpu.timer_on  [src/gpu/mod.rs]
+                              Gpu.is_capturing  [src/gpu/mod.rs]
+                              Gpu.with_timer  [src/gpu/mod.rs]
+                              Timer.count_reads  [src/gpu/timer.rs]  (guess)
+                            matrix_bytes  [src/gpu/mod.rs]
+                            checked_columns  [src/gpu/mod.rs]
+                            Gpu.launch_bf16  [src/gpu/mod.rs]
+                              launch_blocks  [src/gpu/mod.rs]
+                            bf16_kernel_for  [src/gpu/mod.rs]
+                            Gpu.launch_int8  [src/gpu/mod.rs]
+                              launch_blocks  [src/gpu/mod.rs]
+                            int8_kernel_for  [src/gpu/mod.rs]
+                            Gpu.launch_int8_matmul  [src/gpu/mod.rs]
+                              launch_blocks  [src/gpu/mod.rs]
+                          ple_name  [src/cpu/ngram.rs]
+                          GpuModel.rms_norm  [src/gpu/model.rs]
+                            GpuModel.rms_norm_with  [src/gpu/model.rs]
+                              launch_blocks  [src/gpu/mod.rs]
+                        GpuModel.ple_conv  [src/gpu/model.rs]
+                          GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                          ple_name  [src/cpu/ngram.rs]
+                          GpuModel.column  [src/gpu/model.rs]
+                            Gpu.view_of  [src/gpu/mod.rs]
+                          GpuModel.copy_back  [src/gpu/model.rs]
+                        GpuModel.add  [src/gpu/model.rs]
+                      GpuModel.copy_back  [src/gpu/model.rs]
+                      Gpu.mark  [src/gpu/mod.rs]  ...
+                      GpuModel.hyper_mix  [src/gpu/model.rs]
+                        layer_prefix  [src/gpu/model.rs]
+                        GpuModel.read_normed  [src/gpu/model.rs]
+                          GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                        GpuModel.quantized_input  [src/gpu/model.rs]
+                          Gpu.quantize  [src/gpu/dense.rs]
+                            checked_quantized  [src/gpu/dense.rs]
+                              quantized_words  [src/gpu/dense.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                        Gpu.is_dense  [src/gpu/dense.rs]
+                          is_dense_matrix  [src/gpu/dense.rs]
+                          Gpu.matrix  [src/gpu/mod.rs]
+                        Gpu.multiply_dense_pair  [src/gpu/dense.rs]
+                          Gpu.matrix  [src/gpu/mod.rs]
+                          checked_dense  [src/gpu/dense.rs]
+                            is_dense_matrix  [src/gpu/dense.rs]
+                          checked_columns  [src/gpu/mod.rs]
+                          checked_quantized  [src/gpu/dense.rs]  ...
+                          Gpu.count_reads  [src/gpu/mod.rs]  ...
+                          matrix_bytes  [src/gpu/mod.rs]
+                          int8_parts  [src/gpu/dense.rs]
+                          launch_blocks  [src/gpu/mod.rs]
+                        Gpu.multiply_pair  [src/gpu/mod.rs]
+                          Gpu.matrix  [src/gpu/mod.rs]
+                          pairs_in_one_launch  [src/gpu/mod.rs]
+                            is_block_int8  [src/gpu/mod.rs]
+                              int8_kernel_for  [src/gpu/mod.rs]
+                          Gpu.multiply  [src/gpu/mod.rs]  ...
+                          Gpu.count_reads  [src/gpu/mod.rs]  ...
+                          matrix_bytes  [src/gpu/mod.rs]
+                          checked_columns  [src/gpu/mod.rs]
+                          Gpu.launch_int8_pair  [src/gpu/mod.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                        Gpu.multiply  [src/gpu/mod.rs]  ...
+                        GpuModel.finish_mix  [src/gpu/model.rs]
+                          Gpu.multiply  [src/gpu/mod.rs]  ...
+                      GpuModel.save_tap  [src/gpu/model.rs]
+                        GpuModel.column  [src/gpu/model.rs]  ...
+                        Gpu.view_of  [src/gpu/mod.rs]
+                        GpuModel.copy_back  [src/gpu/model.rs]
+                        Gpu.mark  [src/gpu/mod.rs]  ...
+                      GpuModel.block_output  [src/gpu/model.rs]
+                        GpuModel.layer_kind  [src/gpu/model.rs]
+                        GpuModel.delta_net_pooled  [src/gpu/model.rs]
+                          GpuModel.delta_logs  [src/gpu/model.rs]
+                            GpuModel.delta_channels  [src/gpu/model.rs]
+                            GpuModel.delta_heads_len  [src/gpu/model.rs]
+                            Gpu.view_of  [src/gpu/mod.rs]
+                          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                          Gpu.multiply_read  [src/gpu/dense.rs]
+                            Gpu.is_dense  [src/gpu/dense.rs]  ...
+                            Gpu.multiply_dense  [src/gpu/dense.rs]
+                              Gpu.matrix  [src/gpu/mod.rs]
+                              checked_dense  [src/gpu/dense.rs]  ...
+                              checked_columns  [src/gpu/mod.rs]
+                              checked_quantized  [src/gpu/dense.rs]  ...
+                              Gpu.count_reads  [src/gpu/mod.rs]  ...
+                              matrix_bytes  [src/gpu/mod.rs]
+                              int8_parts  [src/gpu/dense.rs]
+                              launch_blocks  [src/gpu/mod.rs]
+                            Gpu.multiply  [src/gpu/mod.rs]  ...
+                          delta_name  [src/gpu/model.rs]
+                            layer_prefix  [src/gpu/model.rs]
+                          Gpu.mark  [src/gpu/mod.rs]  ...
+                          GpuModel.delta_conv_pooled  [src/gpu/model.rs]
+                            delta_name  [src/gpu/model.rs]  ...
+                            GpuModel.delta_channels  [src/gpu/model.rs]
+                            Gpu.mark  [src/gpu/mod.rs]  ...
+                          Gpu.view_of  [src/gpu/mod.rs]
+                          Gpu.multiply_read_pair  [src/gpu/dense.rs]
+                            Gpu.is_dense  [src/gpu/dense.rs]  ...
+                            Gpu.multiply_dense_pair  [src/gpu/dense.rs]  ...
+                            Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                          GpuModel.delta_step_pooled  [src/gpu/model.rs]
+                            Gpu.count_reads  [src/gpu/mod.rs]  ...
+                            launch_blocks  [src/gpu/mod.rs]
+                            Gpu.mark  [src/gpu/mod.rs]  ...
+                          GpuModel.delta_gated_norm  [src/gpu/model.rs]
+                            delta_name  [src/gpu/model.rs]  ...
+                        GpuModel.delta_net  [src/gpu/model.rs]
+                          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                          Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                          delta_name  [src/gpu/model.rs]  ...
+                          Gpu.mark  [src/gpu/mod.rs]  ...
+                          GpuModel.delta_conv  [src/gpu/model.rs]
+                            delta_name  [src/gpu/model.rs]  ...
+                            GpuModel.column  [src/gpu/model.rs]  ...
+                            GpuModel.copy_back  [src/gpu/model.rs]
+                            Gpu.mark  [src/gpu/mod.rs]  ...
+                          Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
+                          GpuModel.delta_step  [src/gpu/model.rs]
+                            delta_name  [src/gpu/model.rs]  ...
+                            Gpu.count_reads  [src/gpu/mod.rs]  ...
+                            GpuModel.column  [src/gpu/model.rs]  ...
+                            launch_blocks  [src/gpu/mod.rs]
+                            Gpu.mark  [src/gpu/mod.rs]  ...
+                            GpuModel.copy_back  [src/gpu/model.rs]
+                          GpuModel.delta_gated_norm  [src/gpu/model.rs]  ...
+                        GpuModel.attention  [src/gpu/model.rs]
+                          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                          Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                          attention_name  [src/gpu/model.rs]
+                            layer_prefix  [src/gpu/model.rs]
+                          GpuModel.split_query_gate  [src/gpu/model.rs]
+                          GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                          Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
+                          Gpu.mark  [src/gpu/mod.rs]  ...
+                          GpuModel.attention_columns  [src/gpu/model.rs]
+                            GpuModel.rotary_columns  [src/gpu/model.rs]
+                            GpuModel.kv_append_columns  [src/gpu/model.rs]
+                            GpuModel.attend_columns  [src/gpu/model.rs]
+                              launch_blocks  [src/gpu/mod.rs]
+                              key_value_width  [src/gpu/model.rs]
+                          GpuModel.attention_column  [src/gpu/model.rs]
+                            GpuModel.column  [src/gpu/model.rs]  ...
+                            GpuModel.rotary  [src/gpu/model.rs]
+                              GpuModel.rotary_with  [src/gpu/model.rs]
+                                GpuModel.rotary  [src/gpu/model.rs]  ...
+                            GpuModel.kv_append  [src/gpu/model.rs]
+                            GpuModel.attend  [src/gpu/model.rs]
+                              GpuModel.attend_with  [src/gpu/model.rs]
+                                GpuModel.attend  [src/gpu/model.rs]  ...
+                                launch_blocks  [src/gpu/mod.rs]
+                              key_value_width  [src/gpu/model.rs]
+                          GpuModel.mul_sigmoid  [src/gpu/model.rs]
+                      layer_prefix  [src/gpu/model.rs]
+                      GpuModel.inject_norm  [src/gpu/model.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                      GpuModel.inject  [src/gpu/model.rs]
+                      GpuModel.moe  [src/gpu/model.rs]
+                        GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                        Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                        mlp_name  [src/gpu/model.rs]
+                          layer_prefix  [src/gpu/model.rs]
+                        GpuModel.tensor  [src/gpu/model.rs]
+                          WeightSet.tensor  [src/weights.rs]
+                        Gpu.mark  [src/gpu/mod.rs]  ...
+                        GpuModel.moe_batched  [src/gpu/model.rs]
+                          mlp_name  [src/gpu/model.rs]  ...
+                          GpuModel.shared_expert  [src/gpu/model.rs]
+                            GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                            Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
+                            mlp_name  [src/gpu/model.rs]  ...
+                            GpuModel.swiglu  [src/gpu/model.rs]
+                            Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                          Gpu.mark  [src/gpu/mod.rs]  ...
+                          Gpu.host_fits  [src/gpu/mod.rs]
+                          Gpu.choose_experts_split  [src/gpu/mod.rs]
+                            Gpu.expert_layer  [src/gpu/mod.rs]
+                            box_words  [src/gpu/mod.rs]
+                              box_output  [src/gpu/mod.rs]
+                            HostExperts.start  [src/gpu/host_experts.rs]
+                              vnni_available  [src/cpu/expert_int8.rs]
+                              serve  [src/gpu/host_experts.rs]  (new thread)
+                                host_threads  [src/gpu/host_experts.rs]
+                                flag  [src/gpu/host_experts.rs]
+                                  ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                                answer  [src/gpu/host_experts.rs]
+                                  pinned_jobs  [src/gpu/host_experts.rs]
+                                    read_word  [src/gpu/host_experts.rs]
+                                      ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                                  read_word  [src/gpu/host_experts.rs]  ...
+                                  run_job  [src/gpu/host_experts.rs]
+                                    read_word  [src/gpu/host_experts.rs]  ...
+                                    expert_forward  [src/cpu/expert_int8.rs]
+                                      vnni_available  [src/cpu/expert_int8.rs]
+                                      from_fp4  [src/formats.rs]
+                                      from_fp8  [src/formats.rs]
+                                      dot_row  [src/cpu/expert_int8.rs]
+                                      silu  [src/cpu/math.rs]
+                                        sigmoid  [src/cpu/math.rs]
+                                      quantize  [src/cpu/expert_int8.rs]
+                                        quantize_value  [src/cpu/expert_int8.rs]
+                                    quantize  [src/cpu/expert_int8.rs]  ...
+                                  write_word  [src/gpu/host_experts.rs]
+                                    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                                  box_output  [src/gpu/mod.rs]
+                            HostExperts.register  [src/gpu/host_experts.rs]  (guess)
+                            layer_number  [src/gpu/mod.rs]
+                              ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
+                            Gpu.pick  [src/gpu/mod.rs]
+                              Gpu.expert_layer  [src/gpu/mod.rs]
+                              round_columns  [src/gpu/mod.rs]
+                              launch_blocks  [src/gpu/mod.rs]
+                            Gpu.pinned_view  [src/gpu/mod.rs]
+                            HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
+                            launch_blocks  [src/gpu/mod.rs]
+                          Gpu.choose_experts  [src/gpu/mod.rs]
+                            Gpu.pick  [src/gpu/mod.rs]  ...
+                          tiles_fit  [src/gpu/tiles.rs]
+                          Gpu.multiply_expert_tiles  [src/gpu/tiles.rs]
+                            tiles_fit  [src/gpu/tiles.rs]
+                            round_columns  [src/gpu/mod.rs]
+                            Gpu.gate_up_tiles  [src/gpu/tiles.rs]
+                              Gpu.expert_layer  [src/gpu/mod.rs]
+                              Gpu.pinned_view  [src/gpu/mod.rs]
+                              launch_blocks  [src/gpu/mod.rs]
+                            Gpu.down_tiles  [src/gpu/tiles.rs]
+                              Gpu.expert_layer  [src/gpu/mod.rs]
+                              Gpu.pinned_view  [src/gpu/mod.rs]
+                              launch_blocks  [src/gpu/mod.rs]
+                          Gpu.multiply_experts  [src/gpu/mod.rs]
+                            Gpu.expert_layer  [src/gpu/mod.rs]
+                            round_columns  [src/gpu/mod.rs]
+                            Gpu.pinned_view  [src/gpu/mod.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                          Gpu.merge_host_experts  [src/gpu/mod.rs]
+                            Gpu.pinned_view  [src/gpu/mod.rs]
+                            HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
+                            launch_blocks  [src/gpu/mod.rs]
+                            box_output  [src/gpu/mod.rs]
+                          Gpu.combine_experts  [src/gpu/mod.rs]
+                        GpuModel.read_router  [src/gpu/model.rs]
+                        pick_experts  [src/gpu/mod.rs]
+                          ranks_of  [src/gpu/mod.rs]
+                            rank_in_column  [src/gpu/mod.rs]
+                              Timer.take  [src/gpu/timer.rs]  (guess)
+                          count_picks  [src/gpu/mod.rs]
+                          ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                          flags_below  [src/gpu/mod.rs]
+                        GpuModel.moe_one_by_one  [src/gpu/model.rs]
+                          GpuModel.routed_expert  [src/gpu/model.rs]
+                            GpuModel.expert_multiply  [src/gpu/model.rs]
+                              GpuModel.tensor  [src/gpu/model.rs]  ...
+                              WeightSet.bytes  [src/weights.rs]
+                              Gpu.multiply_bf16_expert  [src/gpu/mod.rs]
+                            mlp_name  [src/gpu/model.rs]  ...
+                            GpuModel.swiglu  [src/gpu/model.rs]
+                          GpuModel.add_scaled  [src/gpu/model.rs]
+                          GpuModel.shared_expert  [src/gpu/model.rs]  ...
+                          GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
+                  Gpu.end_capture  [src/gpu/mod.rs]
+                    Gpu.take_marks  [src/gpu/mod.rs]
+                      Timer.take_plan  [src/gpu/timer.rs]  (guess)
+                GpuModel.capture_tail  [src/gpu/model.rs]
+                  Gpu.begin_capture  [src/gpu/mod.rs]  ...
+                  GpuModel.upload_ple_rows  [src/gpu/model.rs]
+                    GpuModel.upload  [src/gpu/model.rs]
+                  GpuModel.run_layers  [src/gpu/model.rs]  ...
+                  GpuModel.run_after_layers  [src/gpu/model.rs]
+                    GpuModel.run_dflash_fill  [src/gpu/model.rs]
+                      GpuModel.fill_context  [src/gpu/model.rs]
+                        GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                        Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                        GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
+                      GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                      Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                      dflash_layer_name  [src/gpu/model.rs]
+                      GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
+                      GpuModel.rotary_columns  [src/gpu/model.rs]
+                      GpuModel.kv_append_columns  [src/gpu/model.rs]
+                      GpuModel.column  [src/gpu/model.rs]  ...
+                      GpuModel.rotary_with  [src/gpu/model.rs]  ...
+                      GpuModel.kv_append  [src/gpu/model.rs]
+                      Gpu.mark  [src/gpu/mod.rs]  ...
+                    GpuModel.run_check  [src/gpu/model.rs]
+                      GpuModel.copy_back  [src/gpu/model.rs]
+                      GpuModel.mix  [src/gpu/model.rs]
+                        GpuModel.read_normed  [src/gpu/model.rs]  ...
+                        GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                        Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                        GpuModel.finish_mix  [src/gpu/model.rs]  ...
+                      GpuModel.lm_head  [src/gpu/model.rs]
+                        GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                        Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                      Gpu.mark  [src/gpu/mod.rs]  ...
+                    GpuModel.gather_hidden  [src/gpu/model.rs]
+                      GpuModel.streams_len  [src/gpu/model.rs]
+                      GpuModel.column  [src/gpu/model.rs]  ...
+                      GpuModel.copy_back  [src/gpu/model.rs]
+                      Gpu.view_of  [src/gpu/mod.rs]
+                    GpuModel.column  [src/gpu/model.rs]  ...
+                    GpuModel.copy_back  [src/gpu/model.rs]
+                    GpuModel.run_mtp  [src/gpu/model.rs]
+                      GpuModel.upload  [src/gpu/model.rs]
+                      GpuModel.fuse  [src/gpu/model.rs]
+                        GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                        GpuModel.streams_len  [src/gpu/model.rs]
+                        GpuModel.column  [src/gpu/model.rs]  ...
+                        GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                        Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                        GpuModel.add  [src/gpu/model.rs]
+                      GpuModel.run_layer  [src/gpu/model.rs]  ...
+                  Gpu.end_capture  [src/gpu/mod.rs]  ...
+                Gpu.launch_graph  [src/gpu/mod.rs]
+                  Gpu.launch  [src/gpu/mod.rs]
+                  Gpu.with_timer  [src/gpu/mod.rs]
+                  Timer.collect  [src/gpu/timer.rs]  (guess)
+                GpuModel.stage_ple_rows  [src/gpu/model.rs]
+                  Gpu.host_time  [src/gpu/mod.rs]  ...
+                  GpuModel.stage_rows_at_once  [src/gpu/model.rs]
+                    ple_rows_of_round  [src/cpu/ngram.rs]
+                      read_hashing  [src/cpu/ngram.rs]
+                        i64_values  [src/cpu/ngram.rs]
+                          WeightSet.bytes  [src/weights.rs]
+                        ple_name  [src/cpu/ngram.rs]
+                      row_ids  [src/cpu/ngram.rs]
+                        mixed_hash  [src/cpu/ngram.rs]
+                      shifted_ids  [src/cpu/ngram.rs]
+                        shifted_token  [src/cpu/ngram.rs]
+                      io_pool  [src/cpu/ngram.rs]
+                      ngram_row  [src/cpu/ngram.rs]
+                        WeightSet.tensor  [src/weights.rs]
+                        shard_name  [src/cpu/ngram.rs]
+                          ple_name  [src/cpu/ngram.rs]
+                        WeightSet.bytes  [src/weights.rs]
+                        Dtype.size  [src/weights.rs]  (guess)
+                        bf16_bytes_to_f32  [src/formats.rs]  ...
+                        f32_at  [src/cpu/ngram.rs]
+                          Dtype.size  [src/weights.rs]  (guess)
+                        from_fp8  [src/formats.rs]
+                      row_index  [src/cpu/ngram.rs]
+                  GpuModel.stage_rows_per_token  [src/gpu/model.rs]
+                    ple_embeddings  [src/cpu/ngram.rs]
+                      ngram_embeddings  [src/cpu/ngram.rs]
+                        read_hashing  [src/cpu/ngram.rs]  ...
+                        row_ids  [src/cpu/ngram.rs]  ...
+                        shifted_ids  [src/cpu/ngram.rs]  ...
+                        ngram_row  [src/cpu/ngram.rs]  ...
+                        row_index  [src/cpu/ngram.rs]
+              GpuModel.feed_whole  [src/gpu/model.rs]
+                GpuModel.stage_ple_rows  [src/gpu/model.rs]  ...
+                Gpu.host_time  [src/gpu/mod.rs]  ...
+                GpuModel.capture_round  [src/gpu/model.rs]
+                  Gpu.begin_capture  [src/gpu/mod.rs]  ...
+                  GpuModel.upload_inputs  [src/gpu/model.rs]
+                    GpuModel.upload_head  [src/gpu/model.rs]  ...
+                    GpuModel.upload_ple_rows  [src/gpu/model.rs]  ...
+                  GpuModel.run_round  [src/gpu/model.rs]
+                    GpuModel.run_layers  [src/gpu/model.rs]  ...
+                    GpuModel.run_after_layers  [src/gpu/model.rs]  ...
+                  Gpu.end_capture  [src/gpu/mod.rs]  ...
+                Gpu.launch_graph  [src/gpu/mod.rs]  ...
+                GpuModel.upload_inputs  [src/gpu/model.rs]  ...
+                GpuModel.run_round  [src/gpu/model.rs]  ...
+              GpuModel.finish_round  [src/gpu/model.rs]
+                Gpu.check_host_experts  [src/gpu/mod.rs]
+                  HostExperts.check  [src/gpu/host_experts.rs]  (guess)
+                Steps.swaps_on  [src/gpu/model.rs]
+                Gpu.swap_round  [src/gpu/swaps.rs]
+                  land  [src/gpu/swaps.rs]
+                  Gpu.read_counts  [src/gpu/mod.rs]
+                    Timer.collect  [src/gpu/timer.rs]  (guess)
+                    Gpu.count_tables  [src/gpu/mod.rs]
+                      layer_number  [src/gpu/mod.rs]  ...
+                  Swaps.take_picks  [src/gpu/swaps.rs]
+                  Usage.add_round  [src/gpu/swaps.rs]
+                  Gpu.start_swaps  [src/gpu/swaps.rs]
+                    Usage.choose  [src/gpu/swaps.rs]
+                      layer_swaps  [src/gpu/swaps.rs]
+                        Timer.take  [src/gpu/timer.rs]  (guess)
+                      Timer.take  [src/gpu/timer.rs]  (guess)
+                    Gpu.start_move  [src/gpu/swaps.rs]
+                      Gpu.expert_layer  [src/gpu/mod.rs]
+                      slot_of  [src/gpu/swaps.rs]
+                      copy_out_of_vram  [src/gpu/swaps.rs]
+                        ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                      copy_into_vram  [src/gpu/swaps.rs]
+                        ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                  Gpu.write_homes  [src/gpu/swaps.rs]
+                    Gpu.expert_layer  [src/gpu/mod.rs]
+            GpuModel.new_round  [src/gpu/model.rs]
+              GpuModel.streams_len  [src/gpu/model.rs]
+              GpuModel.tensor  [src/gpu/model.rs]  ...
+              GpuModel.ple_scratch  [src/gpu/model.rs]
+                GpuModel.tensor  [src/gpu/model.rs]  ...
+                ple_name  [src/cpu/ngram.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                GpuModel.ple_history_len  [src/gpu/model.rs]
+              GpuModel.new_fuse  [src/gpu/model.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]
+                  quantized_words  [src/gpu/dense.rs]
+              GpuModel.new_check  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
+              GpuModel.zeroed  [src/gpu/model.rs]
+              Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.delta_scratch  [src/gpu/model.rs]
+                GpuModel.delta_channels  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.attention_scratch  [src/gpu/model.rs]
+                query_width  [src/gpu/model.rs]
+                key_value_width  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.moe_scratch  [src/gpu/model.rs]
+                GpuModel.experts_count  [src/gpu/model.rs]
+                  GpuModel.tensor  [src/gpu/model.rs]  ...
+                  mlp_name  [src/gpu/model.rs]  ...
+                GpuModel.tensor  [src/gpu/model.rs]  ...
+                mlp_name  [src/gpu/model.rs]  ...
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
+              GpuModel.new_dflash_round  [src/gpu/model.rs]
+                dflash_key_value_width  [src/gpu/model.rs]
+                GpuModel.zeroed  [src/gpu/model.rs]
+                Gpu.quantized  [src/gpu/dense.rs]  ...
+    Profiled.feed_round  [src/bin/profile.rs]  (impl)
+      Profiled.timed  [src/bin/profile.rs]
+        milliseconds  [src/bin/profile.rs]
+      GpuEngine.attention_read_bytes  [src/answer.rs]
+        GpuModel.attention_read_bytes  [src/gpu/model.rs]
+          key_value_width  [src/gpu/model.rs]
+  Engine.scores  [src/answer.rs]
+    GpuEngine.scores  [src/answer.rs]  (impl)
+      GpuModel.scores  [src/gpu/model.rs]
+        Gpu.host_time  [src/gpu/mod.rs]  ...
+        GpuModel.final_mix  [src/gpu/model.rs]
+          GpuModel.mix  [src/gpu/model.rs]  ...
+        GpuModel.lm_head  [src/gpu/model.rs]  ...
+    Profiled.scores  [src/bin/profile.rs]  (impl)
+      Profiled.reading_section  [src/bin/profile.rs]
+        milliseconds  [src/bin/profile.rs]
+        GpuModel.take_timings  [src/gpu/model.rs]
+          Gpu.take_timings  [src/gpu/mod.rs]
+            Timer.take  [src/gpu/timer.rs]  (guess)
+        GpuEngine.pick_homes  [src/answer.rs]
+          GpuModel.pick_homes  [src/gpu/model.rs]
+            Gpu.read_pick_homes  [src/gpu/mod.rs]
+              Gpu.count_tables  [src/gpu/mod.rs]  ...
+              Gpu.expert_layer  [src/gpu/mod.rs]
+      Profiled.timed  [src/bin/profile.rs]  ...
+  argmax  [src/answer.rs]
+    top_index  [src/cpu/check.rs]
+  Run.choose  [src/answer.rs]
+    decode  [src/answer.rs]
+    printable_text  [src/answer.rs]
+    send_piece  [src/answer.rs]
+  Engine.draft_width  [src/answer.rs]
+    GpuEngine.draft_width  [src/answer.rs]  (impl)
+      GpuModel.draft_width  [src/gpu/model.rs]
+    Profiled.draft_width  [src/bin/profile.rs]  (impl)
+      GpuEngine.draft_width  [src/answer.rs]  ...
+  Engine.feed  [src/answer.rs]
+    GpuEngine.feed  [src/answer.rs]  (impl)
+      GpuModel.feed  [src/gpu/model.rs]
+        GpuModel.feed_round  [src/gpu/model.rs]  ...
+    Profiled.feed  [src/bin/profile.rs]  (impl)
+      Profiled.timed  [src/bin/profile.rs]  ...
+      GpuEngine.attention_read_bytes  [src/answer.rs]  ...
+  Engine.draft  [src/answer.rs]
+    GpuEngine.draft  [src/answer.rs]  (impl)
+      GpuModel.has_dflash  [src/gpu/model.rs]
+      GpuModel.draft_block  [src/gpu/model.rs]
+        GpuModel.draft_block_with  [src/gpu/model.rs]
+          GpuModel.new_block  [src/gpu/model.rs]
+            dflash_key_value_width  [src/gpu/model.rs]
+            GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]  ...
+          Gpu.host_time  [src/gpu/mod.rs]  ...
+          GpuModel.stage_block  [src/gpu/model.rs]
+            embedding_streams  [src/cpu/model.rs]  ...
+          GpuModel.capture_block  [src/gpu/model.rs]
+            Gpu.begin_capture  [src/gpu/mod.rs]  ...
+            GpuModel.run_block  [src/gpu/model.rs]
+              GpuModel.upload  [src/gpu/model.rs]
+              GpuModel.block_attention  [src/gpu/model.rs]
+                dflash_layer_name  [src/gpu/model.rs]
+                GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                GpuModel.grouped_conv  [src/gpu/model.rs]
+                GpuModel.block_column  [src/gpu/model.rs]
+                  GpuModel.column  [src/gpu/model.rs]  ...
+                  GpuModel.rotary_with  [src/gpu/model.rs]  ...
+                  GpuModel.kv_append  [src/gpu/model.rs]
+                  GpuModel.attend_with  [src/gpu/model.rs]  ...
+                  dflash_key_value_width  [src/gpu/model.rs]
+                GpuModel.add_scaled  [src/gpu/model.rs]
+              GpuModel.block_mlp  [src/gpu/model.rs]
+                dflash_layer_name  [src/gpu/model.rs]
+                GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                GpuModel.grouped_conv  [src/gpu/model.rs]
+                GpuModel.swiglu  [src/gpu/model.rs]
+                GpuModel.add_scaled  [src/gpu/model.rs]
+              Gpu.mark  [src/gpu/mod.rs]  ...
+              GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
+              GpuModel.block_scores  [src/gpu/model.rs]
+                Gpu.view_of  [src/gpu/mod.rs]
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                Gpu.mark  [src/gpu/mod.rs]  ...
+            Gpu.end_capture  [src/gpu/mod.rs]  ...
+          Gpu.launch_graph  [src/gpu/mod.rs]  ...
+          GpuModel.run_block  [src/gpu/model.rs]  ...
+          GpuModel.pick_block  [src/gpu/model.rs]
+            Gpu.host_time  [src/gpu/mod.rs]  ...
+            WeightSet.bytes  [src/weights.rs]
+            select  [src/gpu/selector.rs]
+              top_candidates  [src/gpu/selector.rs]
+                ranking  [src/gpu/selector.rs]
+              codebook_row  [src/gpu/selector.rs]
+                bf16_bytes_to_f32  [src/formats.rs]  ...
+              best_candidate  [src/gpu/selector.rs]
+                codebook_row  [src/gpu/selector.rs]  ...
+                path_score  [src/gpu/selector.rs]
+                ranking  [src/gpu/selector.rs]
+      GpuModel.draft  [src/gpu/model.rs]
+        GpuModel.draft_with  [src/gpu/model.rs]
+          GpuModel.has_drafter  [src/gpu/model.rs]
+          GpuModel.stage_draft  [src/gpu/model.rs]
+            GpuModel.streams_len  [src/gpu/model.rs]
+            embedding_streams  [src/cpu/model.rs]  ...
+          Gpu.host_time  [src/gpu/mod.rs]  ...
+          GpuModel.capture_draft  [src/gpu/model.rs]
+            Gpu.begin_capture  [src/gpu/mod.rs]  ...
+            GpuModel.run_draft  [src/gpu/model.rs]
+              GpuModel.upload_fuse_embedding  [src/gpu/model.rs]  ...
+              GpuModel.gather_hidden  [src/gpu/model.rs]  ...
+              GpuModel.run_mtp  [src/gpu/model.rs]  ...
+              GpuModel.mix  [src/gpu/model.rs]  ...
+              GpuModel.lm_head  [src/gpu/model.rs]  ...
+            Gpu.end_capture  [src/gpu/mod.rs]  ...
+          Gpu.launch_graph  [src/gpu/mod.rs]  ...
+          GpuModel.run_draft  [src/gpu/model.rs]  ...
+          top_index  [src/cpu/check.rs]
+    Profiled.draft  [src/bin/profile.rs]  (impl)
+      Profiled.timed  [src/bin/profile.rs]  ...
+  Engine.check  [src/answer.rs]
+    GpuEngine.check  [src/answer.rs]  (impl)
+      GpuModel.check  [src/gpu/model.rs]
+        GpuModel.check_with  [src/gpu/model.rs]
+          check_round_limit  [src/gpu/model.rs]
+          GpuModel.settle  [src/gpu/model.rs]  ...
+          GpuModel.new_round  [src/gpu/model.rs]  ...
+          GpuModel.ensure_saved  [src/gpu/model.rs]
+            GpuModel.zeroed  [src/gpu/model.rs]
+          GpuModel.feed_lane  [src/gpu/model.rs]  ...
+          Gpu.host_time  [src/gpu/mod.rs]  ...
+          GpuModel.check_rows  [src/gpu/model.rs]
+    Profiled.check  [src/bin/profile.rs]  (impl)
+      Profiled.timed  [src/bin/profile.rs]  ...
+      GpuEngine.attention_read_bytes  [src/answer.rs]  ...
+  leading_matches  [src/answer.rs]
+    argmax  [src/answer.rs]  ...
+  Engine.keep  [src/answer.rs]
+    GpuEngine.keep  [src/answer.rs]  (impl)
+      GpuModel.keep  [src/gpu/model.rs]
+        Gpu.host_time  [src/gpu/mod.rs]  ...
+        GpuModel.commit_delta  [src/gpu/model.rs]  ...
+        GpuModel.roll_back  [src/gpu/model.rs]
+          GpuModel.copy_back  [src/gpu/model.rs]
+          GpuModel.column  [src/gpu/model.rs]  ...
+          Gpu.timer_on  [src/gpu/mod.rs]
+    Profiled.keep  [src/bin/profile.rs]  (impl)
+      Profiled.timed  [src/bin/profile.rs]  ...
+  Run.choose_drafts  [src/answer.rs]
+    Run.choose  [src/answer.rs]  ...
+  decode  [src/answer.rs]
+  send_piece  [src/answer.rs]
 
 try2_all_cores  [src/bin/bench/cpu.rs]
   dot  [src/bin/bench/cpu.rs]
@@ -2512,13 +1846,14 @@ Model.step  [src/bin/check_model.rs]
         ple  [src/cpu/ngram.rs]
           ple_embeddings  [src/cpu/ngram.rs]
             ngram_embeddings  [src/cpu/ngram.rs]
-              shifted_token  [src/cpu/ngram.rs]
               read_hashing  [src/cpu/ngram.rs]
                 i64_values  [src/cpu/ngram.rs]
                   WeightSet.bytes  [src/weights.rs]
                 ple_name  [src/cpu/ngram.rs]
               row_ids  [src/cpu/ngram.rs]
                 mixed_hash  [src/cpu/ngram.rs]
+              shifted_ids  [src/cpu/ngram.rs]
+                shifted_token  [src/cpu/ngram.rs]
               ngram_row  [src/cpu/ngram.rs]
                 WeightSet.tensor  [src/weights.rs]
                 shard_name  [src/cpu/ngram.rs]
@@ -2529,6 +1864,7 @@ Model.step  [src/bin/check_model.rs]
                 f32_at  [src/cpu/ngram.rs]
                   Dtype.size  [src/weights.rs]  (guess)
                 from_fp8  [src/formats.rs]
+              row_index  [src/cpu/ngram.rs]
           weight_matvec  [src/cpu/math.rs]
             bf16_weight  [src/cpu/math.rs]  ...
             matvec_bf16  [src/cpu/math.rs]
@@ -2643,13 +1979,14 @@ Model.step_fed  [src/bin/check_model.rs]
         ple  [src/cpu/ngram.rs]
           ple_embeddings  [src/cpu/ngram.rs]
             ngram_embeddings  [src/cpu/ngram.rs]
-              shifted_token  [src/cpu/ngram.rs]
               read_hashing  [src/cpu/ngram.rs]
                 i64_values  [src/cpu/ngram.rs]
                   WeightSet.bytes  [src/weights.rs]
                 ple_name  [src/cpu/ngram.rs]
               row_ids  [src/cpu/ngram.rs]
                 mixed_hash  [src/cpu/ngram.rs]
+              shifted_ids  [src/cpu/ngram.rs]
+                shifted_token  [src/cpu/ngram.rs]
               ngram_row  [src/cpu/ngram.rs]
                 WeightSet.tensor  [src/weights.rs]
                 shard_name  [src/cpu/ngram.rs]
@@ -2660,6 +1997,7 @@ Model.step_fed  [src/bin/check_model.rs]
                 f32_at  [src/cpu/ngram.rs]
                   Dtype.size  [src/weights.rs]  (guess)
                 from_fp8  [src/formats.rs]
+              row_index  [src/cpu/ngram.rs]
           weight_matvec  [src/cpu/math.rs]
             bf16_weight  [src/cpu/math.rs]  ...
             matvec_bf16  [src/cpu/math.rs]
@@ -2771,16 +2109,31 @@ GpuModel.start  [src/bin/check_model.rs]
       GpuModel.streams_len  [src/gpu/model.rs]
       GpuModel.ple_history_len  [src/gpu/model.rs]
       new_recent_ids  [src/cpu/ngram.rs]
+      GpuModel.delta_pool  [src/gpu/model.rs]
+        GpuModel.delta_layer_indices  [src/gpu/model.rs]
+          GpuModel.layer_kind  [src/gpu/model.rs]
+        GpuModel.delta_heads_len  [src/gpu/model.rs]
+        GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.view_of  [src/gpu/mod.rs]
+        GpuModel.copy_back  [src/gpu/model.rs]
+        delta_name  [src/gpu/model.rs]
+          layer_prefix  [src/gpu/model.rs]
+        GpuModel.delta_channels  [src/gpu/model.rs]
+        GpuModel.delta_memory_len  [src/gpu/model.rs]
+        GpuModel.delta_history_len  [src/gpu/model.rs]
+          GpuModel.delta_channels  [src/gpu/model.rs]
       GpuModel.experts_count  [src/gpu/model.rs]
         GpuModel.tensor  [src/gpu/model.rs]
           WeightSet.tensor  [src/weights.rs]
         mlp_name  [src/gpu/model.rs]
           layer_prefix  [src/gpu/model.rs]
       Gpu.expert_work  [src/gpu/mod.rs]
+        Swaps.restart_counts  [src/gpu/swaps.rs]  (guess)
       GpuModel.delta_layers  [src/gpu/model.rs]
-        GpuModel.delta_layer  [src/gpu/model.rs]
-          GpuModel.zeroed  [src/gpu/model.rs]
-          GpuModel.delta_channels  [src/gpu/model.rs]
+        GpuModel.delta_memory_len  [src/gpu/model.rs]
+        GpuModel.delta_history_len  [src/gpu/model.rs]  ...
+        GpuModel.delta_layer_indices  [src/gpu/model.rs]  ...
+        Gpu.view_of  [src/gpu/mod.rs]
       GpuModel.attention_layers  [src/gpu/model.rs]
         key_value_width  [src/gpu/model.rs]
         GpuModel.attention_layer  [src/gpu/model.rs]
@@ -2802,38 +2155,50 @@ GpuModel.start  [src/bin/check_model.rs]
       GpuModel.new_fuse  [src/gpu/model.rs]
         GpuModel.streams_len  [src/gpu/model.rs]
         GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]
+          quantized_words  [src/gpu/dense.rs]
       GpuModel.new_check  [src/gpu/model.rs]
         GpuModel.zeroed  [src/gpu/model.rs]
         GpuModel.streams_len  [src/gpu/model.rs]
       GpuModel.zeroed  [src/gpu/model.rs]
+      Gpu.quantized  [src/gpu/dense.rs]  ...
       GpuModel.delta_scratch  [src/gpu/model.rs]
         GpuModel.delta_channels  [src/gpu/model.rs]
         GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]  ...
       GpuModel.attention_scratch  [src/gpu/model.rs]
         query_width  [src/gpu/model.rs]
         key_value_width  [src/gpu/model.rs]
         GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]  ...
       GpuModel.moe_scratch  [src/gpu/model.rs]
         GpuModel.experts_count  [src/gpu/model.rs]  ...
         GpuModel.tensor  [src/gpu/model.rs]  ...
         mlp_name  [src/gpu/model.rs]  ...
         GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]  ...
       GpuModel.new_dflash_round  [src/gpu/model.rs]
         dflash_key_value_width  [src/gpu/model.rs]
         GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]  ...
 
 GpuModel.step  [src/bin/check_model.rs]
   GpuModel.feed  [src/gpu/model.rs]
     GpuModel.feed_round  [src/gpu/model.rs]
       GpuModel.feed_round_with  [src/gpu/model.rs]
         check_round_limit  [src/gpu/model.rs]
+        GpuModel.settle  [src/gpu/model.rs]
+          GpuModel.commit_delta  [src/gpu/model.rs]
+            GpuModel.delta_channels  [src/gpu/model.rs]
+            launch_blocks  [src/gpu/mod.rs]
+            Gpu.timer_on  [src/gpu/mod.rs]
         GpuModel.feed_in_round  [src/gpu/model.rs]
           GpuModel.feed_lane  [src/gpu/model.rs]
             Gpu.host_time  [src/gpu/mod.rs]
               Gpu.timer_on  [src/gpu/mod.rs]
               Gpu.with_timer  [src/gpu/mod.rs]
               Timer.add_host  [src/gpu/timer.rs]  (guess)
-            GpuModel.stage_round  [src/gpu/model.rs]
+            GpuModel.stage_head  [src/gpu/model.rs]
               GpuModel.streams_len  [src/gpu/model.rs]
               embedding_streams  [src/cpu/model.rs]
                 bf16_weight  [src/cpu/math.rs]
@@ -2842,202 +2207,418 @@ GpuModel.step  [src/bin/check_model.rs]
                   WeightSet.bytes  [src/weights.rs]
                 bf16_bytes_to_f32  [src/formats.rs]
                   from_bf16  [src/formats.rs]
-              ple_embeddings  [src/cpu/ngram.rs]
-                ngram_embeddings  [src/cpu/ngram.rs]
-                  shifted_token  [src/cpu/ngram.rs]
-                  read_hashing  [src/cpu/ngram.rs]
-                    i64_values  [src/cpu/ngram.rs]
-                      WeightSet.bytes  [src/weights.rs]
-                    ple_name  [src/cpu/ngram.rs]
-                  row_ids  [src/cpu/ngram.rs]
-                    mixed_hash  [src/cpu/ngram.rs]
-                  ngram_row  [src/cpu/ngram.rs]
-                    WeightSet.tensor  [src/weights.rs]
-                    shard_name  [src/cpu/ngram.rs]
-                      ple_name  [src/cpu/ngram.rs]
-                    WeightSet.bytes  [src/weights.rs]
-                    Dtype.size  [src/weights.rs]  (guess)
-                    bf16_bytes_to_f32  [src/formats.rs]  ...
-                    f32_at  [src/cpu/ngram.rs]
-                      Dtype.size  [src/weights.rs]  (guess)
-                    from_fp8  [src/formats.rs]
-            GpuModel.capture_round  [src/gpu/model.rs]
-              Gpu.begin_capture  [src/gpu/mod.rs]
-                Timer.clear_plan  [src/gpu/timer.rs]
-                Gpu.with_timer  [src/gpu/mod.rs]
-                Gpu.mark  [src/gpu/mod.rs]
-                  Gpu.timer_on  [src/gpu/mod.rs]
-                  Gpu.is_capturing  [src/gpu/mod.rs]
+            GpuModel.feed_overlapped  [src/gpu/model.rs]
+              Gpu.host_time  [src/gpu/mod.rs]  ...
+              GpuModel.capture_head  [src/gpu/model.rs]
+                Gpu.begin_capture  [src/gpu/mod.rs]
+                  Timer.clear_plan  [src/gpu/timer.rs]
                   Gpu.with_timer  [src/gpu/mod.rs]
-                  Timer.mark  [src/gpu/timer.rs]  (guess)
-              GpuModel.upload_inputs  [src/gpu/model.rs]
-                GpuModel.upload  [src/gpu/model.rs]
-                GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
+                  Gpu.mark  [src/gpu/mod.rs]
+                    Gpu.timer_on  [src/gpu/mod.rs]
+                    Gpu.is_capturing  [src/gpu/mod.rs]
+                    Gpu.with_timer  [src/gpu/mod.rs]
+                    Timer.mark  [src/gpu/timer.rs]  (guess)
+                GpuModel.upload_head  [src/gpu/model.rs]
                   GpuModel.upload  [src/gpu/model.rs]
-              GpuModel.run_round  [src/gpu/model.rs]
-                GpuModel.run_layer  [src/gpu/model.rs]
-                  GpuModel.ple  [src/gpu/model.rs]
-                    GpuModel.ple_gated  [src/gpu/model.rs]
-                      Gpu.multiply  [src/gpu/mod.rs]
-                        Gpu.matrix  [src/gpu/mod.rs]
-                        checked_columns  [src/gpu/mod.rs]
-                        Gpu.launch_bf16  [src/gpu/mod.rs]
-                          launch_blocks  [src/gpu/mod.rs]
-                        bf16_kernel_for  [src/gpu/mod.rs]
-                        Gpu.launch_int8  [src/gpu/mod.rs]
-                          launch_blocks  [src/gpu/mod.rs]
-                        int8_kernel_for  [src/gpu/mod.rs]
-                        Gpu.launch_int8_matmul  [src/gpu/mod.rs]
-                          launch_blocks  [src/gpu/mod.rs]
-                      ple_name  [src/cpu/ngram.rs]
-                      GpuModel.rms_norm  [src/gpu/model.rs]
-                        GpuModel.rms_norm_with  [src/gpu/model.rs]
-                          launch_blocks  [src/gpu/mod.rs]
-                    GpuModel.ple_conv  [src/gpu/model.rs]
-                      GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                      ple_name  [src/cpu/ngram.rs]
-                      GpuModel.column  [src/gpu/model.rs]
-                        Gpu.view_of  [src/gpu/mod.rs]
-                      GpuModel.copy_back  [src/gpu/model.rs]
-                    GpuModel.add  [src/gpu/model.rs]
-                  GpuModel.copy_back  [src/gpu/model.rs]
-                  Gpu.mark  [src/gpu/mod.rs]  ...
-                  GpuModel.hyper_mix  [src/gpu/model.rs]
-                    layer_prefix  [src/gpu/model.rs]
-                    GpuModel.mix  [src/gpu/model.rs]
-                      GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                      Gpu.multiply  [src/gpu/mod.rs]  ...
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                  GpuModel.save_tap  [src/gpu/model.rs]
-                    GpuModel.column  [src/gpu/model.rs]  ...
-                    Gpu.view_of  [src/gpu/mod.rs]
+                  GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
+                    GpuModel.upload  [src/gpu/model.rs]
+                GpuModel.run_layers  [src/gpu/model.rs]
+                  GpuModel.run_layer  [src/gpu/model.rs]
+                    GpuModel.next_read_norm  [src/gpu/model.rs]
+                      layer_prefix  [src/gpu/model.rs]
+                    GpuModel.ple  [src/gpu/model.rs]
+                      GpuModel.ple_gated  [src/gpu/model.rs]
+                        Gpu.multiply  [src/gpu/mod.rs]
+                          Gpu.matrix  [src/gpu/mod.rs]
+                          Gpu.count_reads  [src/gpu/mod.rs]
+                            Gpu.timer_on  [src/gpu/mod.rs]
+                            Gpu.is_capturing  [src/gpu/mod.rs]
+                            Gpu.with_timer  [src/gpu/mod.rs]
+                            Timer.count_reads  [src/gpu/timer.rs]  (guess)
+                          matrix_bytes  [src/gpu/mod.rs]
+                          checked_columns  [src/gpu/mod.rs]
+                          Gpu.launch_bf16  [src/gpu/mod.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                          bf16_kernel_for  [src/gpu/mod.rs]
+                          Gpu.launch_int8  [src/gpu/mod.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                          int8_kernel_for  [src/gpu/mod.rs]
+                          Gpu.launch_int8_matmul  [src/gpu/mod.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                        ple_name  [src/cpu/ngram.rs]
+                        GpuModel.rms_norm  [src/gpu/model.rs]
+                          GpuModel.rms_norm_with  [src/gpu/model.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                      GpuModel.ple_conv  [src/gpu/model.rs]
+                        GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                        ple_name  [src/cpu/ngram.rs]
+                        GpuModel.column  [src/gpu/model.rs]
+                          Gpu.view_of  [src/gpu/mod.rs]
+                        GpuModel.copy_back  [src/gpu/model.rs]
+                      GpuModel.add  [src/gpu/model.rs]
                     GpuModel.copy_back  [src/gpu/model.rs]
                     Gpu.mark  [src/gpu/mod.rs]  ...
-                  GpuModel.block_output  [src/gpu/model.rs]
-                    GpuModel.layer_kind  [src/gpu/model.rs]
-                    GpuModel.delta_net  [src/gpu/model.rs]
-                      Gpu.multiply  [src/gpu/mod.rs]  ...
-                      delta_name  [src/gpu/model.rs]
-                        layer_prefix  [src/gpu/model.rs]
-                      Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.delta_conv  [src/gpu/model.rs]
-                        delta_name  [src/gpu/model.rs]  ...
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.delta_step  [src/gpu/model.rs]
-                        delta_name  [src/gpu/model.rs]  ...
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        launch_blocks  [src/gpu/mod.rs]
-                        Gpu.mark  [src/gpu/mod.rs]  ...
-                        GpuModel.copy_back  [src/gpu/model.rs]
-                      GpuModel.delta_gated_norm  [src/gpu/model.rs]
-                        delta_name  [src/gpu/model.rs]  ...
-                    GpuModel.attention  [src/gpu/model.rs]
-                      Gpu.multiply  [src/gpu/mod.rs]  ...
-                      attention_name  [src/gpu/model.rs]
-                        layer_prefix  [src/gpu/model.rs]
-                      GpuModel.split_query_gate  [src/gpu/model.rs]
-                      GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                      Gpu.mark  [src/gpu/mod.rs]  ...
-                      GpuModel.attention_column  [src/gpu/model.rs]
-                        GpuModel.column  [src/gpu/model.rs]  ...
-                        GpuModel.rotary  [src/gpu/model.rs]
-                          GpuModel.rotary_with  [src/gpu/model.rs]
-                            GpuModel.rotary  [src/gpu/model.rs]  ...
-                        GpuModel.kv_append  [src/gpu/model.rs]
-                        GpuModel.attend  [src/gpu/model.rs]
-                          GpuModel.attend_with  [src/gpu/model.rs]
-                            GpuModel.attend  [src/gpu/model.rs]  ...
-                            launch_blocks  [src/gpu/mod.rs]
-                          key_value_width  [src/gpu/model.rs]
-                      GpuModel.mul_sigmoid  [src/gpu/model.rs]
-                  GpuModel.inject  [src/gpu/model.rs]
-                  GpuModel.moe  [src/gpu/model.rs]
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    mlp_name  [src/gpu/model.rs]
+                    GpuModel.hyper_mix  [src/gpu/model.rs]
                       layer_prefix  [src/gpu/model.rs]
-                    GpuModel.tensor  [src/gpu/model.rs]
-                      WeightSet.tensor  [src/weights.rs]
-                    Gpu.mark  [src/gpu/mod.rs]  ...
-                    GpuModel.moe_batched  [src/gpu/model.rs]
-                      mlp_name  [src/gpu/model.rs]  ...
-                      GpuModel.shared_expert  [src/gpu/model.rs]
+                      GpuModel.read_normed  [src/gpu/model.rs]
+                        GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                      GpuModel.quantized_input  [src/gpu/model.rs]
+                        Gpu.quantize  [src/gpu/dense.rs]
+                          checked_quantized  [src/gpu/dense.rs]
+                            quantized_words  [src/gpu/dense.rs]
+                          launch_blocks  [src/gpu/mod.rs]
+                      Gpu.is_dense  [src/gpu/dense.rs]
+                        is_dense_matrix  [src/gpu/dense.rs]
+                        Gpu.matrix  [src/gpu/mod.rs]
+                      Gpu.multiply_dense_pair  [src/gpu/dense.rs]
+                        Gpu.matrix  [src/gpu/mod.rs]
+                        checked_dense  [src/gpu/dense.rs]
+                          is_dense_matrix  [src/gpu/dense.rs]
+                        checked_columns  [src/gpu/mod.rs]
+                        checked_quantized  [src/gpu/dense.rs]  ...
+                        Gpu.count_reads  [src/gpu/mod.rs]  ...
+                        matrix_bytes  [src/gpu/mod.rs]
+                        int8_parts  [src/gpu/dense.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                      Gpu.multiply_pair  [src/gpu/mod.rs]
+                        Gpu.matrix  [src/gpu/mod.rs]
+                        pairs_in_one_launch  [src/gpu/mod.rs]
+                          is_block_int8  [src/gpu/mod.rs]
+                            int8_kernel_for  [src/gpu/mod.rs]
                         Gpu.multiply  [src/gpu/mod.rs]  ...
-                        mlp_name  [src/gpu/model.rs]  ...
-                        GpuModel.swiglu  [src/gpu/model.rs]
+                        Gpu.count_reads  [src/gpu/mod.rs]  ...
+                        matrix_bytes  [src/gpu/mod.rs]
+                        checked_columns  [src/gpu/mod.rs]
+                        Gpu.launch_int8_pair  [src/gpu/mod.rs]
+                          launch_blocks  [src/gpu/mod.rs]
+                      Gpu.multiply  [src/gpu/mod.rs]  ...
+                      GpuModel.finish_mix  [src/gpu/model.rs]
+                        Gpu.multiply  [src/gpu/mod.rs]  ...
+                    GpuModel.save_tap  [src/gpu/model.rs]
+                      GpuModel.column  [src/gpu/model.rs]  ...
+                      Gpu.view_of  [src/gpu/mod.rs]
+                      GpuModel.copy_back  [src/gpu/model.rs]
                       Gpu.mark  [src/gpu/mod.rs]  ...
-                      Gpu.choose_experts  [src/gpu/mod.rs]
-                        Gpu.expert_layer  [src/gpu/mod.rs]
-                        round_columns  [src/gpu/mod.rs]
-                        launch_blocks  [src/gpu/mod.rs]
-                      Gpu.multiply_experts  [src/gpu/mod.rs]
-                        Gpu.expert_layer  [src/gpu/mod.rs]
-                        round_columns  [src/gpu/mod.rs]
-                        Gpu.pinned_view  [src/gpu/mod.rs]
-                        launch_blocks  [src/gpu/mod.rs]
-                      Gpu.combine_experts  [src/gpu/mod.rs]
-                    GpuModel.read_router  [src/gpu/model.rs]
-                    pick_experts  [src/gpu/mod.rs]
-                      ranks_of  [src/gpu/mod.rs]
-                        rank_in_column  [src/gpu/mod.rs]
-                          Timer.take  [src/gpu/timer.rs]  (guess)
-                      count_picks  [src/gpu/mod.rs]
-                      ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
-                      flags_below  [src/gpu/mod.rs]
-                    GpuModel.moe_one_by_one  [src/gpu/model.rs]
-                      GpuModel.routed_expert  [src/gpu/model.rs]
-                        GpuModel.expert_multiply  [src/gpu/model.rs]
-                          GpuModel.tensor  [src/gpu/model.rs]  ...
-                          WeightSet.bytes  [src/weights.rs]
-                          Gpu.multiply_bf16_expert  [src/gpu/mod.rs]
+                    GpuModel.block_output  [src/gpu/model.rs]
+                      GpuModel.layer_kind  [src/gpu/model.rs]
+                      GpuModel.delta_net_pooled  [src/gpu/model.rs]
+                        GpuModel.delta_logs  [src/gpu/model.rs]
+                          GpuModel.delta_channels  [src/gpu/model.rs]
+                          GpuModel.delta_heads_len  [src/gpu/model.rs]
+                          Gpu.view_of  [src/gpu/mod.rs]
+                        GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                        Gpu.multiply_read  [src/gpu/dense.rs]
+                          Gpu.is_dense  [src/gpu/dense.rs]  ...
+                          Gpu.multiply_dense  [src/gpu/dense.rs]
+                            Gpu.matrix  [src/gpu/mod.rs]
+                            checked_dense  [src/gpu/dense.rs]  ...
+                            checked_columns  [src/gpu/mod.rs]
+                            checked_quantized  [src/gpu/dense.rs]  ...
+                            Gpu.count_reads  [src/gpu/mod.rs]  ...
+                            matrix_bytes  [src/gpu/mod.rs]
+                            int8_parts  [src/gpu/dense.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                          Gpu.multiply  [src/gpu/mod.rs]  ...
+                        delta_name  [src/gpu/model.rs]
+                          layer_prefix  [src/gpu/model.rs]
+                        Gpu.mark  [src/gpu/mod.rs]  ...
+                        GpuModel.delta_conv_pooled  [src/gpu/model.rs]
+                          delta_name  [src/gpu/model.rs]  ...
+                          GpuModel.delta_channels  [src/gpu/model.rs]
+                          Gpu.mark  [src/gpu/mod.rs]  ...
+                        Gpu.view_of  [src/gpu/mod.rs]
+                        Gpu.multiply_read_pair  [src/gpu/dense.rs]
+                          Gpu.is_dense  [src/gpu/dense.rs]  ...
+                          Gpu.multiply_dense_pair  [src/gpu/dense.rs]  ...
+                          Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                        GpuModel.delta_step_pooled  [src/gpu/model.rs]
+                          Gpu.count_reads  [src/gpu/mod.rs]  ...
+                          launch_blocks  [src/gpu/mod.rs]
+                          Gpu.mark  [src/gpu/mod.rs]  ...
+                        GpuModel.delta_gated_norm  [src/gpu/model.rs]
+                          delta_name  [src/gpu/model.rs]  ...
+                      GpuModel.delta_net  [src/gpu/model.rs]
+                        GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                        Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                        delta_name  [src/gpu/model.rs]  ...
+                        Gpu.mark  [src/gpu/mod.rs]  ...
+                        GpuModel.delta_conv  [src/gpu/model.rs]
+                          delta_name  [src/gpu/model.rs]  ...
+                          GpuModel.column  [src/gpu/model.rs]  ...
+                          GpuModel.copy_back  [src/gpu/model.rs]
+                          Gpu.mark  [src/gpu/mod.rs]  ...
+                        Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
+                        GpuModel.delta_step  [src/gpu/model.rs]
+                          delta_name  [src/gpu/model.rs]  ...
+                          Gpu.count_reads  [src/gpu/mod.rs]  ...
+                          GpuModel.column  [src/gpu/model.rs]  ...
+                          launch_blocks  [src/gpu/mod.rs]
+                          Gpu.mark  [src/gpu/mod.rs]  ...
+                          GpuModel.copy_back  [src/gpu/model.rs]
+                        GpuModel.delta_gated_norm  [src/gpu/model.rs]  ...
+                      GpuModel.attention  [src/gpu/model.rs]
+                        GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                        Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                        attention_name  [src/gpu/model.rs]
+                          layer_prefix  [src/gpu/model.rs]
+                        GpuModel.split_query_gate  [src/gpu/model.rs]
+                        GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                        Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
+                        Gpu.mark  [src/gpu/mod.rs]  ...
+                        GpuModel.attention_columns  [src/gpu/model.rs]
+                          GpuModel.rotary_columns  [src/gpu/model.rs]
+                          GpuModel.kv_append_columns  [src/gpu/model.rs]
+                          GpuModel.attend_columns  [src/gpu/model.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                            key_value_width  [src/gpu/model.rs]
+                        GpuModel.attention_column  [src/gpu/model.rs]
+                          GpuModel.column  [src/gpu/model.rs]  ...
+                          GpuModel.rotary  [src/gpu/model.rs]
+                            GpuModel.rotary_with  [src/gpu/model.rs]
+                              GpuModel.rotary  [src/gpu/model.rs]  ...
+                          GpuModel.kv_append  [src/gpu/model.rs]
+                          GpuModel.attend  [src/gpu/model.rs]
+                            GpuModel.attend_with  [src/gpu/model.rs]
+                              GpuModel.attend  [src/gpu/model.rs]  ...
+                              launch_blocks  [src/gpu/mod.rs]
+                            key_value_width  [src/gpu/model.rs]
+                        GpuModel.mul_sigmoid  [src/gpu/model.rs]
+                    layer_prefix  [src/gpu/model.rs]
+                    GpuModel.inject_norm  [src/gpu/model.rs]
+                      launch_blocks  [src/gpu/mod.rs]
+                    GpuModel.inject  [src/gpu/model.rs]
+                    GpuModel.moe  [src/gpu/model.rs]
+                      GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                      Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                      mlp_name  [src/gpu/model.rs]
+                        layer_prefix  [src/gpu/model.rs]
+                      GpuModel.tensor  [src/gpu/model.rs]
+                        WeightSet.tensor  [src/weights.rs]
+                      Gpu.mark  [src/gpu/mod.rs]  ...
+                      GpuModel.moe_batched  [src/gpu/model.rs]
                         mlp_name  [src/gpu/model.rs]  ...
-                        GpuModel.swiglu  [src/gpu/model.rs]
-                      GpuModel.add_scaled  [src/gpu/model.rs]
-                      GpuModel.shared_expert  [src/gpu/model.rs]  ...
-                      GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
-                GpuModel.run_dflash_fill  [src/gpu/model.rs]
-                  GpuModel.fill_context  [src/gpu/model.rs]
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                  Gpu.multiply  [src/gpu/mod.rs]  ...
-                  dflash_layer_name  [src/gpu/model.rs]
-                  GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-                  GpuModel.column  [src/gpu/model.rs]  ...
-                  GpuModel.rotary_with  [src/gpu/model.rs]  ...
-                  GpuModel.kv_append  [src/gpu/model.rs]
-                  Gpu.mark  [src/gpu/mod.rs]  ...
-                GpuModel.run_check  [src/gpu/model.rs]
-                  GpuModel.copy_back  [src/gpu/model.rs]
-                  GpuModel.mix  [src/gpu/model.rs]  ...
-                  Gpu.multiply  [src/gpu/mod.rs]  ...
-                  Gpu.mark  [src/gpu/mod.rs]  ...
-                GpuModel.gather_hidden  [src/gpu/model.rs]
-                  GpuModel.streams_len  [src/gpu/model.rs]
-                  GpuModel.column  [src/gpu/model.rs]  ...
-                  GpuModel.copy_back  [src/gpu/model.rs]
-                  Gpu.view_of  [src/gpu/mod.rs]
-                GpuModel.column  [src/gpu/model.rs]  ...
-                GpuModel.copy_back  [src/gpu/model.rs]
-                GpuModel.run_mtp  [src/gpu/model.rs]
+                        GpuModel.shared_expert  [src/gpu/model.rs]
+                          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                          Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
+                          mlp_name  [src/gpu/model.rs]  ...
+                          GpuModel.swiglu  [src/gpu/model.rs]
+                          Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                        Gpu.mark  [src/gpu/mod.rs]  ...
+                        Gpu.host_fits  [src/gpu/mod.rs]
+                        Gpu.choose_experts_split  [src/gpu/mod.rs]
+                          Gpu.expert_layer  [src/gpu/mod.rs]
+                          box_words  [src/gpu/mod.rs]
+                            box_output  [src/gpu/mod.rs]
+                          HostExperts.start  [src/gpu/host_experts.rs]
+                            vnni_available  [src/cpu/expert_int8.rs]
+                            serve  [src/gpu/host_experts.rs]  (new thread)
+                              host_threads  [src/gpu/host_experts.rs]
+                              flag  [src/gpu/host_experts.rs]
+                                ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                              answer  [src/gpu/host_experts.rs]
+                                pinned_jobs  [src/gpu/host_experts.rs]
+                                  read_word  [src/gpu/host_experts.rs]
+                                    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                                read_word  [src/gpu/host_experts.rs]  ...
+                                run_job  [src/gpu/host_experts.rs]
+                                  read_word  [src/gpu/host_experts.rs]  ...
+                                  expert_forward  [src/cpu/expert_int8.rs]
+                                    vnni_available  [src/cpu/expert_int8.rs]
+                                    from_fp4  [src/formats.rs]
+                                    from_fp8  [src/formats.rs]
+                                    dot_row  [src/cpu/expert_int8.rs]
+                                    silu  [src/cpu/math.rs]
+                                      sigmoid  [src/cpu/math.rs]
+                                    quantize  [src/cpu/expert_int8.rs]
+                                      quantize_value  [src/cpu/expert_int8.rs]
+                                  quantize  [src/cpu/expert_int8.rs]  ...
+                                write_word  [src/gpu/host_experts.rs]
+                                  ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                                box_output  [src/gpu/mod.rs]
+                          HostExperts.register  [src/gpu/host_experts.rs]  (guess)
+                          layer_number  [src/gpu/mod.rs]
+                            ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
+                          Gpu.pick  [src/gpu/mod.rs]
+                            Gpu.expert_layer  [src/gpu/mod.rs]
+                            round_columns  [src/gpu/mod.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                          Gpu.pinned_view  [src/gpu/mod.rs]
+                          HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
+                          launch_blocks  [src/gpu/mod.rs]
+                        Gpu.choose_experts  [src/gpu/mod.rs]
+                          Gpu.pick  [src/gpu/mod.rs]  ...
+                        tiles_fit  [src/gpu/tiles.rs]
+                        Gpu.multiply_expert_tiles  [src/gpu/tiles.rs]
+                          tiles_fit  [src/gpu/tiles.rs]
+                          round_columns  [src/gpu/mod.rs]
+                          Gpu.gate_up_tiles  [src/gpu/tiles.rs]
+                            Gpu.expert_layer  [src/gpu/mod.rs]
+                            Gpu.pinned_view  [src/gpu/mod.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                          Gpu.down_tiles  [src/gpu/tiles.rs]
+                            Gpu.expert_layer  [src/gpu/mod.rs]
+                            Gpu.pinned_view  [src/gpu/mod.rs]
+                            launch_blocks  [src/gpu/mod.rs]
+                        Gpu.multiply_experts  [src/gpu/mod.rs]
+                          Gpu.expert_layer  [src/gpu/mod.rs]
+                          round_columns  [src/gpu/mod.rs]
+                          Gpu.pinned_view  [src/gpu/mod.rs]
+                          launch_blocks  [src/gpu/mod.rs]
+                        Gpu.merge_host_experts  [src/gpu/mod.rs]
+                          Gpu.pinned_view  [src/gpu/mod.rs]
+                          HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
+                          launch_blocks  [src/gpu/mod.rs]
+                          box_output  [src/gpu/mod.rs]
+                        Gpu.combine_experts  [src/gpu/mod.rs]
+                      GpuModel.read_router  [src/gpu/model.rs]
+                      pick_experts  [src/gpu/mod.rs]
+                        ranks_of  [src/gpu/mod.rs]
+                          rank_in_column  [src/gpu/mod.rs]
+                            Timer.take  [src/gpu/timer.rs]  (guess)
+                        count_picks  [src/gpu/mod.rs]
+                        ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                        flags_below  [src/gpu/mod.rs]
+                      GpuModel.moe_one_by_one  [src/gpu/model.rs]
+                        GpuModel.routed_expert  [src/gpu/model.rs]
+                          GpuModel.expert_multiply  [src/gpu/model.rs]
+                            GpuModel.tensor  [src/gpu/model.rs]  ...
+                            WeightSet.bytes  [src/weights.rs]
+                            Gpu.multiply_bf16_expert  [src/gpu/mod.rs]
+                          mlp_name  [src/gpu/model.rs]  ...
+                          GpuModel.swiglu  [src/gpu/model.rs]
+                        GpuModel.add_scaled  [src/gpu/model.rs]
+                        GpuModel.shared_expert  [src/gpu/model.rs]  ...
+                        GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
+                Gpu.end_capture  [src/gpu/mod.rs]
+                  Gpu.take_marks  [src/gpu/mod.rs]
+                    Timer.take_plan  [src/gpu/timer.rs]  (guess)
+              GpuModel.capture_tail  [src/gpu/model.rs]
+                Gpu.begin_capture  [src/gpu/mod.rs]  ...
+                GpuModel.upload_ple_rows  [src/gpu/model.rs]
                   GpuModel.upload  [src/gpu/model.rs]
-                  GpuModel.fuse  [src/gpu/model.rs]
-                    GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                GpuModel.run_layers  [src/gpu/model.rs]  ...
+                GpuModel.run_after_layers  [src/gpu/model.rs]
+                  GpuModel.run_dflash_fill  [src/gpu/model.rs]
+                    GpuModel.fill_context  [src/gpu/model.rs]
+                      GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                      Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                      GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
+                    GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                    Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                    dflash_layer_name  [src/gpu/model.rs]
+                    GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
+                    GpuModel.rotary_columns  [src/gpu/model.rs]
+                    GpuModel.kv_append_columns  [src/gpu/model.rs]
+                    GpuModel.column  [src/gpu/model.rs]  ...
+                    GpuModel.rotary_with  [src/gpu/model.rs]  ...
+                    GpuModel.kv_append  [src/gpu/model.rs]
+                    Gpu.mark  [src/gpu/mod.rs]  ...
+                  GpuModel.run_check  [src/gpu/model.rs]
+                    GpuModel.copy_back  [src/gpu/model.rs]
+                    GpuModel.mix  [src/gpu/model.rs]
+                      GpuModel.read_normed  [src/gpu/model.rs]  ...
+                      GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                      Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                      GpuModel.finish_mix  [src/gpu/model.rs]  ...
+                    GpuModel.lm_head  [src/gpu/model.rs]
+                      GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                      Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                    Gpu.mark  [src/gpu/mod.rs]  ...
+                  GpuModel.gather_hidden  [src/gpu/model.rs]
                     GpuModel.streams_len  [src/gpu/model.rs]
                     GpuModel.column  [src/gpu/model.rs]  ...
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
-                    GpuModel.add  [src/gpu/model.rs]
-                  GpuModel.run_layer  [src/gpu/model.rs]  ...
-              Gpu.end_capture  [src/gpu/mod.rs]
-                Gpu.take_marks  [src/gpu/mod.rs]
-                  Timer.take_plan  [src/gpu/timer.rs]  (guess)
-            Gpu.launch_graph  [src/gpu/mod.rs]
-              Gpu.launch  [src/gpu/mod.rs]
-              Gpu.with_timer  [src/gpu/mod.rs]
-              Timer.collect  [src/gpu/timer.rs]  (guess)
-            GpuModel.upload_inputs  [src/gpu/model.rs]  ...
-            GpuModel.run_round  [src/gpu/model.rs]  ...
+                    GpuModel.copy_back  [src/gpu/model.rs]
+                    Gpu.view_of  [src/gpu/mod.rs]
+                  GpuModel.column  [src/gpu/model.rs]  ...
+                  GpuModel.copy_back  [src/gpu/model.rs]
+                  GpuModel.run_mtp  [src/gpu/model.rs]
+                    GpuModel.upload  [src/gpu/model.rs]
+                    GpuModel.fuse  [src/gpu/model.rs]
+                      GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                      GpuModel.streams_len  [src/gpu/model.rs]
+                      GpuModel.column  [src/gpu/model.rs]  ...
+                      GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                      Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                      GpuModel.add  [src/gpu/model.rs]
+                    GpuModel.run_layer  [src/gpu/model.rs]  ...
+                Gpu.end_capture  [src/gpu/mod.rs]  ...
+              Gpu.launch_graph  [src/gpu/mod.rs]
+                Gpu.launch  [src/gpu/mod.rs]
+                Gpu.with_timer  [src/gpu/mod.rs]
+                Timer.collect  [src/gpu/timer.rs]  (guess)
+              GpuModel.stage_ple_rows  [src/gpu/model.rs]
+                Gpu.host_time  [src/gpu/mod.rs]  ...
+                GpuModel.stage_rows_at_once  [src/gpu/model.rs]
+                  ple_rows_of_round  [src/cpu/ngram.rs]
+                    read_hashing  [src/cpu/ngram.rs]
+                      i64_values  [src/cpu/ngram.rs]
+                        WeightSet.bytes  [src/weights.rs]
+                      ple_name  [src/cpu/ngram.rs]
+                    row_ids  [src/cpu/ngram.rs]
+                      mixed_hash  [src/cpu/ngram.rs]
+                    shifted_ids  [src/cpu/ngram.rs]
+                      shifted_token  [src/cpu/ngram.rs]
+                    io_pool  [src/cpu/ngram.rs]
+                    ngram_row  [src/cpu/ngram.rs]
+                      WeightSet.tensor  [src/weights.rs]
+                      shard_name  [src/cpu/ngram.rs]
+                        ple_name  [src/cpu/ngram.rs]
+                      WeightSet.bytes  [src/weights.rs]
+                      Dtype.size  [src/weights.rs]  (guess)
+                      bf16_bytes_to_f32  [src/formats.rs]  ...
+                      f32_at  [src/cpu/ngram.rs]
+                        Dtype.size  [src/weights.rs]  (guess)
+                      from_fp8  [src/formats.rs]
+                    row_index  [src/cpu/ngram.rs]
+                GpuModel.stage_rows_per_token  [src/gpu/model.rs]
+                  ple_embeddings  [src/cpu/ngram.rs]
+                    ngram_embeddings  [src/cpu/ngram.rs]
+                      read_hashing  [src/cpu/ngram.rs]  ...
+                      row_ids  [src/cpu/ngram.rs]  ...
+                      shifted_ids  [src/cpu/ngram.rs]  ...
+                      ngram_row  [src/cpu/ngram.rs]  ...
+                      row_index  [src/cpu/ngram.rs]
+            GpuModel.feed_whole  [src/gpu/model.rs]
+              GpuModel.stage_ple_rows  [src/gpu/model.rs]  ...
+              Gpu.host_time  [src/gpu/mod.rs]  ...
+              GpuModel.capture_round  [src/gpu/model.rs]
+                Gpu.begin_capture  [src/gpu/mod.rs]  ...
+                GpuModel.upload_inputs  [src/gpu/model.rs]
+                  GpuModel.upload_head  [src/gpu/model.rs]  ...
+                  GpuModel.upload_ple_rows  [src/gpu/model.rs]  ...
+                GpuModel.run_round  [src/gpu/model.rs]
+                  GpuModel.run_layers  [src/gpu/model.rs]  ...
+                  GpuModel.run_after_layers  [src/gpu/model.rs]  ...
+                Gpu.end_capture  [src/gpu/mod.rs]  ...
+              Gpu.launch_graph  [src/gpu/mod.rs]  ...
+              GpuModel.upload_inputs  [src/gpu/model.rs]  ...
+              GpuModel.run_round  [src/gpu/model.rs]  ...
             GpuModel.finish_round  [src/gpu/model.rs]
+              Gpu.check_host_experts  [src/gpu/mod.rs]
+                HostExperts.check  [src/gpu/host_experts.rs]  (guess)
+              Steps.swaps_on  [src/gpu/model.rs]
+              Gpu.swap_round  [src/gpu/swaps.rs]
+                land  [src/gpu/swaps.rs]
+                Gpu.read_counts  [src/gpu/mod.rs]
+                  Timer.collect  [src/gpu/timer.rs]  (guess)
+                  Gpu.count_tables  [src/gpu/mod.rs]
+                    layer_number  [src/gpu/mod.rs]  ...
+                Swaps.take_picks  [src/gpu/swaps.rs]
+                Usage.add_round  [src/gpu/swaps.rs]
+                Gpu.start_swaps  [src/gpu/swaps.rs]
+                  Usage.choose  [src/gpu/swaps.rs]
+                    layer_swaps  [src/gpu/swaps.rs]
+                      Timer.take  [src/gpu/timer.rs]  (guess)
+                    Timer.take  [src/gpu/timer.rs]  (guess)
+                  Gpu.start_move  [src/gpu/swaps.rs]
+                    Gpu.expert_layer  [src/gpu/mod.rs]
+                    slot_of  [src/gpu/swaps.rs]
+                    copy_out_of_vram  [src/gpu/swaps.rs]
+                      ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                    copy_into_vram  [src/gpu/swaps.rs]
+                      ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                Gpu.write_homes  [src/gpu/swaps.rs]
+                  Gpu.expert_layer  [src/gpu/mod.rs]
           GpuModel.new_round  [src/gpu/model.rs]
             GpuModel.streams_len  [src/gpu/model.rs]
             GpuModel.tensor  [src/gpu/model.rs]  ...
@@ -3050,17 +2631,22 @@ GpuModel.step  [src/bin/check_model.rs]
             GpuModel.new_fuse  [src/gpu/model.rs]
               GpuModel.streams_len  [src/gpu/model.rs]
               GpuModel.zeroed  [src/gpu/model.rs]
+              Gpu.quantized  [src/gpu/dense.rs]
+                quantized_words  [src/gpu/dense.rs]
             GpuModel.new_check  [src/gpu/model.rs]
               GpuModel.zeroed  [src/gpu/model.rs]
               GpuModel.streams_len  [src/gpu/model.rs]
             GpuModel.zeroed  [src/gpu/model.rs]
+            Gpu.quantized  [src/gpu/dense.rs]  ...
             GpuModel.delta_scratch  [src/gpu/model.rs]
               GpuModel.delta_channels  [src/gpu/model.rs]
               GpuModel.zeroed  [src/gpu/model.rs]
+              Gpu.quantized  [src/gpu/dense.rs]  ...
             GpuModel.attention_scratch  [src/gpu/model.rs]
               query_width  [src/gpu/model.rs]
               key_value_width  [src/gpu/model.rs]
               GpuModel.zeroed  [src/gpu/model.rs]
+              Gpu.quantized  [src/gpu/dense.rs]  ...
             GpuModel.moe_scratch  [src/gpu/model.rs]
               GpuModel.experts_count  [src/gpu/model.rs]
                 GpuModel.tensor  [src/gpu/model.rs]  ...
@@ -3068,55 +2654,90 @@ GpuModel.step  [src/bin/check_model.rs]
               GpuModel.tensor  [src/gpu/model.rs]  ...
               mlp_name  [src/gpu/model.rs]  ...
               GpuModel.zeroed  [src/gpu/model.rs]
+              Gpu.quantized  [src/gpu/dense.rs]  ...
             GpuModel.new_dflash_round  [src/gpu/model.rs]
               dflash_key_value_width  [src/gpu/model.rs]
               GpuModel.zeroed  [src/gpu/model.rs]
+              Gpu.quantized  [src/gpu/dense.rs]  ...
   GpuModel.scores  [src/gpu/model.rs]
     Gpu.host_time  [src/gpu/mod.rs]  ...
     GpuModel.final_mix  [src/gpu/model.rs]
       GpuModel.mix  [src/gpu/model.rs]  ...
-    Gpu.multiply  [src/gpu/mod.rs]  ...
+    GpuModel.lm_head  [src/gpu/model.rs]  ...
 
 GpuModel.step_fed  [src/bin/check_model.rs]
   GpuModel.feed_fed  [src/gpu/model.rs]
     check_round_limit  [src/gpu/model.rs]
+    GpuModel.settle  [src/gpu/model.rs]
+      GpuModel.commit_delta  [src/gpu/model.rs]
+        GpuModel.delta_channels  [src/gpu/model.rs]
+        launch_blocks  [src/gpu/mod.rs]
+        Gpu.timer_on  [src/gpu/mod.rs]
     GpuModel.stage_round  [src/gpu/model.rs]
-      GpuModel.streams_len  [src/gpu/model.rs]
-      embedding_streams  [src/cpu/model.rs]
-        bf16_weight  [src/cpu/math.rs]
-          WeightSet.tensor  [src/weights.rs]
-          Dtype.name  [src/weights.rs]
-          WeightSet.bytes  [src/weights.rs]
-        bf16_bytes_to_f32  [src/formats.rs]
-          from_bf16  [src/formats.rs]
-      ple_embeddings  [src/cpu/ngram.rs]
-        ngram_embeddings  [src/cpu/ngram.rs]
-          shifted_token  [src/cpu/ngram.rs]
-          read_hashing  [src/cpu/ngram.rs]
-            i64_values  [src/cpu/ngram.rs]
-              WeightSet.bytes  [src/weights.rs]
-            ple_name  [src/cpu/ngram.rs]
-          row_ids  [src/cpu/ngram.rs]
-            mixed_hash  [src/cpu/ngram.rs]
-          ngram_row  [src/cpu/ngram.rs]
+      GpuModel.stage_head  [src/gpu/model.rs]
+        GpuModel.streams_len  [src/gpu/model.rs]
+        embedding_streams  [src/cpu/model.rs]
+          bf16_weight  [src/cpu/math.rs]
             WeightSet.tensor  [src/weights.rs]
-            shard_name  [src/cpu/ngram.rs]
-              ple_name  [src/cpu/ngram.rs]
+            Dtype.name  [src/weights.rs]
             WeightSet.bytes  [src/weights.rs]
-            Dtype.size  [src/weights.rs]  (guess)
-            bf16_bytes_to_f32  [src/formats.rs]  ...
-            f32_at  [src/cpu/ngram.rs]
+          bf16_bytes_to_f32  [src/formats.rs]
+            from_bf16  [src/formats.rs]
+      GpuModel.stage_ple_rows  [src/gpu/model.rs]
+        Gpu.host_time  [src/gpu/mod.rs]
+          Gpu.timer_on  [src/gpu/mod.rs]
+          Gpu.with_timer  [src/gpu/mod.rs]
+          Timer.add_host  [src/gpu/timer.rs]  (guess)
+        GpuModel.stage_rows_at_once  [src/gpu/model.rs]
+          ple_rows_of_round  [src/cpu/ngram.rs]
+            read_hashing  [src/cpu/ngram.rs]
+              i64_values  [src/cpu/ngram.rs]
+                WeightSet.bytes  [src/weights.rs]
+              ple_name  [src/cpu/ngram.rs]
+            row_ids  [src/cpu/ngram.rs]
+              mixed_hash  [src/cpu/ngram.rs]
+            shifted_ids  [src/cpu/ngram.rs]
+              shifted_token  [src/cpu/ngram.rs]
+            io_pool  [src/cpu/ngram.rs]
+            ngram_row  [src/cpu/ngram.rs]
+              WeightSet.tensor  [src/weights.rs]
+              shard_name  [src/cpu/ngram.rs]
+                ple_name  [src/cpu/ngram.rs]
+              WeightSet.bytes  [src/weights.rs]
               Dtype.size  [src/weights.rs]  (guess)
-            from_fp8  [src/formats.rs]
+              bf16_bytes_to_f32  [src/formats.rs]  ...
+              f32_at  [src/cpu/ngram.rs]
+                Dtype.size  [src/weights.rs]  (guess)
+              from_fp8  [src/formats.rs]
+            row_index  [src/cpu/ngram.rs]
+        GpuModel.stage_rows_per_token  [src/gpu/model.rs]
+          ple_embeddings  [src/cpu/ngram.rs]
+            ngram_embeddings  [src/cpu/ngram.rs]
+              read_hashing  [src/cpu/ngram.rs]  ...
+              row_ids  [src/cpu/ngram.rs]  ...
+              shifted_ids  [src/cpu/ngram.rs]  ...
+              ngram_row  [src/cpu/ngram.rs]  ...
+              row_index  [src/cpu/ngram.rs]
     GpuModel.upload_inputs  [src/gpu/model.rs]
-      GpuModel.upload  [src/gpu/model.rs]
-      GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
+      GpuModel.upload_head  [src/gpu/model.rs]
+        GpuModel.upload  [src/gpu/model.rs]
+        GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
+          GpuModel.upload  [src/gpu/model.rs]
+      GpuModel.upload_ple_rows  [src/gpu/model.rs]
         GpuModel.upload  [src/gpu/model.rs]
     GpuModel.run_layer  [src/gpu/model.rs]
+      GpuModel.next_read_norm  [src/gpu/model.rs]
+        layer_prefix  [src/gpu/model.rs]
       GpuModel.ple  [src/gpu/model.rs]
         GpuModel.ple_gated  [src/gpu/model.rs]
           Gpu.multiply  [src/gpu/mod.rs]
             Gpu.matrix  [src/gpu/mod.rs]
+            Gpu.count_reads  [src/gpu/mod.rs]
+              Gpu.timer_on  [src/gpu/mod.rs]
+              Gpu.is_capturing  [src/gpu/mod.rs]
+              Gpu.with_timer  [src/gpu/mod.rs]
+              Timer.count_reads  [src/gpu/timer.rs]  (guess)
+            matrix_bytes  [src/gpu/mod.rs]
             checked_columns  [src/gpu/mod.rs]
             Gpu.launch_bf16  [src/gpu/mod.rs]
               launch_blocks  [src/gpu/mod.rs]
@@ -3145,10 +2766,40 @@ GpuModel.step_fed  [src/bin/check_model.rs]
         Timer.mark  [src/gpu/timer.rs]  (guess)
       GpuModel.hyper_mix  [src/gpu/model.rs]
         layer_prefix  [src/gpu/model.rs]
-        GpuModel.mix  [src/gpu/model.rs]
+        GpuModel.read_normed  [src/gpu/model.rs]
           GpuModel.rms_norm  [src/gpu/model.rs]  ...
+        GpuModel.quantized_input  [src/gpu/model.rs]
+          Gpu.quantize  [src/gpu/dense.rs]
+            checked_quantized  [src/gpu/dense.rs]
+              quantized_words  [src/gpu/dense.rs]
+            launch_blocks  [src/gpu/mod.rs]
+        Gpu.is_dense  [src/gpu/dense.rs]
+          is_dense_matrix  [src/gpu/dense.rs]
+          Gpu.matrix  [src/gpu/mod.rs]
+        Gpu.multiply_dense_pair  [src/gpu/dense.rs]
+          Gpu.matrix  [src/gpu/mod.rs]
+          checked_dense  [src/gpu/dense.rs]
+            is_dense_matrix  [src/gpu/dense.rs]
+          checked_columns  [src/gpu/mod.rs]
+          checked_quantized  [src/gpu/dense.rs]  ...
+          Gpu.count_reads  [src/gpu/mod.rs]  ...
+          matrix_bytes  [src/gpu/mod.rs]
+          int8_parts  [src/gpu/dense.rs]
+          launch_blocks  [src/gpu/mod.rs]
+        Gpu.multiply_pair  [src/gpu/mod.rs]
+          Gpu.matrix  [src/gpu/mod.rs]
+          pairs_in_one_launch  [src/gpu/mod.rs]
+            is_block_int8  [src/gpu/mod.rs]
+              int8_kernel_for  [src/gpu/mod.rs]
           Gpu.multiply  [src/gpu/mod.rs]  ...
+          Gpu.count_reads  [src/gpu/mod.rs]  ...
+          matrix_bytes  [src/gpu/mod.rs]
+          checked_columns  [src/gpu/mod.rs]
+          Gpu.launch_int8_pair  [src/gpu/mod.rs]
+            launch_blocks  [src/gpu/mod.rs]
         Gpu.multiply  [src/gpu/mod.rs]  ...
+        GpuModel.finish_mix  [src/gpu/model.rs]
+          Gpu.multiply  [src/gpu/mod.rs]  ...
       GpuModel.save_tap  [src/gpu/model.rs]
         GpuModel.column  [src/gpu/model.rs]  ...
         Gpu.view_of  [src/gpu/mod.rs]
@@ -3156,31 +2807,76 @@ GpuModel.step_fed  [src/bin/check_model.rs]
         Gpu.mark  [src/gpu/mod.rs]  ...
       GpuModel.block_output  [src/gpu/model.rs]
         GpuModel.layer_kind  [src/gpu/model.rs]
-        GpuModel.delta_net  [src/gpu/model.rs]
-          Gpu.multiply  [src/gpu/mod.rs]  ...
+        GpuModel.delta_net_pooled  [src/gpu/model.rs]
+          GpuModel.delta_logs  [src/gpu/model.rs]
+            GpuModel.delta_channels  [src/gpu/model.rs]
+            GpuModel.delta_heads_len  [src/gpu/model.rs]
+            Gpu.view_of  [src/gpu/mod.rs]
+          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+          Gpu.multiply_read  [src/gpu/dense.rs]
+            Gpu.is_dense  [src/gpu/dense.rs]  ...
+            Gpu.multiply_dense  [src/gpu/dense.rs]
+              Gpu.matrix  [src/gpu/mod.rs]
+              checked_dense  [src/gpu/dense.rs]  ...
+              checked_columns  [src/gpu/mod.rs]
+              checked_quantized  [src/gpu/dense.rs]  ...
+              Gpu.count_reads  [src/gpu/mod.rs]  ...
+              matrix_bytes  [src/gpu/mod.rs]
+              int8_parts  [src/gpu/dense.rs]
+              launch_blocks  [src/gpu/mod.rs]
+            Gpu.multiply  [src/gpu/mod.rs]  ...
           delta_name  [src/gpu/model.rs]
             layer_prefix  [src/gpu/model.rs]
+          Gpu.mark  [src/gpu/mod.rs]  ...
+          GpuModel.delta_conv_pooled  [src/gpu/model.rs]
+            delta_name  [src/gpu/model.rs]  ...
+            GpuModel.delta_channels  [src/gpu/model.rs]
+            Gpu.mark  [src/gpu/mod.rs]  ...
+          Gpu.view_of  [src/gpu/mod.rs]
+          Gpu.multiply_read_pair  [src/gpu/dense.rs]
+            Gpu.is_dense  [src/gpu/dense.rs]  ...
+            Gpu.multiply_dense_pair  [src/gpu/dense.rs]  ...
+            Gpu.multiply_read  [src/gpu/dense.rs]  ...
+          GpuModel.delta_step_pooled  [src/gpu/model.rs]
+            Gpu.count_reads  [src/gpu/mod.rs]  ...
+            launch_blocks  [src/gpu/mod.rs]
+            Gpu.mark  [src/gpu/mod.rs]  ...
+          GpuModel.delta_gated_norm  [src/gpu/model.rs]
+            delta_name  [src/gpu/model.rs]  ...
+        GpuModel.delta_net  [src/gpu/model.rs]
+          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+          Gpu.multiply_read  [src/gpu/dense.rs]  ...
+          delta_name  [src/gpu/model.rs]  ...
           Gpu.mark  [src/gpu/mod.rs]  ...
           GpuModel.delta_conv  [src/gpu/model.rs]
             delta_name  [src/gpu/model.rs]  ...
             GpuModel.column  [src/gpu/model.rs]  ...
             GpuModel.copy_back  [src/gpu/model.rs]
             Gpu.mark  [src/gpu/mod.rs]  ...
+          Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
           GpuModel.delta_step  [src/gpu/model.rs]
             delta_name  [src/gpu/model.rs]  ...
+            Gpu.count_reads  [src/gpu/mod.rs]  ...
             GpuModel.column  [src/gpu/model.rs]  ...
             launch_blocks  [src/gpu/mod.rs]
             Gpu.mark  [src/gpu/mod.rs]  ...
             GpuModel.copy_back  [src/gpu/model.rs]
-          GpuModel.delta_gated_norm  [src/gpu/model.rs]
-            delta_name  [src/gpu/model.rs]  ...
+          GpuModel.delta_gated_norm  [src/gpu/model.rs]  ...
         GpuModel.attention  [src/gpu/model.rs]
-          Gpu.multiply  [src/gpu/mod.rs]  ...
+          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+          Gpu.multiply_read  [src/gpu/dense.rs]  ...
           attention_name  [src/gpu/model.rs]
             layer_prefix  [src/gpu/model.rs]
           GpuModel.split_query_gate  [src/gpu/model.rs]
           GpuModel.rms_norm  [src/gpu/model.rs]  ...
+          Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
           Gpu.mark  [src/gpu/mod.rs]  ...
+          GpuModel.attention_columns  [src/gpu/model.rs]
+            GpuModel.rotary_columns  [src/gpu/model.rs]
+            GpuModel.kv_append_columns  [src/gpu/model.rs]
+            GpuModel.attend_columns  [src/gpu/model.rs]
+              launch_blocks  [src/gpu/mod.rs]
+              key_value_width  [src/gpu/model.rs]
           GpuModel.attention_column  [src/gpu/model.rs]
             GpuModel.column  [src/gpu/model.rs]  ...
             GpuModel.rotary  [src/gpu/model.rs]
@@ -3193,9 +2889,13 @@ GpuModel.step_fed  [src/bin/check_model.rs]
                 launch_blocks  [src/gpu/mod.rs]
               key_value_width  [src/gpu/model.rs]
           GpuModel.mul_sigmoid  [src/gpu/model.rs]
+      layer_prefix  [src/gpu/model.rs]
+      GpuModel.inject_norm  [src/gpu/model.rs]
+        launch_blocks  [src/gpu/mod.rs]
       GpuModel.inject  [src/gpu/model.rs]
       GpuModel.moe  [src/gpu/model.rs]
-        Gpu.multiply  [src/gpu/mod.rs]  ...
+        GpuModel.quantized_input  [src/gpu/model.rs]  ...
+        Gpu.multiply_read  [src/gpu/dense.rs]  ...
         mlp_name  [src/gpu/model.rs]
           layer_prefix  [src/gpu/model.rs]
         GpuModel.tensor  [src/gpu/model.rs]
@@ -3204,19 +2904,77 @@ GpuModel.step_fed  [src/bin/check_model.rs]
         GpuModel.moe_batched  [src/gpu/model.rs]
           mlp_name  [src/gpu/model.rs]  ...
           GpuModel.shared_expert  [src/gpu/model.rs]
-            Gpu.multiply  [src/gpu/mod.rs]  ...
+            GpuModel.quantized_input  [src/gpu/model.rs]  ...
+            Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
             mlp_name  [src/gpu/model.rs]  ...
             GpuModel.swiglu  [src/gpu/model.rs]
+            Gpu.multiply_read  [src/gpu/dense.rs]  ...
           Gpu.mark  [src/gpu/mod.rs]  ...
-          Gpu.choose_experts  [src/gpu/mod.rs]
+          Gpu.host_fits  [src/gpu/mod.rs]
+          Gpu.choose_experts_split  [src/gpu/mod.rs]
             Gpu.expert_layer  [src/gpu/mod.rs]
-            round_columns  [src/gpu/mod.rs]
+            box_words  [src/gpu/mod.rs]
+              box_output  [src/gpu/mod.rs]
+            HostExperts.start  [src/gpu/host_experts.rs]
+              vnni_available  [src/cpu/expert_int8.rs]
+              serve  [src/gpu/host_experts.rs]  (new thread)
+                host_threads  [src/gpu/host_experts.rs]
+                flag  [src/gpu/host_experts.rs]
+                  ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                answer  [src/gpu/host_experts.rs]
+                  pinned_jobs  [src/gpu/host_experts.rs]
+                    read_word  [src/gpu/host_experts.rs]
+                      ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                  read_word  [src/gpu/host_experts.rs]  ...
+                  run_job  [src/gpu/host_experts.rs]
+                    read_word  [src/gpu/host_experts.rs]  ...
+                    expert_forward  [src/cpu/expert_int8.rs]
+                      vnni_available  [src/cpu/expert_int8.rs]
+                      from_fp4  [src/formats.rs]
+                      from_fp8  [src/formats.rs]
+                      dot_row  [src/cpu/expert_int8.rs]
+                      silu  [src/cpu/math.rs]
+                        sigmoid  [src/cpu/math.rs]
+                      quantize  [src/cpu/expert_int8.rs]
+                        quantize_value  [src/cpu/expert_int8.rs]
+                    quantize  [src/cpu/expert_int8.rs]  ...
+                  write_word  [src/gpu/host_experts.rs]
+                    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                  box_output  [src/gpu/mod.rs]
+            HostExperts.register  [src/gpu/host_experts.rs]  (guess)
+            layer_number  [src/gpu/mod.rs]
+              ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
+            Gpu.pick  [src/gpu/mod.rs]
+              Gpu.expert_layer  [src/gpu/mod.rs]
+              round_columns  [src/gpu/mod.rs]
+              launch_blocks  [src/gpu/mod.rs]
+            Gpu.pinned_view  [src/gpu/mod.rs]
+            HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
             launch_blocks  [src/gpu/mod.rs]
+          Gpu.choose_experts  [src/gpu/mod.rs]
+            Gpu.pick  [src/gpu/mod.rs]  ...
+          tiles_fit  [src/gpu/tiles.rs]
+          Gpu.multiply_expert_tiles  [src/gpu/tiles.rs]
+            tiles_fit  [src/gpu/tiles.rs]
+            round_columns  [src/gpu/mod.rs]
+            Gpu.gate_up_tiles  [src/gpu/tiles.rs]
+              Gpu.expert_layer  [src/gpu/mod.rs]
+              Gpu.pinned_view  [src/gpu/mod.rs]
+              launch_blocks  [src/gpu/mod.rs]
+            Gpu.down_tiles  [src/gpu/tiles.rs]
+              Gpu.expert_layer  [src/gpu/mod.rs]
+              Gpu.pinned_view  [src/gpu/mod.rs]
+              launch_blocks  [src/gpu/mod.rs]
           Gpu.multiply_experts  [src/gpu/mod.rs]
             Gpu.expert_layer  [src/gpu/mod.rs]
             round_columns  [src/gpu/mod.rs]
             Gpu.pinned_view  [src/gpu/mod.rs]
             launch_blocks  [src/gpu/mod.rs]
+          Gpu.merge_host_experts  [src/gpu/mod.rs]
+            Gpu.pinned_view  [src/gpu/mod.rs]
+            HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
+            launch_blocks  [src/gpu/mod.rs]
+            box_output  [src/gpu/mod.rs]
           Gpu.combine_experts  [src/gpu/mod.rs]
         GpuModel.read_router  [src/gpu/model.rs]
         pick_experts  [src/gpu/mod.rs]
@@ -3239,13 +2997,16 @@ GpuModel.step_fed  [src/bin/check_model.rs]
           GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
     GpuModel.copy_back  [src/gpu/model.rs]
   GpuModel.scores  [src/gpu/model.rs]
-    Gpu.host_time  [src/gpu/mod.rs]
-      Gpu.timer_on  [src/gpu/mod.rs]
-      Gpu.with_timer  [src/gpu/mod.rs]
-      Timer.add_host  [src/gpu/timer.rs]  (guess)
+    Gpu.host_time  [src/gpu/mod.rs]  ...
     GpuModel.final_mix  [src/gpu/model.rs]
-      GpuModel.mix  [src/gpu/model.rs]  ...
-    Gpu.multiply  [src/gpu/mod.rs]  ...
+      GpuModel.mix  [src/gpu/model.rs]
+        GpuModel.read_normed  [src/gpu/model.rs]  ...
+        GpuModel.quantized_input  [src/gpu/model.rs]  ...
+        Gpu.multiply_read  [src/gpu/dense.rs]  ...
+        GpuModel.finish_mix  [src/gpu/model.rs]  ...
+    GpuModel.lm_head  [src/gpu/model.rs]
+      GpuModel.quantized_input  [src/gpu/model.rs]  ...
+      Gpu.multiply_read  [src/gpu/dense.rs]  ...
 
 GpuModel.drop_pages  [src/bin/check_model.rs]
   GpuModel.forget  [src/gpu/model.rs]
@@ -3324,6 +3085,18 @@ shape_of  [src/gpu/dflash.rs]
 
 ExpertUse.add  [src/gpu/expert_use.rs]
 
+HostExperts.mailbox  [src/gpu/host_experts.rs]
+
+HostExperts.register  [src/gpu/host_experts.rs]
+
+HostExperts.check  [src/gpu/host_experts.rs]
+  HostExperts.word  [src/gpu/host_experts.rs]
+    read_word  [src/gpu/host_experts.rs]
+      ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+
+HostExperts.drop  [src/gpu/host_experts.rs]
+  HostExperts.stop  [src/gpu/host_experts.rs]
+
 bf16_matvec  [src/gpu/mod.rs]
   from_bf16  [src/formats.rs]
 
@@ -3361,6 +3134,35 @@ int8_matmul_block  [src/gpu/mod.rs]
     add_word  [src/gpu/mod.rs]
   reduce_columns  [src/gpu/mod.rs]
   ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+
+int8_matmul_block_pair  [src/gpu/mod.rs]
+  int8_stride_sums  [src/gpu/mod.rs]
+    add_word  [src/gpu/mod.rs]
+  reduce_columns  [src/gpu/mod.rs]
+  ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+
+quantize_activation  [src/gpu/mod.rs]
+  quantize_block_amax  [src/gpu/mod.rs]
+  put_word  [src/gpu/mod.rs]
+    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+  pack_word  [src/gpu/mod.rs]
+    code_byte  [src/gpu/mod.rs]
+
+dense_matmul  [src/gpu/mod.rs]
+  dense_row_totals  [src/gpu/mod.rs]
+    dense_column_sums  [src/gpu/mod.rs]
+      dense_dot  [src/gpu/mod.rs]
+    parity_sum  [src/gpu/mod.rs]
+  write_dense_totals  [src/gpu/mod.rs]
+    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+
+dense_matmul_pair  [src/gpu/mod.rs]
+  dense_row_totals  [src/gpu/mod.rs]
+    dense_column_sums  [src/gpu/mod.rs]
+      dense_dot  [src/gpu/mod.rs]
+    parity_sum  [src/gpu/mod.rs]
+  write_dense_totals  [src/gpu/mod.rs]
+    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
 
 nvfp4_matvec  [src/gpu/mod.rs]
   from_fp8  [src/formats.rs]
@@ -3403,8 +3205,61 @@ experts_down  [src/gpu/mod.rs]
     half_warp_sum  [src/gpu/mod.rs]
   ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
 
+experts_gate_up_tiles  [src/gpu/mod.rs]
+  expert_records  [src/gpu/mod.rs]
+  expert_slot  [src/gpu/mod.rs]
+  group_fragments  [src/gpu/mod.rs]
+    activation_fragment  [src/gpu/mod.rs]
+      activation_pair  [src/gpu/mod.rs]
+  tile_run  [src/gpu/mod.rs]
+    from_fp8  [src/formats.rs]
+    byte_at  [src/gpu/mod.rs]
+  add_group  [src/gpu/mod.rs]
+  group_sums  [src/gpu/mod.rs]
+    k16_product  [src/gpu/mod.rs]
+      run_pair  [src/gpu/mod.rs]
+        from_fp4  [src/formats.rs]
+  store_element  [src/gpu/mod.rs]
+    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+  gated  [src/gpu/mod.rs]
+    silu  [src/gpu/mod.rs]
+      sigmoid  [src/gpu/mod.rs]
+
+experts_down_tiles  [src/gpu/mod.rs]
+  expert_records  [src/gpu/mod.rs]
+  expert_slot  [src/gpu/mod.rs]
+  group_fragments  [src/gpu/mod.rs]
+    activation_fragment  [src/gpu/mod.rs]
+      activation_pair  [src/gpu/mod.rs]
+  tile_run  [src/gpu/mod.rs]
+    from_fp8  [src/formats.rs]
+    byte_at  [src/gpu/mod.rs]
+  add_group  [src/gpu/mod.rs]
+  group_sums  [src/gpu/mod.rs]
+    k16_product  [src/gpu/mod.rs]
+      run_pair  [src/gpu/mod.rs]
+        from_fp4  [src/formats.rs]
+  store_element  [src/gpu/mod.rs]
+    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+
 moe_combine  [src/gpu/mod.rs]
   sigmoid  [src/gpu/mod.rs]
+
+split_for_host  [src/gpu/mod.rs]
+  put  [src/gpu/mod.rs]
+    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+  compact_vram  [src/gpu/mod.rs]
+    put  [src/gpu/mod.rs]  ...
+  word_at  [src/gpu/mod.rs]
+    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+
+wait_for_host  [src/gpu/mod.rs]
+  word_at  [src/gpu/mod.rs]
+    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+  put  [src/gpu/mod.rs]
+    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+
+merge_from_host  [src/gpu/mod.rs]
 
 scaled_silu  [src/gpu/mod.rs]
   silu  [src/gpu/mod.rs]
@@ -3418,6 +3273,10 @@ hyper_mix_sum  [src/gpu/mod.rs]
 
 hyper_inject  [src/gpu/mod.rs]
   sigmoid  [src/gpu/mod.rs]
+
+hyper_inject_norm  [src/gpu/mod.rs]
+  sigmoid  [src/gpu/mod.rs]
+  ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
 
 add  [src/gpu/mod.rs]
 
@@ -3436,6 +3295,17 @@ delta_net_step  [src/gpu/mod.rs]
   softplus  [src/gpu/mod.rs]
   ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
 
+delta_conv_columns  [src/gpu/mod.rs]
+  silu  [src/gpu/mod.rs]
+    sigmoid  [src/gpu/mod.rs]
+
+delta_history_commit  [src/gpu/mod.rs]
+
+delta_net_columns  [src/gpu/mod.rs]
+  sigmoid  [src/gpu/mod.rs]
+  softplus  [src/gpu/mod.rs]
+  ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+
 gated_rms_norm  [src/gpu/mod.rs]
   sigmoid  [src/gpu/mod.rs]
 
@@ -3443,10 +3313,18 @@ split_query_gate  [src/gpu/mod.rs]
 
 rotary  [src/gpu/mod.rs]
 
+rotary_columns  [src/gpu/mod.rs]
+
 kv_append  [src/gpu/mod.rs]
   ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
 
+kv_append_columns  [src/gpu/mod.rs]
+  ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+
 attend  [src/gpu/mod.rs]
+  ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+
+attend_columns  [src/gpu/mod.rs]
   ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
 
 mul_sigmoid  [src/gpu/mod.rs]
@@ -3465,11 +3343,16 @@ add_sigmoid_scaled  [src/gpu/mod.rs]
 
 PickHomes.since  [src/gpu/mod.rs]
 
+Gpu.options  [src/gpu/mod.rs]
+
 Gpu.open  [src/gpu/mod.rs]
   Gpu.open_with_use  [src/gpu/mod.rs]
     Gpu.open_with_dflash  [src/gpu/mod.rs]
-      Gpu.start  [src/gpu/mod.rs]
-      Gpu.load_weights  [src/gpu/mod.rs]  (guess)
+      Gpu.open_with_options  [src/gpu/mod.rs]
+        Gpu.start  [src/gpu/mod.rs]
+          Swaps.new  [src/gpu/swaps.rs]
+            Usage.new  [src/gpu/swaps.rs]
+        Gpu.load_weights  [src/gpu/mod.rs]  (guess)
 
 Gpu.load_weights  [src/gpu/mod.rs]
   expert_groups  [src/gpu/mod.rs]
@@ -3523,6 +3406,8 @@ Gpu.load_weights  [src/gpu/mod.rs]
           Gpu.insert_layer  [src/gpu/mod.rs]
             ExpertGroup.record_bytes  [src/gpu/mod.rs]  ...
             homes_of  [src/gpu/mod.rs]
+            Swaps.add_layer  [src/gpu/swaps.rs]  (guess)
+            SwapLayer.new  [src/gpu/swaps.rs]
           WeightSet.forget  [src/weights.rs]
             WeightFile.forget  [src/weights.rs]  (guess)
     Gpu.place_groups  [src/gpu/mod.rs]
@@ -3538,6 +3423,12 @@ Gpu.matvec  [src/gpu/mod.rs]
     Gpu.matrix  [src/gpu/mod.rs]
   Gpu.multiply  [src/gpu/mod.rs]
     Gpu.matrix  [src/gpu/mod.rs]
+    Gpu.count_reads  [src/gpu/mod.rs]
+      Gpu.timer_on  [src/gpu/mod.rs]
+      Gpu.is_capturing  [src/gpu/mod.rs]
+      Gpu.with_timer  [src/gpu/mod.rs]
+      Timer.count_reads  [src/gpu/timer.rs]  (guess)
+    matrix_bytes  [src/gpu/mod.rs]
     checked_columns  [src/gpu/mod.rs]
     Gpu.launch_bf16  [src/gpu/mod.rs]
       launch_blocks  [src/gpu/mod.rs]
@@ -3572,6 +3463,10 @@ Gpu.matmul_int8_with  [src/gpu/mod.rs]
 Gpu.matvec_bf16  [src/gpu/mod.rs]
   Gpu.multiply_bf16_expert  [src/gpu/mod.rs]
 
+Gpu.host  [src/gpu/mod.rs]
+
+Gpu.host_mut  [src/gpu/mod.rs]
+
 TokenGraph.drop  [src/gpu/mod.rs]
 
 Capture.drop  [src/gpu/mod.rs]
@@ -3579,13 +3474,18 @@ Capture.drop  [src/gpu/mod.rs]
 GpuModel.feed_round_eager  [src/gpu/model.rs]
   GpuModel.feed_round_with  [src/gpu/model.rs]
     check_round_limit  [src/gpu/model.rs]
+    GpuModel.settle  [src/gpu/model.rs]
+      GpuModel.commit_delta  [src/gpu/model.rs]
+        GpuModel.delta_channels  [src/gpu/model.rs]
+        launch_blocks  [src/gpu/mod.rs]
+        Gpu.timer_on  [src/gpu/mod.rs]
     GpuModel.feed_in_round  [src/gpu/model.rs]
       GpuModel.feed_lane  [src/gpu/model.rs]
         Gpu.host_time  [src/gpu/mod.rs]
           Gpu.timer_on  [src/gpu/mod.rs]
           Gpu.with_timer  [src/gpu/mod.rs]
           Timer.add_host  [src/gpu/timer.rs]  (guess)
-        GpuModel.stage_round  [src/gpu/model.rs]
+        GpuModel.stage_head  [src/gpu/model.rs]
           GpuModel.streams_len  [src/gpu/model.rs]
           embedding_streams  [src/cpu/model.rs]
             bf16_weight  [src/cpu/math.rs]
@@ -3594,26 +3494,528 @@ GpuModel.feed_round_eager  [src/gpu/model.rs]
               WeightSet.bytes  [src/weights.rs]
             bf16_bytes_to_f32  [src/formats.rs]
               from_bf16  [src/formats.rs]
-          ple_embeddings  [src/cpu/ngram.rs]
-            ngram_embeddings  [src/cpu/ngram.rs]
-              shifted_token  [src/cpu/ngram.rs]
-              read_hashing  [src/cpu/ngram.rs]
-                i64_values  [src/cpu/ngram.rs]
-                  WeightSet.bytes  [src/weights.rs]
-                ple_name  [src/cpu/ngram.rs]
-              row_ids  [src/cpu/ngram.rs]
-                mixed_hash  [src/cpu/ngram.rs]
-              ngram_row  [src/cpu/ngram.rs]
-                WeightSet.tensor  [src/weights.rs]
-                shard_name  [src/cpu/ngram.rs]
+        GpuModel.feed_overlapped  [src/gpu/model.rs]
+          Gpu.host_time  [src/gpu/mod.rs]  ...
+          GpuModel.capture_head  [src/gpu/model.rs]
+            Gpu.begin_capture  [src/gpu/mod.rs]
+              Timer.clear_plan  [src/gpu/timer.rs]
+              Gpu.with_timer  [src/gpu/mod.rs]
+              Gpu.mark  [src/gpu/mod.rs]
+                Gpu.timer_on  [src/gpu/mod.rs]
+                Gpu.is_capturing  [src/gpu/mod.rs]
+                Gpu.with_timer  [src/gpu/mod.rs]
+                Timer.mark  [src/gpu/timer.rs]  (guess)
+            GpuModel.upload_head  [src/gpu/model.rs]
+              GpuModel.upload  [src/gpu/model.rs]
+              GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
+                GpuModel.upload  [src/gpu/model.rs]
+            GpuModel.run_layers  [src/gpu/model.rs]
+              GpuModel.run_layer  [src/gpu/model.rs]
+                GpuModel.next_read_norm  [src/gpu/model.rs]
+                  layer_prefix  [src/gpu/model.rs]
+                GpuModel.ple  [src/gpu/model.rs]
+                  GpuModel.ple_gated  [src/gpu/model.rs]
+                    Gpu.multiply  [src/gpu/mod.rs]
+                      Gpu.matrix  [src/gpu/mod.rs]
+                      Gpu.count_reads  [src/gpu/mod.rs]
+                        Gpu.timer_on  [src/gpu/mod.rs]
+                        Gpu.is_capturing  [src/gpu/mod.rs]
+                        Gpu.with_timer  [src/gpu/mod.rs]
+                        Timer.count_reads  [src/gpu/timer.rs]  (guess)
+                      matrix_bytes  [src/gpu/mod.rs]
+                      checked_columns  [src/gpu/mod.rs]
+                      Gpu.launch_bf16  [src/gpu/mod.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                      bf16_kernel_for  [src/gpu/mod.rs]
+                      Gpu.launch_int8  [src/gpu/mod.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                      int8_kernel_for  [src/gpu/mod.rs]
+                      Gpu.launch_int8_matmul  [src/gpu/mod.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                    ple_name  [src/cpu/ngram.rs]
+                    GpuModel.rms_norm  [src/gpu/model.rs]
+                      GpuModel.rms_norm_with  [src/gpu/model.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                  GpuModel.ple_conv  [src/gpu/model.rs]
+                    GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                    ple_name  [src/cpu/ngram.rs]
+                    GpuModel.column  [src/gpu/model.rs]
+                      Gpu.view_of  [src/gpu/mod.rs]
+                    GpuModel.copy_back  [src/gpu/model.rs]
+                  GpuModel.add  [src/gpu/model.rs]
+                GpuModel.copy_back  [src/gpu/model.rs]
+                Gpu.mark  [src/gpu/mod.rs]  ...
+                GpuModel.hyper_mix  [src/gpu/model.rs]
+                  layer_prefix  [src/gpu/model.rs]
+                  GpuModel.read_normed  [src/gpu/model.rs]
+                    GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                  GpuModel.quantized_input  [src/gpu/model.rs]
+                    Gpu.quantize  [src/gpu/dense.rs]
+                      checked_quantized  [src/gpu/dense.rs]
+                        quantized_words  [src/gpu/dense.rs]
+                      launch_blocks  [src/gpu/mod.rs]
+                  Gpu.is_dense  [src/gpu/dense.rs]
+                    is_dense_matrix  [src/gpu/dense.rs]
+                    Gpu.matrix  [src/gpu/mod.rs]
+                  Gpu.multiply_dense_pair  [src/gpu/dense.rs]
+                    Gpu.matrix  [src/gpu/mod.rs]
+                    checked_dense  [src/gpu/dense.rs]
+                      is_dense_matrix  [src/gpu/dense.rs]
+                    checked_columns  [src/gpu/mod.rs]
+                    checked_quantized  [src/gpu/dense.rs]  ...
+                    Gpu.count_reads  [src/gpu/mod.rs]  ...
+                    matrix_bytes  [src/gpu/mod.rs]
+                    int8_parts  [src/gpu/dense.rs]
+                    launch_blocks  [src/gpu/mod.rs]
+                  Gpu.multiply_pair  [src/gpu/mod.rs]
+                    Gpu.matrix  [src/gpu/mod.rs]
+                    pairs_in_one_launch  [src/gpu/mod.rs]
+                      is_block_int8  [src/gpu/mod.rs]
+                        int8_kernel_for  [src/gpu/mod.rs]
+                    Gpu.multiply  [src/gpu/mod.rs]  ...
+                    Gpu.count_reads  [src/gpu/mod.rs]  ...
+                    matrix_bytes  [src/gpu/mod.rs]
+                    checked_columns  [src/gpu/mod.rs]
+                    Gpu.launch_int8_pair  [src/gpu/mod.rs]
+                      launch_blocks  [src/gpu/mod.rs]
+                  Gpu.multiply  [src/gpu/mod.rs]  ...
+                  GpuModel.finish_mix  [src/gpu/model.rs]
+                    Gpu.multiply  [src/gpu/mod.rs]  ...
+                GpuModel.save_tap  [src/gpu/model.rs]
+                  GpuModel.column  [src/gpu/model.rs]  ...
+                  Gpu.view_of  [src/gpu/mod.rs]
+                  GpuModel.copy_back  [src/gpu/model.rs]
+                  Gpu.mark  [src/gpu/mod.rs]  ...
+                GpuModel.block_output  [src/gpu/model.rs]
+                  GpuModel.layer_kind  [src/gpu/model.rs]
+                  GpuModel.delta_net_pooled  [src/gpu/model.rs]
+                    GpuModel.delta_logs  [src/gpu/model.rs]
+                      GpuModel.delta_channels  [src/gpu/model.rs]
+                      GpuModel.delta_heads_len  [src/gpu/model.rs]
+                      Gpu.view_of  [src/gpu/mod.rs]
+                    GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                    Gpu.multiply_read  [src/gpu/dense.rs]
+                      Gpu.is_dense  [src/gpu/dense.rs]  ...
+                      Gpu.multiply_dense  [src/gpu/dense.rs]
+                        Gpu.matrix  [src/gpu/mod.rs]
+                        checked_dense  [src/gpu/dense.rs]  ...
+                        checked_columns  [src/gpu/mod.rs]
+                        checked_quantized  [src/gpu/dense.rs]  ...
+                        Gpu.count_reads  [src/gpu/mod.rs]  ...
+                        matrix_bytes  [src/gpu/mod.rs]
+                        int8_parts  [src/gpu/dense.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                      Gpu.multiply  [src/gpu/mod.rs]  ...
+                    delta_name  [src/gpu/model.rs]
+                      layer_prefix  [src/gpu/model.rs]
+                    Gpu.mark  [src/gpu/mod.rs]  ...
+                    GpuModel.delta_conv_pooled  [src/gpu/model.rs]
+                      delta_name  [src/gpu/model.rs]  ...
+                      GpuModel.delta_channels  [src/gpu/model.rs]
+                      Gpu.mark  [src/gpu/mod.rs]  ...
+                    Gpu.view_of  [src/gpu/mod.rs]
+                    Gpu.multiply_read_pair  [src/gpu/dense.rs]
+                      Gpu.is_dense  [src/gpu/dense.rs]  ...
+                      Gpu.multiply_dense_pair  [src/gpu/dense.rs]  ...
+                      Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                    GpuModel.delta_step_pooled  [src/gpu/model.rs]
+                      Gpu.count_reads  [src/gpu/mod.rs]  ...
+                      launch_blocks  [src/gpu/mod.rs]
+                      Gpu.mark  [src/gpu/mod.rs]  ...
+                    GpuModel.delta_gated_norm  [src/gpu/model.rs]
+                      delta_name  [src/gpu/model.rs]  ...
+                  GpuModel.delta_net  [src/gpu/model.rs]
+                    GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                    Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                    delta_name  [src/gpu/model.rs]  ...
+                    Gpu.mark  [src/gpu/mod.rs]  ...
+                    GpuModel.delta_conv  [src/gpu/model.rs]
+                      delta_name  [src/gpu/model.rs]  ...
+                      GpuModel.column  [src/gpu/model.rs]  ...
+                      GpuModel.copy_back  [src/gpu/model.rs]
+                      Gpu.mark  [src/gpu/mod.rs]  ...
+                    Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
+                    GpuModel.delta_step  [src/gpu/model.rs]
+                      delta_name  [src/gpu/model.rs]  ...
+                      Gpu.count_reads  [src/gpu/mod.rs]  ...
+                      GpuModel.column  [src/gpu/model.rs]  ...
+                      launch_blocks  [src/gpu/mod.rs]
+                      Gpu.mark  [src/gpu/mod.rs]  ...
+                      GpuModel.copy_back  [src/gpu/model.rs]
+                    GpuModel.delta_gated_norm  [src/gpu/model.rs]  ...
+                  GpuModel.attention  [src/gpu/model.rs]
+                    GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                    Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                    attention_name  [src/gpu/model.rs]
+                      layer_prefix  [src/gpu/model.rs]
+                    GpuModel.split_query_gate  [src/gpu/model.rs]
+                    GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                    Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
+                    Gpu.mark  [src/gpu/mod.rs]  ...
+                    GpuModel.attention_columns  [src/gpu/model.rs]
+                      GpuModel.rotary_columns  [src/gpu/model.rs]
+                      GpuModel.kv_append_columns  [src/gpu/model.rs]
+                      GpuModel.attend_columns  [src/gpu/model.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                        key_value_width  [src/gpu/model.rs]
+                    GpuModel.attention_column  [src/gpu/model.rs]
+                      GpuModel.column  [src/gpu/model.rs]  ...
+                      GpuModel.rotary  [src/gpu/model.rs]
+                        GpuModel.rotary_with  [src/gpu/model.rs]
+                          GpuModel.rotary  [src/gpu/model.rs]  ...
+                      GpuModel.kv_append  [src/gpu/model.rs]
+                      GpuModel.attend  [src/gpu/model.rs]
+                        GpuModel.attend_with  [src/gpu/model.rs]
+                          GpuModel.attend  [src/gpu/model.rs]  ...
+                          launch_blocks  [src/gpu/mod.rs]
+                        key_value_width  [src/gpu/model.rs]
+                    GpuModel.mul_sigmoid  [src/gpu/model.rs]
+                layer_prefix  [src/gpu/model.rs]
+                GpuModel.inject_norm  [src/gpu/model.rs]
+                  launch_blocks  [src/gpu/mod.rs]
+                GpuModel.inject  [src/gpu/model.rs]
+                GpuModel.moe  [src/gpu/model.rs]
+                  GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                  Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                  mlp_name  [src/gpu/model.rs]
+                    layer_prefix  [src/gpu/model.rs]
+                  GpuModel.tensor  [src/gpu/model.rs]
+                    WeightSet.tensor  [src/weights.rs]
+                  Gpu.mark  [src/gpu/mod.rs]  ...
+                  GpuModel.moe_batched  [src/gpu/model.rs]
+                    mlp_name  [src/gpu/model.rs]  ...
+                    GpuModel.shared_expert  [src/gpu/model.rs]
+                      GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                      Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
+                      mlp_name  [src/gpu/model.rs]  ...
+                      GpuModel.swiglu  [src/gpu/model.rs]
+                      Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                    Gpu.mark  [src/gpu/mod.rs]  ...
+                    Gpu.host_fits  [src/gpu/mod.rs]
+                    Gpu.choose_experts_split  [src/gpu/mod.rs]
+                      Gpu.expert_layer  [src/gpu/mod.rs]
+                      box_words  [src/gpu/mod.rs]
+                        box_output  [src/gpu/mod.rs]
+                      HostExperts.start  [src/gpu/host_experts.rs]
+                        vnni_available  [src/cpu/expert_int8.rs]
+                        serve  [src/gpu/host_experts.rs]  (new thread)
+                          host_threads  [src/gpu/host_experts.rs]
+                          flag  [src/gpu/host_experts.rs]
+                            ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                          answer  [src/gpu/host_experts.rs]
+                            pinned_jobs  [src/gpu/host_experts.rs]
+                              read_word  [src/gpu/host_experts.rs]
+                                ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                            read_word  [src/gpu/host_experts.rs]  ...
+                            run_job  [src/gpu/host_experts.rs]
+                              read_word  [src/gpu/host_experts.rs]  ...
+                              expert_forward  [src/cpu/expert_int8.rs]
+                                vnni_available  [src/cpu/expert_int8.rs]
+                                from_fp4  [src/formats.rs]
+                                from_fp8  [src/formats.rs]
+                                dot_row  [src/cpu/expert_int8.rs]
+                                silu  [src/cpu/math.rs]
+                                  sigmoid  [src/cpu/math.rs]
+                                quantize  [src/cpu/expert_int8.rs]
+                                  quantize_value  [src/cpu/expert_int8.rs]
+                              quantize  [src/cpu/expert_int8.rs]  ...
+                            write_word  [src/gpu/host_experts.rs]
+                              ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                            box_output  [src/gpu/mod.rs]
+                      HostExperts.register  [src/gpu/host_experts.rs]  (guess)
+                      layer_number  [src/gpu/mod.rs]
+                        ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
+                      Gpu.pick  [src/gpu/mod.rs]
+                        Gpu.expert_layer  [src/gpu/mod.rs]
+                        round_columns  [src/gpu/mod.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                      Gpu.pinned_view  [src/gpu/mod.rs]
+                      HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
+                      launch_blocks  [src/gpu/mod.rs]
+                    Gpu.choose_experts  [src/gpu/mod.rs]
+                      Gpu.pick  [src/gpu/mod.rs]  ...
+                    tiles_fit  [src/gpu/tiles.rs]
+                    Gpu.multiply_expert_tiles  [src/gpu/tiles.rs]
+                      tiles_fit  [src/gpu/tiles.rs]
+                      round_columns  [src/gpu/mod.rs]
+                      Gpu.gate_up_tiles  [src/gpu/tiles.rs]
+                        Gpu.expert_layer  [src/gpu/mod.rs]
+                        Gpu.pinned_view  [src/gpu/mod.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                      Gpu.down_tiles  [src/gpu/tiles.rs]
+                        Gpu.expert_layer  [src/gpu/mod.rs]
+                        Gpu.pinned_view  [src/gpu/mod.rs]
+                        launch_blocks  [src/gpu/mod.rs]
+                    Gpu.multiply_experts  [src/gpu/mod.rs]
+                      Gpu.expert_layer  [src/gpu/mod.rs]
+                      round_columns  [src/gpu/mod.rs]
+                      Gpu.pinned_view  [src/gpu/mod.rs]
+                      launch_blocks  [src/gpu/mod.rs]
+                    Gpu.merge_host_experts  [src/gpu/mod.rs]
+                      Gpu.pinned_view  [src/gpu/mod.rs]
+                      HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
+                      launch_blocks  [src/gpu/mod.rs]
+                      box_output  [src/gpu/mod.rs]
+                    Gpu.combine_experts  [src/gpu/mod.rs]
+                  GpuModel.read_router  [src/gpu/model.rs]
+                  pick_experts  [src/gpu/mod.rs]
+                    ranks_of  [src/gpu/mod.rs]
+                      rank_in_column  [src/gpu/mod.rs]
+                        Timer.take  [src/gpu/timer.rs]  (guess)
+                    count_picks  [src/gpu/mod.rs]
+                    ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                    flags_below  [src/gpu/mod.rs]
+                  GpuModel.moe_one_by_one  [src/gpu/model.rs]
+                    GpuModel.routed_expert  [src/gpu/model.rs]
+                      GpuModel.expert_multiply  [src/gpu/model.rs]
+                        GpuModel.tensor  [src/gpu/model.rs]  ...
+                        WeightSet.bytes  [src/weights.rs]
+                        Gpu.multiply_bf16_expert  [src/gpu/mod.rs]
+                      mlp_name  [src/gpu/model.rs]  ...
+                      GpuModel.swiglu  [src/gpu/model.rs]
+                    GpuModel.add_scaled  [src/gpu/model.rs]
+                    GpuModel.shared_expert  [src/gpu/model.rs]  ...
+                    GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
+            Gpu.end_capture  [src/gpu/mod.rs]
+              Gpu.take_marks  [src/gpu/mod.rs]
+                Timer.take_plan  [src/gpu/timer.rs]  (guess)
+          GpuModel.capture_tail  [src/gpu/model.rs]
+            Gpu.begin_capture  [src/gpu/mod.rs]  ...
+            GpuModel.upload_ple_rows  [src/gpu/model.rs]
+              GpuModel.upload  [src/gpu/model.rs]
+            GpuModel.run_layers  [src/gpu/model.rs]  ...
+            GpuModel.run_after_layers  [src/gpu/model.rs]
+              GpuModel.run_dflash_fill  [src/gpu/model.rs]
+                GpuModel.fill_context  [src/gpu/model.rs]
+                  GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                  Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                  GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                dflash_layer_name  [src/gpu/model.rs]
+                GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
+                GpuModel.rotary_columns  [src/gpu/model.rs]
+                GpuModel.kv_append_columns  [src/gpu/model.rs]
+                GpuModel.column  [src/gpu/model.rs]  ...
+                GpuModel.rotary_with  [src/gpu/model.rs]  ...
+                GpuModel.kv_append  [src/gpu/model.rs]
+                Gpu.mark  [src/gpu/mod.rs]  ...
+              GpuModel.run_check  [src/gpu/model.rs]
+                GpuModel.copy_back  [src/gpu/model.rs]
+                GpuModel.mix  [src/gpu/model.rs]
+                  GpuModel.read_normed  [src/gpu/model.rs]  ...
+                  GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                  Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                  GpuModel.finish_mix  [src/gpu/model.rs]  ...
+                GpuModel.lm_head  [src/gpu/model.rs]
+                  GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                  Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                Gpu.mark  [src/gpu/mod.rs]  ...
+              GpuModel.gather_hidden  [src/gpu/model.rs]
+                GpuModel.streams_len  [src/gpu/model.rs]
+                GpuModel.column  [src/gpu/model.rs]  ...
+                GpuModel.copy_back  [src/gpu/model.rs]
+                Gpu.view_of  [src/gpu/mod.rs]
+              GpuModel.column  [src/gpu/model.rs]  ...
+              GpuModel.copy_back  [src/gpu/model.rs]
+              GpuModel.run_mtp  [src/gpu/model.rs]
+                GpuModel.upload  [src/gpu/model.rs]
+                GpuModel.fuse  [src/gpu/model.rs]
+                  GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                  GpuModel.streams_len  [src/gpu/model.rs]
+                  GpuModel.column  [src/gpu/model.rs]  ...
+                  GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                  Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                  GpuModel.add  [src/gpu/model.rs]
+                GpuModel.run_layer  [src/gpu/model.rs]  ...
+            Gpu.end_capture  [src/gpu/mod.rs]  ...
+          Gpu.launch_graph  [src/gpu/mod.rs]
+            Gpu.launch  [src/gpu/mod.rs]
+            Gpu.with_timer  [src/gpu/mod.rs]
+            Timer.collect  [src/gpu/timer.rs]  (guess)
+          GpuModel.stage_ple_rows  [src/gpu/model.rs]
+            Gpu.host_time  [src/gpu/mod.rs]  ...
+            GpuModel.stage_rows_at_once  [src/gpu/model.rs]
+              ple_rows_of_round  [src/cpu/ngram.rs]
+                read_hashing  [src/cpu/ngram.rs]
+                  i64_values  [src/cpu/ngram.rs]
+                    WeightSet.bytes  [src/weights.rs]
                   ple_name  [src/cpu/ngram.rs]
-                WeightSet.bytes  [src/weights.rs]
-                Dtype.size  [src/weights.rs]  (guess)
-                bf16_bytes_to_f32  [src/formats.rs]  ...
-                f32_at  [src/cpu/ngram.rs]
+                row_ids  [src/cpu/ngram.rs]
+                  mixed_hash  [src/cpu/ngram.rs]
+                shifted_ids  [src/cpu/ngram.rs]
+                  shifted_token  [src/cpu/ngram.rs]
+                io_pool  [src/cpu/ngram.rs]
+                ngram_row  [src/cpu/ngram.rs]
+                  WeightSet.tensor  [src/weights.rs]
+                  shard_name  [src/cpu/ngram.rs]
+                    ple_name  [src/cpu/ngram.rs]
+                  WeightSet.bytes  [src/weights.rs]
                   Dtype.size  [src/weights.rs]  (guess)
-                from_fp8  [src/formats.rs]
-        GpuModel.capture_round  [src/gpu/model.rs]
+                  bf16_bytes_to_f32  [src/formats.rs]  ...
+                  f32_at  [src/cpu/ngram.rs]
+                    Dtype.size  [src/weights.rs]  (guess)
+                  from_fp8  [src/formats.rs]
+                row_index  [src/cpu/ngram.rs]
+            GpuModel.stage_rows_per_token  [src/gpu/model.rs]
+              ple_embeddings  [src/cpu/ngram.rs]
+                ngram_embeddings  [src/cpu/ngram.rs]
+                  read_hashing  [src/cpu/ngram.rs]  ...
+                  row_ids  [src/cpu/ngram.rs]  ...
+                  shifted_ids  [src/cpu/ngram.rs]  ...
+                  ngram_row  [src/cpu/ngram.rs]  ...
+                  row_index  [src/cpu/ngram.rs]
+        GpuModel.feed_whole  [src/gpu/model.rs]
+          GpuModel.stage_ple_rows  [src/gpu/model.rs]  ...
+          Gpu.host_time  [src/gpu/mod.rs]  ...
+          GpuModel.capture_round  [src/gpu/model.rs]
+            Gpu.begin_capture  [src/gpu/mod.rs]  ...
+            GpuModel.upload_inputs  [src/gpu/model.rs]
+              GpuModel.upload_head  [src/gpu/model.rs]  ...
+              GpuModel.upload_ple_rows  [src/gpu/model.rs]  ...
+            GpuModel.run_round  [src/gpu/model.rs]
+              GpuModel.run_layers  [src/gpu/model.rs]  ...
+              GpuModel.run_after_layers  [src/gpu/model.rs]  ...
+            Gpu.end_capture  [src/gpu/mod.rs]  ...
+          Gpu.launch_graph  [src/gpu/mod.rs]  ...
+          GpuModel.upload_inputs  [src/gpu/model.rs]  ...
+          GpuModel.run_round  [src/gpu/model.rs]  ...
+        GpuModel.finish_round  [src/gpu/model.rs]
+          Gpu.check_host_experts  [src/gpu/mod.rs]
+            HostExperts.check  [src/gpu/host_experts.rs]  (guess)
+          Steps.swaps_on  [src/gpu/model.rs]
+          Gpu.swap_round  [src/gpu/swaps.rs]
+            land  [src/gpu/swaps.rs]
+            Gpu.read_counts  [src/gpu/mod.rs]
+              Timer.collect  [src/gpu/timer.rs]  (guess)
+              Gpu.count_tables  [src/gpu/mod.rs]
+                layer_number  [src/gpu/mod.rs]  ...
+            Swaps.take_picks  [src/gpu/swaps.rs]
+            Usage.add_round  [src/gpu/swaps.rs]
+            Gpu.start_swaps  [src/gpu/swaps.rs]
+              Usage.choose  [src/gpu/swaps.rs]
+                layer_swaps  [src/gpu/swaps.rs]
+                  Timer.take  [src/gpu/timer.rs]  (guess)
+                Timer.take  [src/gpu/timer.rs]  (guess)
+              Gpu.start_move  [src/gpu/swaps.rs]
+                Gpu.expert_layer  [src/gpu/mod.rs]
+                slot_of  [src/gpu/swaps.rs]
+                copy_out_of_vram  [src/gpu/swaps.rs]
+                  ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                copy_into_vram  [src/gpu/swaps.rs]
+                  ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+            Gpu.write_homes  [src/gpu/swaps.rs]
+              Gpu.expert_layer  [src/gpu/mod.rs]
+      GpuModel.new_round  [src/gpu/model.rs]
+        GpuModel.streams_len  [src/gpu/model.rs]
+        GpuModel.tensor  [src/gpu/model.rs]  ...
+        GpuModel.ple_scratch  [src/gpu/model.rs]
+          GpuModel.tensor  [src/gpu/model.rs]  ...
+          ple_name  [src/cpu/ngram.rs]
+          GpuModel.streams_len  [src/gpu/model.rs]
+          GpuModel.zeroed  [src/gpu/model.rs]
+          GpuModel.ple_history_len  [src/gpu/model.rs]
+        GpuModel.new_fuse  [src/gpu/model.rs]
+          GpuModel.streams_len  [src/gpu/model.rs]
+          GpuModel.zeroed  [src/gpu/model.rs]
+          Gpu.quantized  [src/gpu/dense.rs]
+            quantized_words  [src/gpu/dense.rs]
+        GpuModel.new_check  [src/gpu/model.rs]
+          GpuModel.zeroed  [src/gpu/model.rs]
+          GpuModel.streams_len  [src/gpu/model.rs]
+        GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]  ...
+        GpuModel.delta_scratch  [src/gpu/model.rs]
+          GpuModel.delta_channels  [src/gpu/model.rs]
+          GpuModel.zeroed  [src/gpu/model.rs]
+          Gpu.quantized  [src/gpu/dense.rs]  ...
+        GpuModel.attention_scratch  [src/gpu/model.rs]
+          query_width  [src/gpu/model.rs]
+          key_value_width  [src/gpu/model.rs]
+          GpuModel.zeroed  [src/gpu/model.rs]
+          Gpu.quantized  [src/gpu/dense.rs]  ...
+        GpuModel.moe_scratch  [src/gpu/model.rs]
+          GpuModel.experts_count  [src/gpu/model.rs]
+            GpuModel.tensor  [src/gpu/model.rs]  ...
+            mlp_name  [src/gpu/model.rs]  ...
+          GpuModel.tensor  [src/gpu/model.rs]  ...
+          mlp_name  [src/gpu/model.rs]  ...
+          GpuModel.zeroed  [src/gpu/model.rs]
+          Gpu.quantized  [src/gpu/dense.rs]  ...
+        GpuModel.new_dflash_round  [src/gpu/model.rs]
+          dflash_key_value_width  [src/gpu/model.rs]
+          GpuModel.zeroed  [src/gpu/model.rs]
+          Gpu.quantized  [src/gpu/dense.rs]  ...
+
+GpuModel.check_eager  [src/gpu/model.rs]
+  GpuModel.check_with  [src/gpu/model.rs]
+    check_round_limit  [src/gpu/model.rs]
+    GpuModel.settle  [src/gpu/model.rs]
+      GpuModel.commit_delta  [src/gpu/model.rs]
+        GpuModel.delta_channels  [src/gpu/model.rs]
+        launch_blocks  [src/gpu/mod.rs]
+        Gpu.timer_on  [src/gpu/mod.rs]
+    GpuModel.new_round  [src/gpu/model.rs]
+      GpuModel.streams_len  [src/gpu/model.rs]
+      GpuModel.tensor  [src/gpu/model.rs]
+        WeightSet.tensor  [src/weights.rs]
+      GpuModel.ple_scratch  [src/gpu/model.rs]
+        GpuModel.tensor  [src/gpu/model.rs]  ...
+        ple_name  [src/cpu/ngram.rs]
+        GpuModel.streams_len  [src/gpu/model.rs]
+        GpuModel.zeroed  [src/gpu/model.rs]
+        GpuModel.ple_history_len  [src/gpu/model.rs]
+      GpuModel.new_fuse  [src/gpu/model.rs]
+        GpuModel.streams_len  [src/gpu/model.rs]
+        GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]
+          quantized_words  [src/gpu/dense.rs]
+      GpuModel.new_check  [src/gpu/model.rs]
+        GpuModel.zeroed  [src/gpu/model.rs]
+        GpuModel.streams_len  [src/gpu/model.rs]
+      GpuModel.zeroed  [src/gpu/model.rs]
+      Gpu.quantized  [src/gpu/dense.rs]  ...
+      GpuModel.delta_scratch  [src/gpu/model.rs]
+        GpuModel.delta_channels  [src/gpu/model.rs]
+        GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]  ...
+      GpuModel.attention_scratch  [src/gpu/model.rs]
+        query_width  [src/gpu/model.rs]
+        key_value_width  [src/gpu/model.rs]
+        GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]  ...
+      GpuModel.moe_scratch  [src/gpu/model.rs]
+        GpuModel.experts_count  [src/gpu/model.rs]
+          GpuModel.tensor  [src/gpu/model.rs]  ...
+          mlp_name  [src/gpu/model.rs]
+            layer_prefix  [src/gpu/model.rs]
+        GpuModel.tensor  [src/gpu/model.rs]  ...
+        mlp_name  [src/gpu/model.rs]  ...
+        GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]  ...
+      GpuModel.new_dflash_round  [src/gpu/model.rs]
+        dflash_key_value_width  [src/gpu/model.rs]
+        GpuModel.zeroed  [src/gpu/model.rs]
+        Gpu.quantized  [src/gpu/dense.rs]  ...
+    GpuModel.ensure_saved  [src/gpu/model.rs]
+      GpuModel.zeroed  [src/gpu/model.rs]
+    GpuModel.feed_lane  [src/gpu/model.rs]
+      Gpu.host_time  [src/gpu/mod.rs]
+        Gpu.timer_on  [src/gpu/mod.rs]
+        Gpu.with_timer  [src/gpu/mod.rs]
+        Timer.add_host  [src/gpu/timer.rs]  (guess)
+      GpuModel.stage_head  [src/gpu/model.rs]
+        GpuModel.streams_len  [src/gpu/model.rs]
+        embedding_streams  [src/cpu/model.rs]
+          bf16_weight  [src/cpu/math.rs]
+            WeightSet.tensor  [src/weights.rs]
+            Dtype.name  [src/weights.rs]
+            WeightSet.bytes  [src/weights.rs]
+          bf16_bytes_to_f32  [src/formats.rs]
+            from_bf16  [src/formats.rs]
+      GpuModel.feed_overlapped  [src/gpu/model.rs]
+        Gpu.host_time  [src/gpu/mod.rs]  ...
+        GpuModel.capture_head  [src/gpu/model.rs]
           Gpu.begin_capture  [src/gpu/mod.rs]
             Timer.clear_plan  [src/gpu/timer.rs]
             Gpu.with_timer  [src/gpu/mod.rs]
@@ -3622,16 +4024,24 @@ GpuModel.feed_round_eager  [src/gpu/model.rs]
               Gpu.is_capturing  [src/gpu/mod.rs]
               Gpu.with_timer  [src/gpu/mod.rs]
               Timer.mark  [src/gpu/timer.rs]  (guess)
-          GpuModel.upload_inputs  [src/gpu/model.rs]
+          GpuModel.upload_head  [src/gpu/model.rs]
             GpuModel.upload  [src/gpu/model.rs]
             GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
               GpuModel.upload  [src/gpu/model.rs]
-          GpuModel.run_round  [src/gpu/model.rs]
+          GpuModel.run_layers  [src/gpu/model.rs]
             GpuModel.run_layer  [src/gpu/model.rs]
+              GpuModel.next_read_norm  [src/gpu/model.rs]
+                layer_prefix  [src/gpu/model.rs]
               GpuModel.ple  [src/gpu/model.rs]
                 GpuModel.ple_gated  [src/gpu/model.rs]
                   Gpu.multiply  [src/gpu/mod.rs]
                     Gpu.matrix  [src/gpu/mod.rs]
+                    Gpu.count_reads  [src/gpu/mod.rs]
+                      Gpu.timer_on  [src/gpu/mod.rs]
+                      Gpu.is_capturing  [src/gpu/mod.rs]
+                      Gpu.with_timer  [src/gpu/mod.rs]
+                      Timer.count_reads  [src/gpu/timer.rs]  (guess)
+                    matrix_bytes  [src/gpu/mod.rs]
                     checked_columns  [src/gpu/mod.rs]
                     Gpu.launch_bf16  [src/gpu/mod.rs]
                       launch_blocks  [src/gpu/mod.rs]
@@ -3656,10 +4066,40 @@ GpuModel.feed_round_eager  [src/gpu/model.rs]
               Gpu.mark  [src/gpu/mod.rs]  ...
               GpuModel.hyper_mix  [src/gpu/model.rs]
                 layer_prefix  [src/gpu/model.rs]
-                GpuModel.mix  [src/gpu/model.rs]
+                GpuModel.read_normed  [src/gpu/model.rs]
                   GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                GpuModel.quantized_input  [src/gpu/model.rs]
+                  Gpu.quantize  [src/gpu/dense.rs]
+                    checked_quantized  [src/gpu/dense.rs]
+                      quantized_words  [src/gpu/dense.rs]
+                    launch_blocks  [src/gpu/mod.rs]
+                Gpu.is_dense  [src/gpu/dense.rs]
+                  is_dense_matrix  [src/gpu/dense.rs]
+                  Gpu.matrix  [src/gpu/mod.rs]
+                Gpu.multiply_dense_pair  [src/gpu/dense.rs]
+                  Gpu.matrix  [src/gpu/mod.rs]
+                  checked_dense  [src/gpu/dense.rs]
+                    is_dense_matrix  [src/gpu/dense.rs]
+                  checked_columns  [src/gpu/mod.rs]
+                  checked_quantized  [src/gpu/dense.rs]  ...
+                  Gpu.count_reads  [src/gpu/mod.rs]  ...
+                  matrix_bytes  [src/gpu/mod.rs]
+                  int8_parts  [src/gpu/dense.rs]
+                  launch_blocks  [src/gpu/mod.rs]
+                Gpu.multiply_pair  [src/gpu/mod.rs]
+                  Gpu.matrix  [src/gpu/mod.rs]
+                  pairs_in_one_launch  [src/gpu/mod.rs]
+                    is_block_int8  [src/gpu/mod.rs]
+                      int8_kernel_for  [src/gpu/mod.rs]
                   Gpu.multiply  [src/gpu/mod.rs]  ...
+                  Gpu.count_reads  [src/gpu/mod.rs]  ...
+                  matrix_bytes  [src/gpu/mod.rs]
+                  checked_columns  [src/gpu/mod.rs]
+                  Gpu.launch_int8_pair  [src/gpu/mod.rs]
+                    launch_blocks  [src/gpu/mod.rs]
                 Gpu.multiply  [src/gpu/mod.rs]  ...
+                GpuModel.finish_mix  [src/gpu/model.rs]
+                  Gpu.multiply  [src/gpu/mod.rs]  ...
               GpuModel.save_tap  [src/gpu/model.rs]
                 GpuModel.column  [src/gpu/model.rs]  ...
                 Gpu.view_of  [src/gpu/mod.rs]
@@ -3667,31 +4107,76 @@ GpuModel.feed_round_eager  [src/gpu/model.rs]
                 Gpu.mark  [src/gpu/mod.rs]  ...
               GpuModel.block_output  [src/gpu/model.rs]
                 GpuModel.layer_kind  [src/gpu/model.rs]
-                GpuModel.delta_net  [src/gpu/model.rs]
-                  Gpu.multiply  [src/gpu/mod.rs]  ...
+                GpuModel.delta_net_pooled  [src/gpu/model.rs]
+                  GpuModel.delta_logs  [src/gpu/model.rs]
+                    GpuModel.delta_channels  [src/gpu/model.rs]
+                    GpuModel.delta_heads_len  [src/gpu/model.rs]
+                    Gpu.view_of  [src/gpu/mod.rs]
+                  GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                  Gpu.multiply_read  [src/gpu/dense.rs]
+                    Gpu.is_dense  [src/gpu/dense.rs]  ...
+                    Gpu.multiply_dense  [src/gpu/dense.rs]
+                      Gpu.matrix  [src/gpu/mod.rs]
+                      checked_dense  [src/gpu/dense.rs]  ...
+                      checked_columns  [src/gpu/mod.rs]
+                      checked_quantized  [src/gpu/dense.rs]  ...
+                      Gpu.count_reads  [src/gpu/mod.rs]  ...
+                      matrix_bytes  [src/gpu/mod.rs]
+                      int8_parts  [src/gpu/dense.rs]
+                      launch_blocks  [src/gpu/mod.rs]
+                    Gpu.multiply  [src/gpu/mod.rs]  ...
                   delta_name  [src/gpu/model.rs]
                     layer_prefix  [src/gpu/model.rs]
+                  Gpu.mark  [src/gpu/mod.rs]  ...
+                  GpuModel.delta_conv_pooled  [src/gpu/model.rs]
+                    delta_name  [src/gpu/model.rs]  ...
+                    GpuModel.delta_channels  [src/gpu/model.rs]
+                    Gpu.mark  [src/gpu/mod.rs]  ...
+                  Gpu.view_of  [src/gpu/mod.rs]
+                  Gpu.multiply_read_pair  [src/gpu/dense.rs]
+                    Gpu.is_dense  [src/gpu/dense.rs]  ...
+                    Gpu.multiply_dense_pair  [src/gpu/dense.rs]  ...
+                    Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                  GpuModel.delta_step_pooled  [src/gpu/model.rs]
+                    Gpu.count_reads  [src/gpu/mod.rs]  ...
+                    launch_blocks  [src/gpu/mod.rs]
+                    Gpu.mark  [src/gpu/mod.rs]  ...
+                  GpuModel.delta_gated_norm  [src/gpu/model.rs]
+                    delta_name  [src/gpu/model.rs]  ...
+                GpuModel.delta_net  [src/gpu/model.rs]
+                  GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                  Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                  delta_name  [src/gpu/model.rs]  ...
                   Gpu.mark  [src/gpu/mod.rs]  ...
                   GpuModel.delta_conv  [src/gpu/model.rs]
                     delta_name  [src/gpu/model.rs]  ...
                     GpuModel.column  [src/gpu/model.rs]  ...
                     GpuModel.copy_back  [src/gpu/model.rs]
                     Gpu.mark  [src/gpu/mod.rs]  ...
+                  Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
                   GpuModel.delta_step  [src/gpu/model.rs]
                     delta_name  [src/gpu/model.rs]  ...
+                    Gpu.count_reads  [src/gpu/mod.rs]  ...
                     GpuModel.column  [src/gpu/model.rs]  ...
                     launch_blocks  [src/gpu/mod.rs]
                     Gpu.mark  [src/gpu/mod.rs]  ...
                     GpuModel.copy_back  [src/gpu/model.rs]
-                  GpuModel.delta_gated_norm  [src/gpu/model.rs]
-                    delta_name  [src/gpu/model.rs]  ...
+                  GpuModel.delta_gated_norm  [src/gpu/model.rs]  ...
                 GpuModel.attention  [src/gpu/model.rs]
-                  Gpu.multiply  [src/gpu/mod.rs]  ...
+                  GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                  Gpu.multiply_read  [src/gpu/dense.rs]  ...
                   attention_name  [src/gpu/model.rs]
                     layer_prefix  [src/gpu/model.rs]
                   GpuModel.split_query_gate  [src/gpu/model.rs]
                   GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                  Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
                   Gpu.mark  [src/gpu/mod.rs]  ...
+                  GpuModel.attention_columns  [src/gpu/model.rs]
+                    GpuModel.rotary_columns  [src/gpu/model.rs]
+                    GpuModel.kv_append_columns  [src/gpu/model.rs]
+                    GpuModel.attend_columns  [src/gpu/model.rs]
+                      launch_blocks  [src/gpu/mod.rs]
+                      key_value_width  [src/gpu/model.rs]
                   GpuModel.attention_column  [src/gpu/model.rs]
                     GpuModel.column  [src/gpu/model.rs]  ...
                     GpuModel.rotary  [src/gpu/model.rs]
@@ -3704,30 +4189,90 @@ GpuModel.feed_round_eager  [src/gpu/model.rs]
                         launch_blocks  [src/gpu/mod.rs]
                       key_value_width  [src/gpu/model.rs]
                   GpuModel.mul_sigmoid  [src/gpu/model.rs]
+              layer_prefix  [src/gpu/model.rs]
+              GpuModel.inject_norm  [src/gpu/model.rs]
+                launch_blocks  [src/gpu/mod.rs]
               GpuModel.inject  [src/gpu/model.rs]
               GpuModel.moe  [src/gpu/model.rs]
-                Gpu.multiply  [src/gpu/mod.rs]  ...
-                mlp_name  [src/gpu/model.rs]
-                  layer_prefix  [src/gpu/model.rs]
-                GpuModel.tensor  [src/gpu/model.rs]
-                  WeightSet.tensor  [src/weights.rs]
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                mlp_name  [src/gpu/model.rs]  ...
+                GpuModel.tensor  [src/gpu/model.rs]  ...
                 Gpu.mark  [src/gpu/mod.rs]  ...
                 GpuModel.moe_batched  [src/gpu/model.rs]
                   mlp_name  [src/gpu/model.rs]  ...
                   GpuModel.shared_expert  [src/gpu/model.rs]
-                    Gpu.multiply  [src/gpu/mod.rs]  ...
+                    GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                    Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
                     mlp_name  [src/gpu/model.rs]  ...
                     GpuModel.swiglu  [src/gpu/model.rs]
+                    Gpu.multiply_read  [src/gpu/dense.rs]  ...
                   Gpu.mark  [src/gpu/mod.rs]  ...
-                  Gpu.choose_experts  [src/gpu/mod.rs]
+                  Gpu.host_fits  [src/gpu/mod.rs]
+                  Gpu.choose_experts_split  [src/gpu/mod.rs]
                     Gpu.expert_layer  [src/gpu/mod.rs]
-                    round_columns  [src/gpu/mod.rs]
+                    box_words  [src/gpu/mod.rs]
+                      box_output  [src/gpu/mod.rs]
+                    HostExperts.start  [src/gpu/host_experts.rs]
+                      vnni_available  [src/cpu/expert_int8.rs]
+                      serve  [src/gpu/host_experts.rs]  (new thread)
+                        host_threads  [src/gpu/host_experts.rs]
+                        flag  [src/gpu/host_experts.rs]
+                          ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                        answer  [src/gpu/host_experts.rs]
+                          pinned_jobs  [src/gpu/host_experts.rs]
+                            read_word  [src/gpu/host_experts.rs]
+                              ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                          read_word  [src/gpu/host_experts.rs]  ...
+                          run_job  [src/gpu/host_experts.rs]
+                            read_word  [src/gpu/host_experts.rs]  ...
+                            expert_forward  [src/cpu/expert_int8.rs]
+                              vnni_available  [src/cpu/expert_int8.rs]
+                              from_fp4  [src/formats.rs]
+                              from_fp8  [src/formats.rs]
+                              dot_row  [src/cpu/expert_int8.rs]
+                              silu  [src/cpu/math.rs]
+                                sigmoid  [src/cpu/math.rs]
+                              quantize  [src/cpu/expert_int8.rs]
+                                quantize_value  [src/cpu/expert_int8.rs]
+                            quantize  [src/cpu/expert_int8.rs]  ...
+                          write_word  [src/gpu/host_experts.rs]
+                            ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                          box_output  [src/gpu/mod.rs]
+                    HostExperts.register  [src/gpu/host_experts.rs]  (guess)
+                    layer_number  [src/gpu/mod.rs]
+                      ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
+                    Gpu.pick  [src/gpu/mod.rs]
+                      Gpu.expert_layer  [src/gpu/mod.rs]
+                      round_columns  [src/gpu/mod.rs]
+                      launch_blocks  [src/gpu/mod.rs]
+                    Gpu.pinned_view  [src/gpu/mod.rs]
+                    HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
                     launch_blocks  [src/gpu/mod.rs]
+                  Gpu.choose_experts  [src/gpu/mod.rs]
+                    Gpu.pick  [src/gpu/mod.rs]  ...
+                  tiles_fit  [src/gpu/tiles.rs]
+                  Gpu.multiply_expert_tiles  [src/gpu/tiles.rs]
+                    tiles_fit  [src/gpu/tiles.rs]
+                    round_columns  [src/gpu/mod.rs]
+                    Gpu.gate_up_tiles  [src/gpu/tiles.rs]
+                      Gpu.expert_layer  [src/gpu/mod.rs]
+                      Gpu.pinned_view  [src/gpu/mod.rs]
+                      launch_blocks  [src/gpu/mod.rs]
+                    Gpu.down_tiles  [src/gpu/tiles.rs]
+                      Gpu.expert_layer  [src/gpu/mod.rs]
+                      Gpu.pinned_view  [src/gpu/mod.rs]
+                      launch_blocks  [src/gpu/mod.rs]
                   Gpu.multiply_experts  [src/gpu/mod.rs]
                     Gpu.expert_layer  [src/gpu/mod.rs]
                     round_columns  [src/gpu/mod.rs]
                     Gpu.pinned_view  [src/gpu/mod.rs]
                     launch_blocks  [src/gpu/mod.rs]
+                  Gpu.merge_host_experts  [src/gpu/mod.rs]
+                    Gpu.pinned_view  [src/gpu/mod.rs]
+                    HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
+                    launch_blocks  [src/gpu/mod.rs]
+                    box_output  [src/gpu/mod.rs]
                   Gpu.combine_experts  [src/gpu/mod.rs]
                 GpuModel.read_router  [src/gpu/model.rs]
                 pick_experts  [src/gpu/mod.rs]
@@ -3748,21 +4293,40 @@ GpuModel.feed_round_eager  [src/gpu/model.rs]
                   GpuModel.add_scaled  [src/gpu/model.rs]
                   GpuModel.shared_expert  [src/gpu/model.rs]  ...
                   GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
+          Gpu.end_capture  [src/gpu/mod.rs]
+            Gpu.take_marks  [src/gpu/mod.rs]
+              Timer.take_plan  [src/gpu/timer.rs]  (guess)
+        GpuModel.capture_tail  [src/gpu/model.rs]
+          Gpu.begin_capture  [src/gpu/mod.rs]  ...
+          GpuModel.upload_ple_rows  [src/gpu/model.rs]
+            GpuModel.upload  [src/gpu/model.rs]
+          GpuModel.run_layers  [src/gpu/model.rs]  ...
+          GpuModel.run_after_layers  [src/gpu/model.rs]
             GpuModel.run_dflash_fill  [src/gpu/model.rs]
               GpuModel.fill_context  [src/gpu/model.rs]
-                Gpu.multiply  [src/gpu/mod.rs]  ...
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
                 GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-              Gpu.multiply  [src/gpu/mod.rs]  ...
+              GpuModel.quantized_input  [src/gpu/model.rs]  ...
+              Gpu.multiply_read  [src/gpu/dense.rs]  ...
               dflash_layer_name  [src/gpu/model.rs]
               GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
+              GpuModel.rotary_columns  [src/gpu/model.rs]
+              GpuModel.kv_append_columns  [src/gpu/model.rs]
               GpuModel.column  [src/gpu/model.rs]  ...
               GpuModel.rotary_with  [src/gpu/model.rs]  ...
               GpuModel.kv_append  [src/gpu/model.rs]
               Gpu.mark  [src/gpu/mod.rs]  ...
             GpuModel.run_check  [src/gpu/model.rs]
               GpuModel.copy_back  [src/gpu/model.rs]
-              GpuModel.mix  [src/gpu/model.rs]  ...
-              Gpu.multiply  [src/gpu/mod.rs]  ...
+              GpuModel.mix  [src/gpu/model.rs]
+                GpuModel.read_normed  [src/gpu/model.rs]  ...
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                GpuModel.finish_mix  [src/gpu/model.rs]  ...
+              GpuModel.lm_head  [src/gpu/model.rs]
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
               Gpu.mark  [src/gpu/mod.rs]  ...
             GpuModel.gather_hidden  [src/gpu/model.rs]
               GpuModel.streams_len  [src/gpu/model.rs]
@@ -3777,301 +4341,88 @@ GpuModel.feed_round_eager  [src/gpu/model.rs]
                 GpuModel.rms_norm  [src/gpu/model.rs]  ...
                 GpuModel.streams_len  [src/gpu/model.rs]
                 GpuModel.column  [src/gpu/model.rs]  ...
-                Gpu.multiply  [src/gpu/mod.rs]  ...
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
                 GpuModel.add  [src/gpu/model.rs]
               GpuModel.run_layer  [src/gpu/model.rs]  ...
-          Gpu.end_capture  [src/gpu/mod.rs]
-            Gpu.take_marks  [src/gpu/mod.rs]
-              Timer.take_plan  [src/gpu/timer.rs]  (guess)
+          Gpu.end_capture  [src/gpu/mod.rs]  ...
         Gpu.launch_graph  [src/gpu/mod.rs]
           Gpu.launch  [src/gpu/mod.rs]
           Gpu.with_timer  [src/gpu/mod.rs]
           Timer.collect  [src/gpu/timer.rs]  (guess)
+        GpuModel.stage_ple_rows  [src/gpu/model.rs]
+          Gpu.host_time  [src/gpu/mod.rs]  ...
+          GpuModel.stage_rows_at_once  [src/gpu/model.rs]
+            ple_rows_of_round  [src/cpu/ngram.rs]
+              read_hashing  [src/cpu/ngram.rs]
+                i64_values  [src/cpu/ngram.rs]
+                  WeightSet.bytes  [src/weights.rs]
+                ple_name  [src/cpu/ngram.rs]
+              row_ids  [src/cpu/ngram.rs]
+                mixed_hash  [src/cpu/ngram.rs]
+              shifted_ids  [src/cpu/ngram.rs]
+                shifted_token  [src/cpu/ngram.rs]
+              io_pool  [src/cpu/ngram.rs]
+              ngram_row  [src/cpu/ngram.rs]
+                WeightSet.tensor  [src/weights.rs]
+                shard_name  [src/cpu/ngram.rs]
+                  ple_name  [src/cpu/ngram.rs]
+                WeightSet.bytes  [src/weights.rs]
+                Dtype.size  [src/weights.rs]  (guess)
+                bf16_bytes_to_f32  [src/formats.rs]  ...
+                f32_at  [src/cpu/ngram.rs]
+                  Dtype.size  [src/weights.rs]  (guess)
+                from_fp8  [src/formats.rs]
+              row_index  [src/cpu/ngram.rs]
+          GpuModel.stage_rows_per_token  [src/gpu/model.rs]
+            ple_embeddings  [src/cpu/ngram.rs]
+              ngram_embeddings  [src/cpu/ngram.rs]
+                read_hashing  [src/cpu/ngram.rs]  ...
+                row_ids  [src/cpu/ngram.rs]  ...
+                shifted_ids  [src/cpu/ngram.rs]  ...
+                ngram_row  [src/cpu/ngram.rs]  ...
+                row_index  [src/cpu/ngram.rs]
+      GpuModel.feed_whole  [src/gpu/model.rs]
+        GpuModel.stage_ple_rows  [src/gpu/model.rs]  ...
+        Gpu.host_time  [src/gpu/mod.rs]  ...
+        GpuModel.capture_round  [src/gpu/model.rs]
+          Gpu.begin_capture  [src/gpu/mod.rs]  ...
+          GpuModel.upload_inputs  [src/gpu/model.rs]
+            GpuModel.upload_head  [src/gpu/model.rs]  ...
+            GpuModel.upload_ple_rows  [src/gpu/model.rs]  ...
+          GpuModel.run_round  [src/gpu/model.rs]
+            GpuModel.run_layers  [src/gpu/model.rs]  ...
+            GpuModel.run_after_layers  [src/gpu/model.rs]  ...
+          Gpu.end_capture  [src/gpu/mod.rs]  ...
+        Gpu.launch_graph  [src/gpu/mod.rs]  ...
         GpuModel.upload_inputs  [src/gpu/model.rs]  ...
         GpuModel.run_round  [src/gpu/model.rs]  ...
-        GpuModel.finish_round  [src/gpu/model.rs]
-      GpuModel.new_round  [src/gpu/model.rs]
-        GpuModel.streams_len  [src/gpu/model.rs]
-        GpuModel.tensor  [src/gpu/model.rs]  ...
-        GpuModel.ple_scratch  [src/gpu/model.rs]
-          GpuModel.tensor  [src/gpu/model.rs]  ...
-          ple_name  [src/cpu/ngram.rs]
-          GpuModel.streams_len  [src/gpu/model.rs]
-          GpuModel.zeroed  [src/gpu/model.rs]
-          GpuModel.ple_history_len  [src/gpu/model.rs]
-        GpuModel.new_fuse  [src/gpu/model.rs]
-          GpuModel.streams_len  [src/gpu/model.rs]
-          GpuModel.zeroed  [src/gpu/model.rs]
-        GpuModel.new_check  [src/gpu/model.rs]
-          GpuModel.zeroed  [src/gpu/model.rs]
-          GpuModel.streams_len  [src/gpu/model.rs]
-        GpuModel.zeroed  [src/gpu/model.rs]
-        GpuModel.delta_scratch  [src/gpu/model.rs]
-          GpuModel.delta_channels  [src/gpu/model.rs]
-          GpuModel.zeroed  [src/gpu/model.rs]
-        GpuModel.attention_scratch  [src/gpu/model.rs]
-          query_width  [src/gpu/model.rs]
-          key_value_width  [src/gpu/model.rs]
-          GpuModel.zeroed  [src/gpu/model.rs]
-        GpuModel.moe_scratch  [src/gpu/model.rs]
-          GpuModel.experts_count  [src/gpu/model.rs]
-            GpuModel.tensor  [src/gpu/model.rs]  ...
-            mlp_name  [src/gpu/model.rs]  ...
-          GpuModel.tensor  [src/gpu/model.rs]  ...
-          mlp_name  [src/gpu/model.rs]  ...
-          GpuModel.zeroed  [src/gpu/model.rs]
-        GpuModel.new_dflash_round  [src/gpu/model.rs]
-          dflash_key_value_width  [src/gpu/model.rs]
-          GpuModel.zeroed  [src/gpu/model.rs]
-
-GpuModel.check_eager  [src/gpu/model.rs]
-  GpuModel.check_with  [src/gpu/model.rs]
-    check_round_limit  [src/gpu/model.rs]
-    GpuModel.new_round  [src/gpu/model.rs]
-      GpuModel.streams_len  [src/gpu/model.rs]
-      GpuModel.tensor  [src/gpu/model.rs]
-        WeightSet.tensor  [src/weights.rs]
-      GpuModel.ple_scratch  [src/gpu/model.rs]
-        GpuModel.tensor  [src/gpu/model.rs]  ...
-        ple_name  [src/cpu/ngram.rs]
-        GpuModel.streams_len  [src/gpu/model.rs]
-        GpuModel.zeroed  [src/gpu/model.rs]
-        GpuModel.ple_history_len  [src/gpu/model.rs]
-      GpuModel.new_fuse  [src/gpu/model.rs]
-        GpuModel.streams_len  [src/gpu/model.rs]
-        GpuModel.zeroed  [src/gpu/model.rs]
-      GpuModel.new_check  [src/gpu/model.rs]
-        GpuModel.zeroed  [src/gpu/model.rs]
-        GpuModel.streams_len  [src/gpu/model.rs]
-      GpuModel.zeroed  [src/gpu/model.rs]
-      GpuModel.delta_scratch  [src/gpu/model.rs]
-        GpuModel.delta_channels  [src/gpu/model.rs]
-        GpuModel.zeroed  [src/gpu/model.rs]
-      GpuModel.attention_scratch  [src/gpu/model.rs]
-        query_width  [src/gpu/model.rs]
-        key_value_width  [src/gpu/model.rs]
-        GpuModel.zeroed  [src/gpu/model.rs]
-      GpuModel.moe_scratch  [src/gpu/model.rs]
-        GpuModel.experts_count  [src/gpu/model.rs]
-          GpuModel.tensor  [src/gpu/model.rs]  ...
-          mlp_name  [src/gpu/model.rs]
-            layer_prefix  [src/gpu/model.rs]
-        GpuModel.tensor  [src/gpu/model.rs]  ...
-        mlp_name  [src/gpu/model.rs]  ...
-        GpuModel.zeroed  [src/gpu/model.rs]
-      GpuModel.new_dflash_round  [src/gpu/model.rs]
-        dflash_key_value_width  [src/gpu/model.rs]
-        GpuModel.zeroed  [src/gpu/model.rs]
-    GpuModel.ensure_saved  [src/gpu/model.rs]
-      GpuModel.zeroed  [src/gpu/model.rs]
-    GpuModel.feed_lane  [src/gpu/model.rs]
-      Gpu.host_time  [src/gpu/mod.rs]
-        Gpu.timer_on  [src/gpu/mod.rs]
-        Gpu.with_timer  [src/gpu/mod.rs]
-        Timer.add_host  [src/gpu/timer.rs]  (guess)
-      GpuModel.stage_round  [src/gpu/model.rs]
-        GpuModel.streams_len  [src/gpu/model.rs]
-        embedding_streams  [src/cpu/model.rs]
-          bf16_weight  [src/cpu/math.rs]
-            WeightSet.tensor  [src/weights.rs]
-            Dtype.name  [src/weights.rs]
-            WeightSet.bytes  [src/weights.rs]
-          bf16_bytes_to_f32  [src/formats.rs]
-            from_bf16  [src/formats.rs]
-        ple_embeddings  [src/cpu/ngram.rs]
-          ngram_embeddings  [src/cpu/ngram.rs]
-            shifted_token  [src/cpu/ngram.rs]
-            read_hashing  [src/cpu/ngram.rs]
-              i64_values  [src/cpu/ngram.rs]
-                WeightSet.bytes  [src/weights.rs]
-              ple_name  [src/cpu/ngram.rs]
-            row_ids  [src/cpu/ngram.rs]
-              mixed_hash  [src/cpu/ngram.rs]
-            ngram_row  [src/cpu/ngram.rs]
-              WeightSet.tensor  [src/weights.rs]
-              shard_name  [src/cpu/ngram.rs]
-                ple_name  [src/cpu/ngram.rs]
-              WeightSet.bytes  [src/weights.rs]
-              Dtype.size  [src/weights.rs]  (guess)
-              bf16_bytes_to_f32  [src/formats.rs]  ...
-              f32_at  [src/cpu/ngram.rs]
-                Dtype.size  [src/weights.rs]  (guess)
-              from_fp8  [src/formats.rs]
-      GpuModel.capture_round  [src/gpu/model.rs]
-        Gpu.begin_capture  [src/gpu/mod.rs]
-          Timer.clear_plan  [src/gpu/timer.rs]
-          Gpu.with_timer  [src/gpu/mod.rs]
-          Gpu.mark  [src/gpu/mod.rs]
-            Gpu.timer_on  [src/gpu/mod.rs]
-            Gpu.is_capturing  [src/gpu/mod.rs]
-            Gpu.with_timer  [src/gpu/mod.rs]
-            Timer.mark  [src/gpu/timer.rs]  (guess)
-        GpuModel.upload_inputs  [src/gpu/model.rs]
-          GpuModel.upload  [src/gpu/model.rs]
-          GpuModel.upload_fuse_embedding  [src/gpu/model.rs]
-            GpuModel.upload  [src/gpu/model.rs]
-        GpuModel.run_round  [src/gpu/model.rs]
-          GpuModel.run_layer  [src/gpu/model.rs]
-            GpuModel.ple  [src/gpu/model.rs]
-              GpuModel.ple_gated  [src/gpu/model.rs]
-                Gpu.multiply  [src/gpu/mod.rs]
-                  Gpu.matrix  [src/gpu/mod.rs]
-                  checked_columns  [src/gpu/mod.rs]
-                  Gpu.launch_bf16  [src/gpu/mod.rs]
-                    launch_blocks  [src/gpu/mod.rs]
-                  bf16_kernel_for  [src/gpu/mod.rs]
-                  Gpu.launch_int8  [src/gpu/mod.rs]
-                    launch_blocks  [src/gpu/mod.rs]
-                  int8_kernel_for  [src/gpu/mod.rs]
-                  Gpu.launch_int8_matmul  [src/gpu/mod.rs]
-                    launch_blocks  [src/gpu/mod.rs]
-                ple_name  [src/cpu/ngram.rs]
-                GpuModel.rms_norm  [src/gpu/model.rs]
-                  GpuModel.rms_norm_with  [src/gpu/model.rs]
-                    launch_blocks  [src/gpu/mod.rs]
-              GpuModel.ple_conv  [src/gpu/model.rs]
-                GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                ple_name  [src/cpu/ngram.rs]
-                GpuModel.column  [src/gpu/model.rs]
-                  Gpu.view_of  [src/gpu/mod.rs]
-                GpuModel.copy_back  [src/gpu/model.rs]
-              GpuModel.add  [src/gpu/model.rs]
-            GpuModel.copy_back  [src/gpu/model.rs]
-            Gpu.mark  [src/gpu/mod.rs]  ...
-            GpuModel.hyper_mix  [src/gpu/model.rs]
-              layer_prefix  [src/gpu/model.rs]
-              GpuModel.mix  [src/gpu/model.rs]
-                GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                Gpu.multiply  [src/gpu/mod.rs]  ...
-              Gpu.multiply  [src/gpu/mod.rs]  ...
-            GpuModel.save_tap  [src/gpu/model.rs]
-              GpuModel.column  [src/gpu/model.rs]  ...
-              Gpu.view_of  [src/gpu/mod.rs]
-              GpuModel.copy_back  [src/gpu/model.rs]
-              Gpu.mark  [src/gpu/mod.rs]  ...
-            GpuModel.block_output  [src/gpu/model.rs]
-              GpuModel.layer_kind  [src/gpu/model.rs]
-              GpuModel.delta_net  [src/gpu/model.rs]
-                Gpu.multiply  [src/gpu/mod.rs]  ...
-                delta_name  [src/gpu/model.rs]
-                  layer_prefix  [src/gpu/model.rs]
-                Gpu.mark  [src/gpu/mod.rs]  ...
-                GpuModel.delta_conv  [src/gpu/model.rs]
-                  delta_name  [src/gpu/model.rs]  ...
-                  GpuModel.column  [src/gpu/model.rs]  ...
-                  GpuModel.copy_back  [src/gpu/model.rs]
-                  Gpu.mark  [src/gpu/mod.rs]  ...
-                GpuModel.delta_step  [src/gpu/model.rs]
-                  delta_name  [src/gpu/model.rs]  ...
-                  GpuModel.column  [src/gpu/model.rs]  ...
-                  launch_blocks  [src/gpu/mod.rs]
-                  Gpu.mark  [src/gpu/mod.rs]  ...
-                  GpuModel.copy_back  [src/gpu/model.rs]
-                GpuModel.delta_gated_norm  [src/gpu/model.rs]
-                  delta_name  [src/gpu/model.rs]  ...
-              GpuModel.attention  [src/gpu/model.rs]
-                Gpu.multiply  [src/gpu/mod.rs]  ...
-                attention_name  [src/gpu/model.rs]
-                  layer_prefix  [src/gpu/model.rs]
-                GpuModel.split_query_gate  [src/gpu/model.rs]
-                GpuModel.rms_norm  [src/gpu/model.rs]  ...
-                Gpu.mark  [src/gpu/mod.rs]  ...
-                GpuModel.attention_column  [src/gpu/model.rs]
-                  GpuModel.column  [src/gpu/model.rs]  ...
-                  GpuModel.rotary  [src/gpu/model.rs]
-                    GpuModel.rotary_with  [src/gpu/model.rs]
-                      GpuModel.rotary  [src/gpu/model.rs]  ...
-                  GpuModel.kv_append  [src/gpu/model.rs]
-                  GpuModel.attend  [src/gpu/model.rs]
-                    GpuModel.attend_with  [src/gpu/model.rs]
-                      GpuModel.attend  [src/gpu/model.rs]  ...
-                      launch_blocks  [src/gpu/mod.rs]
-                    key_value_width  [src/gpu/model.rs]
-                GpuModel.mul_sigmoid  [src/gpu/model.rs]
-            GpuModel.inject  [src/gpu/model.rs]
-            GpuModel.moe  [src/gpu/model.rs]
-              Gpu.multiply  [src/gpu/mod.rs]  ...
-              mlp_name  [src/gpu/model.rs]  ...
-              GpuModel.tensor  [src/gpu/model.rs]  ...
-              Gpu.mark  [src/gpu/mod.rs]  ...
-              GpuModel.moe_batched  [src/gpu/model.rs]
-                mlp_name  [src/gpu/model.rs]  ...
-                GpuModel.shared_expert  [src/gpu/model.rs]
-                  Gpu.multiply  [src/gpu/mod.rs]  ...
-                  mlp_name  [src/gpu/model.rs]  ...
-                  GpuModel.swiglu  [src/gpu/model.rs]
-                Gpu.mark  [src/gpu/mod.rs]  ...
-                Gpu.choose_experts  [src/gpu/mod.rs]
-                  Gpu.expert_layer  [src/gpu/mod.rs]
-                  round_columns  [src/gpu/mod.rs]
-                  launch_blocks  [src/gpu/mod.rs]
-                Gpu.multiply_experts  [src/gpu/mod.rs]
-                  Gpu.expert_layer  [src/gpu/mod.rs]
-                  round_columns  [src/gpu/mod.rs]
-                  Gpu.pinned_view  [src/gpu/mod.rs]
-                  launch_blocks  [src/gpu/mod.rs]
-                Gpu.combine_experts  [src/gpu/mod.rs]
-              GpuModel.read_router  [src/gpu/model.rs]
-              pick_experts  [src/gpu/mod.rs]
-                ranks_of  [src/gpu/mod.rs]
-                  rank_in_column  [src/gpu/mod.rs]
-                    Timer.take  [src/gpu/timer.rs]  (guess)
-                count_picks  [src/gpu/mod.rs]
-                ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
-                flags_below  [src/gpu/mod.rs]
-              GpuModel.moe_one_by_one  [src/gpu/model.rs]
-                GpuModel.routed_expert  [src/gpu/model.rs]
-                  GpuModel.expert_multiply  [src/gpu/model.rs]
-                    GpuModel.tensor  [src/gpu/model.rs]  ...
-                    WeightSet.bytes  [src/weights.rs]
-                    Gpu.multiply_bf16_expert  [src/gpu/mod.rs]
-                  mlp_name  [src/gpu/model.rs]  ...
-                  GpuModel.swiglu  [src/gpu/model.rs]
-                GpuModel.add_scaled  [src/gpu/model.rs]
-                GpuModel.shared_expert  [src/gpu/model.rs]  ...
-                GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
-          GpuModel.run_dflash_fill  [src/gpu/model.rs]
-            GpuModel.fill_context  [src/gpu/model.rs]
-              Gpu.multiply  [src/gpu/mod.rs]  ...
-              GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-            Gpu.multiply  [src/gpu/mod.rs]  ...
-            dflash_layer_name  [src/gpu/model.rs]
-            GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-            GpuModel.column  [src/gpu/model.rs]  ...
-            GpuModel.rotary_with  [src/gpu/model.rs]  ...
-            GpuModel.kv_append  [src/gpu/model.rs]
-            Gpu.mark  [src/gpu/mod.rs]  ...
-          GpuModel.run_check  [src/gpu/model.rs]
-            GpuModel.copy_back  [src/gpu/model.rs]
-            GpuModel.mix  [src/gpu/model.rs]  ...
-            Gpu.multiply  [src/gpu/mod.rs]  ...
-            Gpu.mark  [src/gpu/mod.rs]  ...
-          GpuModel.gather_hidden  [src/gpu/model.rs]
-            GpuModel.streams_len  [src/gpu/model.rs]
-            GpuModel.column  [src/gpu/model.rs]  ...
-            GpuModel.copy_back  [src/gpu/model.rs]
-            Gpu.view_of  [src/gpu/mod.rs]
-          GpuModel.column  [src/gpu/model.rs]  ...
-          GpuModel.copy_back  [src/gpu/model.rs]
-          GpuModel.run_mtp  [src/gpu/model.rs]
-            GpuModel.upload  [src/gpu/model.rs]
-            GpuModel.fuse  [src/gpu/model.rs]
-              GpuModel.rms_norm  [src/gpu/model.rs]  ...
-              GpuModel.streams_len  [src/gpu/model.rs]
-              GpuModel.column  [src/gpu/model.rs]  ...
-              Gpu.multiply  [src/gpu/mod.rs]  ...
-              GpuModel.add  [src/gpu/model.rs]
-            GpuModel.run_layer  [src/gpu/model.rs]  ...
-        Gpu.end_capture  [src/gpu/mod.rs]
-          Gpu.take_marks  [src/gpu/mod.rs]
-            Timer.take_plan  [src/gpu/timer.rs]  (guess)
-      Gpu.launch_graph  [src/gpu/mod.rs]
-        Gpu.launch  [src/gpu/mod.rs]
-        Gpu.with_timer  [src/gpu/mod.rs]
-        Timer.collect  [src/gpu/timer.rs]  (guess)
-      GpuModel.upload_inputs  [src/gpu/model.rs]  ...
-      GpuModel.run_round  [src/gpu/model.rs]  ...
       GpuModel.finish_round  [src/gpu/model.rs]
+        Gpu.check_host_experts  [src/gpu/mod.rs]
+          HostExperts.check  [src/gpu/host_experts.rs]  (guess)
+        Steps.swaps_on  [src/gpu/model.rs]
+        Gpu.swap_round  [src/gpu/swaps.rs]
+          land  [src/gpu/swaps.rs]
+          Gpu.read_counts  [src/gpu/mod.rs]
+            Timer.collect  [src/gpu/timer.rs]  (guess)
+            Gpu.count_tables  [src/gpu/mod.rs]
+              layer_number  [src/gpu/mod.rs]  ...
+          Swaps.take_picks  [src/gpu/swaps.rs]
+          Usage.add_round  [src/gpu/swaps.rs]
+          Gpu.start_swaps  [src/gpu/swaps.rs]
+            Usage.choose  [src/gpu/swaps.rs]
+              layer_swaps  [src/gpu/swaps.rs]
+                Timer.take  [src/gpu/timer.rs]  (guess)
+              Timer.take  [src/gpu/timer.rs]  (guess)
+            Gpu.start_move  [src/gpu/swaps.rs]
+              Gpu.expert_layer  [src/gpu/mod.rs]
+              slot_of  [src/gpu/swaps.rs]
+              copy_out_of_vram  [src/gpu/swaps.rs]
+                ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+              copy_into_vram  [src/gpu/swaps.rs]
+                ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+          Gpu.write_homes  [src/gpu/swaps.rs]
+            Gpu.expert_layer  [src/gpu/mod.rs]
     Gpu.host_time  [src/gpu/mod.rs]  ...
     GpuModel.check_rows  [src/gpu/model.rs]
 
@@ -4117,19 +4468,46 @@ GpuModel.draft_eager  [src/gpu/model.rs]
                 launch_blocks  [src/gpu/mod.rs]
             GpuModel.streams_len  [src/gpu/model.rs]
             GpuModel.column  [src/gpu/model.rs]  ...
-            Gpu.multiply  [src/gpu/mod.rs]
-              Gpu.matrix  [src/gpu/mod.rs]
-              checked_columns  [src/gpu/mod.rs]
-              Gpu.launch_bf16  [src/gpu/mod.rs]
+            GpuModel.quantized_input  [src/gpu/model.rs]
+              Gpu.quantize  [src/gpu/dense.rs]
+                checked_quantized  [src/gpu/dense.rs]
+                  quantized_words  [src/gpu/dense.rs]
                 launch_blocks  [src/gpu/mod.rs]
-              bf16_kernel_for  [src/gpu/mod.rs]
-              Gpu.launch_int8  [src/gpu/mod.rs]
+            Gpu.multiply_read  [src/gpu/dense.rs]
+              Gpu.is_dense  [src/gpu/dense.rs]
+                is_dense_matrix  [src/gpu/dense.rs]
+                Gpu.matrix  [src/gpu/mod.rs]
+              Gpu.multiply_dense  [src/gpu/dense.rs]
+                Gpu.matrix  [src/gpu/mod.rs]
+                checked_dense  [src/gpu/dense.rs]
+                  is_dense_matrix  [src/gpu/dense.rs]
+                checked_columns  [src/gpu/mod.rs]
+                checked_quantized  [src/gpu/dense.rs]  ...
+                Gpu.count_reads  [src/gpu/mod.rs]
+                  Gpu.timer_on  [src/gpu/mod.rs]
+                  Gpu.is_capturing  [src/gpu/mod.rs]
+                  Gpu.with_timer  [src/gpu/mod.rs]
+                  Timer.count_reads  [src/gpu/timer.rs]  (guess)
+                matrix_bytes  [src/gpu/mod.rs]
+                int8_parts  [src/gpu/dense.rs]
                 launch_blocks  [src/gpu/mod.rs]
-              int8_kernel_for  [src/gpu/mod.rs]
-              Gpu.launch_int8_matmul  [src/gpu/mod.rs]
-                launch_blocks  [src/gpu/mod.rs]
+              Gpu.multiply  [src/gpu/mod.rs]
+                Gpu.matrix  [src/gpu/mod.rs]
+                Gpu.count_reads  [src/gpu/mod.rs]  ...
+                matrix_bytes  [src/gpu/mod.rs]
+                checked_columns  [src/gpu/mod.rs]
+                Gpu.launch_bf16  [src/gpu/mod.rs]
+                  launch_blocks  [src/gpu/mod.rs]
+                bf16_kernel_for  [src/gpu/mod.rs]
+                Gpu.launch_int8  [src/gpu/mod.rs]
+                  launch_blocks  [src/gpu/mod.rs]
+                int8_kernel_for  [src/gpu/mod.rs]
+                Gpu.launch_int8_matmul  [src/gpu/mod.rs]
+                  launch_blocks  [src/gpu/mod.rs]
             GpuModel.add  [src/gpu/model.rs]
           GpuModel.run_layer  [src/gpu/model.rs]
+            GpuModel.next_read_norm  [src/gpu/model.rs]
+              layer_prefix  [src/gpu/model.rs]
             GpuModel.ple  [src/gpu/model.rs]
               GpuModel.ple_gated  [src/gpu/model.rs]
                 Gpu.multiply  [src/gpu/mod.rs]  ...
@@ -4145,10 +4523,33 @@ GpuModel.draft_eager  [src/gpu/model.rs]
             Gpu.mark  [src/gpu/mod.rs]  ...
             GpuModel.hyper_mix  [src/gpu/model.rs]
               layer_prefix  [src/gpu/model.rs]
-              GpuModel.mix  [src/gpu/model.rs]
+              GpuModel.read_normed  [src/gpu/model.rs]
                 GpuModel.rms_norm  [src/gpu/model.rs]  ...
+              GpuModel.quantized_input  [src/gpu/model.rs]  ...
+              Gpu.is_dense  [src/gpu/dense.rs]  ...
+              Gpu.multiply_dense_pair  [src/gpu/dense.rs]
+                Gpu.matrix  [src/gpu/mod.rs]
+                checked_dense  [src/gpu/dense.rs]  ...
+                checked_columns  [src/gpu/mod.rs]
+                checked_quantized  [src/gpu/dense.rs]  ...
+                Gpu.count_reads  [src/gpu/mod.rs]  ...
+                matrix_bytes  [src/gpu/mod.rs]
+                int8_parts  [src/gpu/dense.rs]
+                launch_blocks  [src/gpu/mod.rs]
+              Gpu.multiply_pair  [src/gpu/mod.rs]
+                Gpu.matrix  [src/gpu/mod.rs]
+                pairs_in_one_launch  [src/gpu/mod.rs]
+                  is_block_int8  [src/gpu/mod.rs]
+                    int8_kernel_for  [src/gpu/mod.rs]
                 Gpu.multiply  [src/gpu/mod.rs]  ...
+                Gpu.count_reads  [src/gpu/mod.rs]  ...
+                matrix_bytes  [src/gpu/mod.rs]
+                checked_columns  [src/gpu/mod.rs]
+                Gpu.launch_int8_pair  [src/gpu/mod.rs]
+                  launch_blocks  [src/gpu/mod.rs]
               Gpu.multiply  [src/gpu/mod.rs]  ...
+              GpuModel.finish_mix  [src/gpu/model.rs]
+                Gpu.multiply  [src/gpu/mod.rs]  ...
             GpuModel.save_tap  [src/gpu/model.rs]
               GpuModel.column  [src/gpu/model.rs]  ...
               Gpu.view_of  [src/gpu/mod.rs]
@@ -4156,31 +4557,65 @@ GpuModel.draft_eager  [src/gpu/model.rs]
               Gpu.mark  [src/gpu/mod.rs]  ...
             GpuModel.block_output  [src/gpu/model.rs]
               GpuModel.layer_kind  [src/gpu/model.rs]
-              GpuModel.delta_net  [src/gpu/model.rs]
-                Gpu.multiply  [src/gpu/mod.rs]  ...
+              GpuModel.delta_net_pooled  [src/gpu/model.rs]
+                GpuModel.delta_logs  [src/gpu/model.rs]
+                  GpuModel.delta_channels  [src/gpu/model.rs]
+                  GpuModel.delta_heads_len  [src/gpu/model.rs]
+                  Gpu.view_of  [src/gpu/mod.rs]
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
                 delta_name  [src/gpu/model.rs]
                   layer_prefix  [src/gpu/model.rs]
+                Gpu.mark  [src/gpu/mod.rs]  ...
+                GpuModel.delta_conv_pooled  [src/gpu/model.rs]
+                  delta_name  [src/gpu/model.rs]  ...
+                  GpuModel.delta_channels  [src/gpu/model.rs]
+                  Gpu.mark  [src/gpu/mod.rs]  ...
+                Gpu.view_of  [src/gpu/mod.rs]
+                Gpu.multiply_read_pair  [src/gpu/dense.rs]
+                  Gpu.is_dense  [src/gpu/dense.rs]  ...
+                  Gpu.multiply_dense_pair  [src/gpu/dense.rs]  ...
+                  Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                GpuModel.delta_step_pooled  [src/gpu/model.rs]
+                  Gpu.count_reads  [src/gpu/mod.rs]  ...
+                  launch_blocks  [src/gpu/mod.rs]
+                  Gpu.mark  [src/gpu/mod.rs]  ...
+                GpuModel.delta_gated_norm  [src/gpu/model.rs]
+                  delta_name  [src/gpu/model.rs]  ...
+              GpuModel.delta_net  [src/gpu/model.rs]
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
+                delta_name  [src/gpu/model.rs]  ...
                 Gpu.mark  [src/gpu/mod.rs]  ...
                 GpuModel.delta_conv  [src/gpu/model.rs]
                   delta_name  [src/gpu/model.rs]  ...
                   GpuModel.column  [src/gpu/model.rs]  ...
                   GpuModel.copy_back  [src/gpu/model.rs]
                   Gpu.mark  [src/gpu/mod.rs]  ...
+                Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
                 GpuModel.delta_step  [src/gpu/model.rs]
                   delta_name  [src/gpu/model.rs]  ...
+                  Gpu.count_reads  [src/gpu/mod.rs]  ...
                   GpuModel.column  [src/gpu/model.rs]  ...
                   launch_blocks  [src/gpu/mod.rs]
                   Gpu.mark  [src/gpu/mod.rs]  ...
                   GpuModel.copy_back  [src/gpu/model.rs]
-                GpuModel.delta_gated_norm  [src/gpu/model.rs]
-                  delta_name  [src/gpu/model.rs]  ...
+                GpuModel.delta_gated_norm  [src/gpu/model.rs]  ...
               GpuModel.attention  [src/gpu/model.rs]
-                Gpu.multiply  [src/gpu/mod.rs]  ...
+                GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                Gpu.multiply_read  [src/gpu/dense.rs]  ...
                 attention_name  [src/gpu/model.rs]
                   layer_prefix  [src/gpu/model.rs]
                 GpuModel.split_query_gate  [src/gpu/model.rs]
                 GpuModel.rms_norm  [src/gpu/model.rs]  ...
+                Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
                 Gpu.mark  [src/gpu/mod.rs]  ...
+                GpuModel.attention_columns  [src/gpu/model.rs]
+                  GpuModel.rotary_columns  [src/gpu/model.rs]
+                  GpuModel.kv_append_columns  [src/gpu/model.rs]
+                  GpuModel.attend_columns  [src/gpu/model.rs]
+                    launch_blocks  [src/gpu/mod.rs]
+                    key_value_width  [src/gpu/model.rs]
                 GpuModel.attention_column  [src/gpu/model.rs]
                   GpuModel.column  [src/gpu/model.rs]  ...
                   GpuModel.rotary  [src/gpu/model.rs]
@@ -4193,9 +4628,13 @@ GpuModel.draft_eager  [src/gpu/model.rs]
                       launch_blocks  [src/gpu/mod.rs]
                     key_value_width  [src/gpu/model.rs]
                 GpuModel.mul_sigmoid  [src/gpu/model.rs]
+            layer_prefix  [src/gpu/model.rs]
+            GpuModel.inject_norm  [src/gpu/model.rs]
+              launch_blocks  [src/gpu/mod.rs]
             GpuModel.inject  [src/gpu/model.rs]
             GpuModel.moe  [src/gpu/model.rs]
-              Gpu.multiply  [src/gpu/mod.rs]  ...
+              GpuModel.quantized_input  [src/gpu/model.rs]  ...
+              Gpu.multiply_read  [src/gpu/dense.rs]  ...
               mlp_name  [src/gpu/model.rs]
                 layer_prefix  [src/gpu/model.rs]
               GpuModel.tensor  [src/gpu/model.rs]
@@ -4204,19 +4643,77 @@ GpuModel.draft_eager  [src/gpu/model.rs]
               GpuModel.moe_batched  [src/gpu/model.rs]
                 mlp_name  [src/gpu/model.rs]  ...
                 GpuModel.shared_expert  [src/gpu/model.rs]
-                  Gpu.multiply  [src/gpu/mod.rs]  ...
+                  GpuModel.quantized_input  [src/gpu/model.rs]  ...
+                  Gpu.multiply_read_pair  [src/gpu/dense.rs]  ...
                   mlp_name  [src/gpu/model.rs]  ...
                   GpuModel.swiglu  [src/gpu/model.rs]
+                  Gpu.multiply_read  [src/gpu/dense.rs]  ...
                 Gpu.mark  [src/gpu/mod.rs]  ...
-                Gpu.choose_experts  [src/gpu/mod.rs]
+                Gpu.host_fits  [src/gpu/mod.rs]
+                Gpu.choose_experts_split  [src/gpu/mod.rs]
                   Gpu.expert_layer  [src/gpu/mod.rs]
-                  round_columns  [src/gpu/mod.rs]
+                  box_words  [src/gpu/mod.rs]
+                    box_output  [src/gpu/mod.rs]
+                  HostExperts.start  [src/gpu/host_experts.rs]
+                    vnni_available  [src/cpu/expert_int8.rs]
+                    serve  [src/gpu/host_experts.rs]  (new thread)
+                      host_threads  [src/gpu/host_experts.rs]
+                      flag  [src/gpu/host_experts.rs]
+                        ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                      answer  [src/gpu/host_experts.rs]
+                        pinned_jobs  [src/gpu/host_experts.rs]
+                          read_word  [src/gpu/host_experts.rs]
+                            ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                        read_word  [src/gpu/host_experts.rs]  ...
+                        run_job  [src/gpu/host_experts.rs]
+                          read_word  [src/gpu/host_experts.rs]  ...
+                          expert_forward  [src/cpu/expert_int8.rs]
+                            vnni_available  [src/cpu/expert_int8.rs]
+                            from_fp4  [src/formats.rs]
+                            from_fp8  [src/formats.rs]
+                            dot_row  [src/cpu/expert_int8.rs]
+                            silu  [src/cpu/math.rs]
+                              sigmoid  [src/cpu/math.rs]
+                            quantize  [src/cpu/expert_int8.rs]
+                              quantize_value  [src/cpu/expert_int8.rs]
+                          quantize  [src/cpu/expert_int8.rs]  ...
+                        write_word  [src/gpu/host_experts.rs]
+                          ExpertUse.add  [src/gpu/expert_use.rs]  (guess)
+                        box_output  [src/gpu/mod.rs]
+                  HostExperts.register  [src/gpu/host_experts.rs]  (guess)
+                  layer_number  [src/gpu/mod.rs]
+                    ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
+                  Gpu.pick  [src/gpu/mod.rs]
+                    Gpu.expert_layer  [src/gpu/mod.rs]
+                    round_columns  [src/gpu/mod.rs]
+                    launch_blocks  [src/gpu/mod.rs]
+                  Gpu.pinned_view  [src/gpu/mod.rs]
+                  HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
                   launch_blocks  [src/gpu/mod.rs]
+                Gpu.choose_experts  [src/gpu/mod.rs]
+                  Gpu.pick  [src/gpu/mod.rs]  ...
+                tiles_fit  [src/gpu/tiles.rs]
+                Gpu.multiply_expert_tiles  [src/gpu/tiles.rs]
+                  tiles_fit  [src/gpu/tiles.rs]
+                  round_columns  [src/gpu/mod.rs]
+                  Gpu.gate_up_tiles  [src/gpu/tiles.rs]
+                    Gpu.expert_layer  [src/gpu/mod.rs]
+                    Gpu.pinned_view  [src/gpu/mod.rs]
+                    launch_blocks  [src/gpu/mod.rs]
+                  Gpu.down_tiles  [src/gpu/tiles.rs]
+                    Gpu.expert_layer  [src/gpu/mod.rs]
+                    Gpu.pinned_view  [src/gpu/mod.rs]
+                    launch_blocks  [src/gpu/mod.rs]
                 Gpu.multiply_experts  [src/gpu/mod.rs]
                   Gpu.expert_layer  [src/gpu/mod.rs]
                   round_columns  [src/gpu/mod.rs]
                   Gpu.pinned_view  [src/gpu/mod.rs]
                   launch_blocks  [src/gpu/mod.rs]
+                Gpu.merge_host_experts  [src/gpu/mod.rs]
+                  Gpu.pinned_view  [src/gpu/mod.rs]
+                  HostExperts.mailbox  [src/gpu/host_experts.rs]  (guess)
+                  launch_blocks  [src/gpu/mod.rs]
+                  box_output  [src/gpu/mod.rs]
                 Gpu.combine_experts  [src/gpu/mod.rs]
               GpuModel.read_router  [src/gpu/model.rs]
               pick_experts  [src/gpu/mod.rs]
@@ -4237,8 +4734,14 @@ GpuModel.draft_eager  [src/gpu/model.rs]
                 GpuModel.add_scaled  [src/gpu/model.rs]
                 GpuModel.shared_expert  [src/gpu/model.rs]  ...
                 GpuModel.add_sigmoid_scaled  [src/gpu/model.rs]
-        GpuModel.mix  [src/gpu/model.rs]  ...
-        Gpu.multiply  [src/gpu/mod.rs]  ...
+        GpuModel.mix  [src/gpu/model.rs]
+          GpuModel.read_normed  [src/gpu/model.rs]  ...
+          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+          Gpu.multiply_read  [src/gpu/dense.rs]  ...
+          GpuModel.finish_mix  [src/gpu/model.rs]  ...
+        GpuModel.lm_head  [src/gpu/model.rs]
+          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+          Gpu.multiply_read  [src/gpu/dense.rs]  ...
       Gpu.end_capture  [src/gpu/mod.rs]
         Gpu.take_marks  [src/gpu/mod.rs]
           Timer.take_plan  [src/gpu/timer.rs]  (guess)
@@ -4254,6 +4757,8 @@ GpuModel.draft_block_eager  [src/gpu/model.rs]
     GpuModel.new_block  [src/gpu/model.rs]
       dflash_key_value_width  [src/gpu/model.rs]
       GpuModel.zeroed  [src/gpu/model.rs]
+      Gpu.quantized  [src/gpu/dense.rs]
+        quantized_words  [src/gpu/dense.rs]
     Gpu.host_time  [src/gpu/mod.rs]
       Gpu.timer_on  [src/gpu/mod.rs]
       Gpu.with_timer  [src/gpu/mod.rs]
@@ -4281,17 +4786,42 @@ GpuModel.draft_block_eager  [src/gpu/model.rs]
           dflash_layer_name  [src/gpu/model.rs]
           GpuModel.rms_norm_with  [src/gpu/model.rs]
             launch_blocks  [src/gpu/mod.rs]
-          Gpu.multiply  [src/gpu/mod.rs]
-            Gpu.matrix  [src/gpu/mod.rs]
-            checked_columns  [src/gpu/mod.rs]
-            Gpu.launch_bf16  [src/gpu/mod.rs]
+          GpuModel.quantized_input  [src/gpu/model.rs]
+            Gpu.quantize  [src/gpu/dense.rs]
+              checked_quantized  [src/gpu/dense.rs]
+                quantized_words  [src/gpu/dense.rs]
               launch_blocks  [src/gpu/mod.rs]
-            bf16_kernel_for  [src/gpu/mod.rs]
-            Gpu.launch_int8  [src/gpu/mod.rs]
+          Gpu.multiply_read  [src/gpu/dense.rs]
+            Gpu.is_dense  [src/gpu/dense.rs]
+              is_dense_matrix  [src/gpu/dense.rs]
+              Gpu.matrix  [src/gpu/mod.rs]
+            Gpu.multiply_dense  [src/gpu/dense.rs]
+              Gpu.matrix  [src/gpu/mod.rs]
+              checked_dense  [src/gpu/dense.rs]
+                is_dense_matrix  [src/gpu/dense.rs]
+              checked_columns  [src/gpu/mod.rs]
+              checked_quantized  [src/gpu/dense.rs]  ...
+              Gpu.count_reads  [src/gpu/mod.rs]
+                Gpu.timer_on  [src/gpu/mod.rs]
+                Gpu.is_capturing  [src/gpu/mod.rs]
+                Gpu.with_timer  [src/gpu/mod.rs]
+                Timer.count_reads  [src/gpu/timer.rs]  (guess)
+              matrix_bytes  [src/gpu/mod.rs]
+              int8_parts  [src/gpu/dense.rs]
               launch_blocks  [src/gpu/mod.rs]
-            int8_kernel_for  [src/gpu/mod.rs]
-            Gpu.launch_int8_matmul  [src/gpu/mod.rs]
-              launch_blocks  [src/gpu/mod.rs]
+            Gpu.multiply  [src/gpu/mod.rs]
+              Gpu.matrix  [src/gpu/mod.rs]
+              Gpu.count_reads  [src/gpu/mod.rs]  ...
+              matrix_bytes  [src/gpu/mod.rs]
+              checked_columns  [src/gpu/mod.rs]
+              Gpu.launch_bf16  [src/gpu/mod.rs]
+                launch_blocks  [src/gpu/mod.rs]
+              bf16_kernel_for  [src/gpu/mod.rs]
+              Gpu.launch_int8  [src/gpu/mod.rs]
+                launch_blocks  [src/gpu/mod.rs]
+              int8_kernel_for  [src/gpu/mod.rs]
+              Gpu.launch_int8_matmul  [src/gpu/mod.rs]
+                launch_blocks  [src/gpu/mod.rs]
           GpuModel.grouped_conv  [src/gpu/model.rs]
           GpuModel.block_column  [src/gpu/model.rs]
             GpuModel.column  [src/gpu/model.rs]
@@ -4310,7 +4840,8 @@ GpuModel.draft_block_eager  [src/gpu/model.rs]
         GpuModel.block_mlp  [src/gpu/model.rs]
           dflash_layer_name  [src/gpu/model.rs]
           GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
-          Gpu.multiply  [src/gpu/mod.rs]  ...
+          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+          Gpu.multiply_read  [src/gpu/dense.rs]  ...
           GpuModel.grouped_conv  [src/gpu/model.rs]
           GpuModel.swiglu  [src/gpu/model.rs]
           GpuModel.add_scaled  [src/gpu/model.rs]
@@ -4318,7 +4849,8 @@ GpuModel.draft_block_eager  [src/gpu/model.rs]
         GpuModel.rms_norm_with  [src/gpu/model.rs]  ...
         GpuModel.block_scores  [src/gpu/model.rs]
           Gpu.view_of  [src/gpu/mod.rs]
-          Gpu.multiply  [src/gpu/mod.rs]  ...
+          GpuModel.quantized_input  [src/gpu/model.rs]  ...
+          Gpu.multiply_read  [src/gpu/dense.rs]  ...
           Gpu.mark  [src/gpu/mod.rs]  ...
       Gpu.end_capture  [src/gpu/mod.rs]
         Gpu.take_marks  [src/gpu/mod.rs]
@@ -4341,21 +4873,34 @@ GpuModel.draft_block_eager  [src/gpu/model.rs]
           path_score  [src/gpu/selector.rs]
           ranking  [src/gpu/selector.rs]
 
+Swaps.add_layer  [src/gpu/swaps.rs]
+  layer_number  [src/gpu/mod.rs]
+    ExpertUse.parse  [src/gpu/expert_use.rs]  (guess)
+  Usage.new  [src/gpu/swaps.rs]
+
+Swaps.restart_counts  [src/gpu/swaps.rs]
+
 Part.name  [src/gpu/timer.rs]
 
 Part.is_card  [src/gpu/timer.rs]
 
 Timer.take_plan  [src/gpu/timer.rs]
 
+Timer.count_reads  [src/gpu/timer.rs]
+
 Timer.mark  [src/gpu/timer.rs]
 
 Timer.collect  [src/gpu/timer.rs]
   Timings.add  [src/gpu/timer.rs]
+  Timings.add_bytes  [src/gpu/timer.rs]
   to_milliseconds  [src/gpu/timer.rs]
 
 Timer.add_host  [src/gpu/timer.rs]
   Timings.add  [src/gpu/timer.rs]
   to_milliseconds  [src/gpu/timer.rs]
+
+Timer.add_bytes  [src/gpu/timer.rs]
+  Timings.add_bytes  [src/gpu/timer.rs]
 
 Timer.take  [src/gpu/timer.rs]
 
@@ -4420,6 +4965,8 @@ clipped(intervals, first, last)  [scripts/nsys-table.py]
 gpu_time(con, tokens, first, last)  [scripts/nsys-table.py]
 main()  [scripts/nsys-table.py]
 open_model() -> Result<GpuModel, String>  [src/answer.rs]
+drafts_of(text: &str) -> Result<usize, String>  [src/answer.rs]
+command_of(words: &[String]) -> Result<CommandLine<'_>, String>  [src/answer.rs]
 Engine.feed(&mut self, id: u32)  [src/answer.rs]
 Engine.feed_round(&mut self, ids: &[u32])  [src/answer.rs]
 Engine.scores(&mut self) -> Vec<f32>  [src/answer.rs]
@@ -4428,8 +4975,10 @@ Engine.draft(&mut self, id: u32) -> Vec<u32>  [src/answer.rs]
 Engine.check(&mut self, ids: &[u32]) -> Vec<Vec<f32>>  [src/answer.rs]
 Engine.keep(&mut self, count: usize)  [src/answer.rs]
 GpuEngine.new(model: &'a GpuModel) -> GpuEngine<'a>  [src/answer.rs]
+GpuEngine.with_drafts(model: &'a GpuModel, drafts: usize) -> GpuEngine<'a>  [src/answer.rs]
 GpuEngine.expert_use(&self) -> ExpertUse  [src/answer.rs]
 GpuEngine.pick_homes(&self) -> PickHomes  [src/answer.rs]
+GpuEngine.attention_read_bytes(&self) -> u64  [src/answer.rs]
 GpuEngine.feed(&mut self, id: u32)  [src/answer.rs]
 GpuEngine.feed_round(&mut self, ids: &[u32])  [src/answer.rs]
 GpuEngine.scores(&mut self) -> Vec<f32>  [src/answer.rs]
@@ -4522,8 +5071,8 @@ print_comparison(name: &str, original: &[f32], ours: &[f32], radixark: &[f32])  
 relative_error(want: &[f32], got: &[f32]) -> f64  [src/bin/compare_radixark.rs]
 prompt_of(words: &[String]) -> Option<String>  [src/bin/generate.rs]
 main()  [src/bin/generate.rs]
-usage() -> !  [src/bin/generate.rs]
-answer_on_gpu(full: &Tokenizer, ids: &[u32], started: Instant)  [src/bin/generate.rs]
+stop(message: &str) -> !  [src/bin/generate.rs]
+answer_on_gpu(full: &Tokenizer, ids: &[u32], drafts: usize, started: Instant)  [src/bin/generate.rs]
 Totals.add_tensor(&mut self, numbers: u64, bytes: u64)  [src/bin/inventory.rs]
 LayerBytes.total(&self) -> u64  [src/bin/inventory.rs]
 Inventory.add(&mut self, path: &str, tensor: &Tensor)  [src/bin/inventory.rs]
@@ -4556,11 +5105,15 @@ main()  [src/bin/profile.rs]
 prompt_of(words: &[String]) -> Option<String>  [src/bin/profile.rs]
 usage() -> !  [src/bin/profile.rs]
 profile_on_gpu(full: &Tokenizer, ids: &[u32], started: Instant)  [src/bin/profile.rs]
-section_rows(section: &Section) -> Vec<(&'static str, f64)>  [src/bin/profile.rs]
+section_rows(section: &Section) -> Vec<Row>  [src/bin/profile.rs]
+traffic_of(section: &Section, part: Part) -> Traffic  [src/bin/profile.rs]
+experts_traffic(picks: &PickHomes) -> Traffic  [src/bin/profile.rs]
+traffic_at(bytes: u64, gb_per_s: f64) -> Traffic  [src/bin/profile.rs]
 card_spans_ms(timings: &Timings) -> f64  [src/bin/profile.rs]
 card_timer_ratio(timings: &Timings) -> f64  [src/bin/profile.rs]
 section_table(section: &Section) -> String  [src/bin/profile.rs]
-ms_a_round(ms: f64, rounds: usize) -> f64  [src/bin/profile.rs]
+traffic_cells(row: &Row, rounds: usize) -> String  [src/bin/profile.rs]
+a_round(amount: f64, rounds: usize) -> f64  [src/bin/profile.rs]
 ms_per_token(first: (usize, f64), last: (usize, f64)) -> Option<f64>  [src/bin/profile.rs]
 milliseconds(elapsed: Duration) -> f64  [src/bin/profile.rs]
 main()  [src/bin/quantize.rs]
@@ -4606,7 +5159,8 @@ model_stopped() -> Response  [src/bin/serve.rs]
 now_seconds() -> u64  [src/bin/serve.rs]
 on_progress(job_id: u64, events: &UnboundedSender<Event>, progress: Progress) -> bool  [src/bin/serve.rs]
 run_job(job: Job, respond: impl FnOnce(&Job) -> Option<Answer>)  [src/bin/serve.rs]
-answer_job(full: &Tokenizer, model: &GpuModel, job: &Job) -> Option<Answer>  [src/bin/serve.rs]
+drafts_to_check(words: &[String]) -> Result<usize, String>  [src/bin/serve.rs]
+answer_job(full: &Tokenizer, model: &GpuModel, drafts: usize, job: &Job) -> Option<Answer>  [src/bin/serve.rs]
 finish_job(job: Job, answer: Answer, started: Instant)  [src/bin/serve.rs]
 serve(listener: TcpListener, app: Arc<App>)  [src/bin/serve.rs]
 main()  [src/bin/serve.rs]
@@ -4673,6 +5227,11 @@ code_at(packed: &[u8], at: usize) -> u8  [src/cpu/expert.rs]
 tensor_info(weights: &'a WeightSet, name: &str) -> &'a Tensor  [src/cpu/expert.rs]
 tensor_bytes(weights: &'a WeightSet, name: &str) -> &'a [u8]  [src/cpu/expert.rs]
 nvfp4_experts(dir_name: &str) -> (WeightSet, std::path::PathBuf, Vec<f32>, Vec<Vec<f32>>)  [src/cpu/expert.rs]
+vnni_available() -> bool  [src/cpu/expert_int8.rs]
+quantize(x: &[f32]) -> Int8Vector  [src/cpu/expert_int8.rs]
+quantize_value(value: f32, scale: f32) -> i8  [src/cpu/expert_int8.rs]
+expert_forward(record: &[u8], hidden: usize, inner: usize, scales: (f32, f32), input: &Int8Vector) -> Vec<f32>  [src/cpu/expert_int8.rs]
+dot_row(codes: &[u8], block_scales: &[u8], input: &Int8Vector, fp4: &[i8; 16], fp8: &[f32; 256]) -> f32  [src/cpu/expert_int8.rs]
 hyper_mix(config: &Config, weights: &WeightSet, layer: usize, name: &str, x: &[f32]) -> HyperMix  [src/cpu/hyper.rs]
 hyper_inject(config: &Config, x: &[f32], block_out: &[f32], inject: &[f32]) -> Vec<f32>  [src/cpu/hyper.rs]
 final_mix(config: &Config, weights: &WeightSet, x: &[f32]) -> Vec<f32>  [src/cpu/hyper.rs]
@@ -4703,7 +5262,11 @@ ple(config: &Config, weights: &WeightSet, layer: usize, state: &mut PleState, x:
 ple_name(layer: usize, part: &str) -> String  [src/cpu/ngram.rs]
 shard_name(layer: usize, shard: usize) -> String  [src/cpu/ngram.rs]
 ple_norm(config: &Config, weights: &WeightSet, name: &str, x: &[f32]) -> Vec<f32>  [src/cpu/ngram.rs]
+ple_rows_of_round(config: &Config, weights: &WeightSet, layer: usize, recent_ids: &mut Vec<u32>, tokens: &[u32]) -> Vec<Vec<f32>>  [src/cpu/ngram.rs]
+io_pool() -> &'static ThreadPool  [src/cpu/ngram.rs]
 ngram_embeddings(config: &Config, weights: &WeightSet, layer: usize, history: &[u32]) -> Vec<f32>  [src/cpu/ngram.rs]
+shifted_ids(config: &Config, history: &[u32]) -> Vec<i64>  [src/cpu/ngram.rs]
+row_index(id: i64) -> usize  [src/cpu/ngram.rs]
 shifted_token(history: &[u32], shift: usize, eos: u32) -> u32  [src/cpu/ngram.rs]
 read_hashing(weights: &WeightSet, layer: usize) -> NgramHashing  [src/cpu/ngram.rs]
 i64_values(weights: &WeightSet, name: &str) -> Vec<i64>  [src/cpu/ngram.rs]
@@ -4734,6 +5297,18 @@ quantize_int8_rows(values: &[f32], row_len: usize) -> Int8Rows  [src/formats.rs]
 largest_magnitude(values: &[f32]) -> f32  [src/formats.rs]
 pack(codes: &[u8]) -> Vec<u8>  [src/formats.rs]
 unpack(bytes: &[u8]) -> Vec<u8>  [src/formats.rs]
+quantized_words(values: usize) -> usize  [src/gpu/dense.rs]
+checked_quantized(what: &str, q: &Quantized, values: usize)  [src/gpu/dense.rs]
+is_dense_matrix(matrix: &Matrix) -> bool  [src/gpu/dense.rs]
+checked_dense(name: &str, matrix: &Matrix)  [src/gpu/dense.rs]
+int8_parts(name: &str, matrix: &'a Matrix) -> (&'a DeviceBuffer<u32>, &'a DeviceBuffer<f32>)  [src/gpu/dense.rs]
+Gpu.quantized(&self, values: usize) -> Quantized  [src/gpu/dense.rs]
+Gpu.quantize(&self, x: &DeviceBuffer<f32>, q: &mut Quantized)  [src/gpu/dense.rs]
+Gpu.is_dense(&self, name: &str) -> bool  [src/gpu/dense.rs]
+Gpu.multiply_dense(&self, name: &str, q: &Quantized, y: &mut DeviceBuffer<f32>)  [src/gpu/dense.rs]
+Gpu.multiply_dense_pair(&self, a: &str, b: &str, q: &Quantized, y_a: &mut DeviceBuffer<f32>, y_b: &mut DeviceBuffer<f32>)  [src/gpu/dense.rs]
+Gpu.multiply_read(&self, name: &str, x: &DeviceBuffer<f32>, quantized: Option<&Quantized>, y: &mut DeviceBuffer<f32>)  [src/gpu/dense.rs]
+Gpu.multiply_read_pair(&self, a: &str, b: &str, x: &DeviceBuffer<f32>, quantized: Option<&Quantized>, y_a: &mut DeviceBuffer<f32>, y_b: &mut DeviceBuffer<f32>)  [src/gpu/dense.rs]
 missing(name: &str) -> String  [src/gpu/dflash.rs]
 shape_of(weights: &WeightSet, name: &str) -> Option<[usize; N]>  [src/gpu/dflash.rs]
 tap_layers_of(drafter: &Value) -> Option<Vec<usize>>  [src/gpu/dflash.rs]
@@ -4757,6 +5332,23 @@ no_picks(experts_in_layer: &[usize]) -> ExpertUse  [src/gpu/expert_use.rs]
 shape_refusal(uses: &ExpertUse, experts_in_layer: &[usize]) -> Option<String>  [src/gpu/expert_use.rs]
 by_use(uses: &ExpertUse) -> Vec<(usize, usize)>  [src/gpu/expert_use.rs]
 share_in_vram(order: &[(usize, usize)], vram_experts: usize, held_out: &ExpertUse) -> f64  [src/gpu/expert_use.rs]
+HostExperts.start(mailbox: PinnedHostBuffer<u32>, hidden: usize, inner: usize) -> Result<HostExperts, String>  [src/gpu/host_experts.rs]
+HostExperts.mailbox(&self) -> &PinnedHostBuffer<u32>  [src/gpu/host_experts.rs]
+HostExperts.register(&self, layer: u32, records: Option<&PinnedHostBuffer<u8>>, record_bytes: usize)  [src/gpu/host_experts.rs]
+HostExperts.word(&self, index: usize) -> u32  [src/gpu/host_experts.rs]
+HostExperts.check(&self)  [src/gpu/host_experts.rs]
+HostExperts.stop(&mut self)  [src/gpu/host_experts.rs]
+HostExperts.drop(&mut self)  [src/gpu/host_experts.rs]
+read_word(mailbox: usize, index: usize) -> u32  [src/gpu/host_experts.rs]
+write_word(mailbox: usize, index: usize, value: u32)  [src/gpu/host_experts.rs]
+flag(mailbox: usize, index: usize) -> &'a AtomicU32  [src/gpu/host_experts.rs]
+host_threads() -> usize  [src/gpu/host_experts.rs]
+serve(mailbox: usize, groups: Groups, answering: Arc<AtomicBool>, hidden: usize, inner: usize)  [src/gpu/host_experts.rs]
+answer(pool: &rayon::ThreadPool, mailbox: usize, groups: &HashMap<u32, PinnedGroup>, hidden: usize, inner: usize)  [src/gpu/host_experts.rs]
+pinned_jobs(mailbox: usize) -> Vec<Job>  [src/gpu/host_experts.rs]
+run_job(mailbox: usize, group: &PinnedGroup, job: &Job, hidden: usize, inner: usize) -> Vec<f32>  [src/gpu/host_experts.rs]
+box_output(hidden: usize) -> usize  [src/gpu/mod.rs]
+box_words(hidden: usize) -> usize  [src/gpu/mod.rs]
 Placement.vram_experts(&self) -> usize  [src/gpu/mod.rs]
 Placement.pinned_experts(&self) -> usize  [src/gpu/mod.rs]
 launch_blocks(blocks: usize, threads: usize) -> LaunchConfig  [src/gpu/mod.rs]
@@ -4773,6 +5365,19 @@ int8_matmul_wide(w: &[u32], row_scales: &[f32], x: &[f32], cols: u32, columns: u
 int8_warp_sums(vectors: &[U32x4], quads: &[F32x4], groups: usize, first_row: usize, rows: usize, columns: usize, lane: usize) -> [[f32; ROUND_WIDTH]; INT8_WIDE_ROWS]  [src/gpu/mod.rs]
 add_group_to_rows(mut sums: [[f32; ROUND_WIDTH]; INT8_WIDE_ROWS], words: [[u32; WORDS_PER_VECTOR]; INT8_WIDE_ROWS], quads: &[F32x4], group: usize, columns: usize) -> [[f32; ROUND_WIDTH]; INT8_WIDE_ROWS]  [src/gpu/mod.rs]
 int8_matmul_block(w: &[u32], row_scales: &[f32], x: &[f32], cols: u32, columns: u32, mut y: DisjointSlice<f32>)  [src/gpu/mod.rs]
+int8_matmul_block_pair(w_a: &[u32], scales_a: &[f32], w_b: &[u32], scales_b: &[f32], x: &[f32], mut y_a: DisjointSlice<f32>, mut y_b: DisjointSlice<f32>)  [src/gpu/mod.rs]
+put_word(q: &mut DisjointSlice<u32>, at: usize, word: u32)  [src/gpu/mod.rs]
+code_byte(value: f32, scale: f32) -> u32  [src/gpu/mod.rs]
+pack_word(quad: [f32; FLOATS_PER_QUAD], scale: f32) -> u32  [src/gpu/mod.rs]
+quantize_block_amax(quad: [f32; FLOATS_PER_QUAD]) -> f32  [src/gpu/mod.rs]
+quantize_activation(x: &[f32], mut q: DisjointSlice<u32>)  [src/gpu/mod.rs]
+dense_dot(weight: [u32; WORDS_PER_VECTOR], code: [u32; WORDS_PER_VECTOR]) -> i32  [src/gpu/mod.rs]
+dense_column_sums(weights: &[U32x4], codes: &[U32x4], scales: &[u32], cols: usize, columns: usize, lane: usize) -> [f32; ROUND_WIDTH]  [src/gpu/mod.rs]
+parity_sum(value: f32) -> f32  [src/gpu/mod.rs]
+dense_row_totals(row_weights: &[U32x4], codes: &[U32x4], scales: &[u32], cols: usize, columns: usize, lane: usize) -> [f32; ROUND_WIDTH]  [src/gpu/mod.rs]
+write_dense_totals(totals: [f32; ROUND_WIDTH], columns: usize, row: usize, rows: usize, row_scale: f32, y: &mut DisjointSlice<f32>)  [src/gpu/mod.rs]
+dense_matmul(w: &[u32], row_scales: &[f32], q: &[u32], mut y: DisjointSlice<f32>)  [src/gpu/mod.rs]
+dense_matmul_pair(w_a: &[u32], scales_a: &[f32], w_b: &[u32], scales_b: &[f32], q: &[u32], mut y_a: DisjointSlice<f32>, mut y_b: DisjointSlice<f32>)  [src/gpu/mod.rs]
 int8_stride_sums(row_vectors: &[U32x4], quads: &[F32x4], columns: usize, first: usize, step: usize) -> [f32; ROUND_WIDTH]  [src/gpu/mod.rs]
 add_word(sum: f32, word: u32, x_values: [f32; FLOATS_PER_QUAD]) -> f32  [src/gpu/mod.rs]
 reduce_columns(sums: [f32; ROUND_WIDTH], columns: usize) -> [f32; ROUND_WIDTH]  [src/gpu/mod.rs]
@@ -4791,12 +5396,30 @@ expert_slot(home: u32) -> usize  [src/gpu/mod.rs]
 picked_ranks(plan: &[u32], distinct_expert: usize) -> [u32; ROUND_WIDTH]  [src/gpu/mod.rs]
 experts_gate_up(vram_records: &[u32], pinned_records: &[u32], x: &[f32], plan: &[u32], factors: &[f32], record_bytes: u32, mut act: DisjointSlice<f32>)  [src/gpu/mod.rs]
 experts_down(vram_records: &[u32], pinned_records: &[u32], act: &[f32], plan: &[u32], factors: &[f32], record_bytes: u32, mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
+tile_run(records: &[u32], matrix: TileMatrix, row: usize, group: usize, quad: usize) -> TileRun  [src/gpu/mod.rs]
+run_pair(run: TileRun, byte: usize) -> u32  [src/gpu/mod.rs]
+k16_product(lo: TileRun, hi: TileRun, byte: usize, b: [u32; 2]) -> [f32; 4]  [src/gpu/mod.rs]
+group_sums(lo: TileRun, hi: TileRun, b: [[u32; 2]; 4]) -> [f32; 4]  [src/gpu/mod.rs]
+add_group(total: [f32; 4], group: [f32; 4]) -> [f32; 4]  [src/gpu/mod.rs]
+activation_pair(x: &[f32], start: Option<usize>, at: usize) -> u32  [src/gpu/mod.rs]
+activation_fragment(x: &[f32], start: Option<usize>, at: usize) -> [u32; 2]  [src/gpu/mod.rs]
+group_fragments(x: &[f32], start: Option<usize>, first: usize) -> [[u32; 2]; 4]  [src/gpu/mod.rs]
+gated(gate: f32, up: f32, scale: f32) -> f32  [src/gpu/mod.rs]
+store_element(target: &mut DisjointSlice<f32>, plan: &[u32], distinct_expert: usize, column: usize, row: usize, width: usize, value: f32)  [src/gpu/mod.rs]
+experts_gate_up_tiles(vram_records: &[u32], pinned_records: &[u32], x: &[f32], plan: &[u32], factors: &[f32], record_bytes: u32, mut act: DisjointSlice<f32>)  [src/gpu/mod.rs]
+experts_down_tiles(vram_records: &[u32], pinned_records: &[u32], act: &[f32], plan: &[u32], factors: &[f32], record_bytes: u32, mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 rank_in_column(logits: &[f32], experts: usize, column: usize, t: usize) -> u32  [src/gpu/mod.rs]
 ranks_of(logits: &[f32], experts: usize, columns: usize, t: usize) -> [u32; ROUND_WIDTH]  [src/gpu/mod.rs]
 count_picks(ranks: &[u32; ROUND_WIDTH]) -> u32  [src/gpu/mod.rs]
 flags_below(flags: *const u32, end: usize) -> u32  [src/gpu/mod.rs]
 pick_experts(logits: &[f32], gate_up_scales: &[f32], down_scales: &[f32], homes: &[u32], mut plan: DisjointSlice<u32>, mut factors: DisjointSlice<f32>, mut counts: DisjointSlice<u32>)  [src/gpu/mod.rs]
 moe_combine(out: &[f32], factors: &[f32], shared: &[f32], gate_logit: &[f32], mut block: DisjointSlice<f32>)  [src/gpu/mod.rs]
+put(slots: &mut DisjointSlice<T>, index: usize, value: T)  [src/gpu/mod.rs]
+word_at(mailbox: &mut DisjointSlice<u32>, index: usize) -> u32  [src/gpu/mod.rs]
+compact_vram(picked_plan: &[u32], picked_factors: &[f32], plan: &mut DisjointSlice<u32>, factors: &mut DisjointSlice<f32>)  [src/gpu/mod.rs]
+split_for_host(picked_plan: &[u32], picked_factors: &[f32], x: &[f32], mut plan: DisjointSlice<u32>, mut factors: DisjointSlice<f32>, mut mailbox: DisjointSlice<u32>, group: u32)  [src/gpu/mod.rs]
+wait_for_host(mut mailbox: DisjointSlice<u32>, polls: u32)  [src/gpu/mod.rs]
+merge_from_host(mailbox: &[u32], output_at: u32, mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 sigmoid(x: f32) -> f32  [src/gpu/mod.rs]
 silu(x: f32) -> f32  [src/gpu/mod.rs]
 signed_root(gate: f32) -> f32  [src/gpu/mod.rs]
@@ -4804,17 +5427,24 @@ scaled_silu(x: &[f32], divisor: f32, mut out: DisjointSlice<f32>)  [src/gpu/mod.
 rms_norm_groups(x: &[f32], weight: &[f32], group: u32, eps: f32, mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 hyper_mix_sum(up: &[f32], normed: &[f32], hc_count: f32, columns: u32, mut mixed: DisjointSlice<f32>)  [src/gpu/mod.rs]
 hyper_inject(x: &[f32], block: &[f32], logits: &[f32], hc_count: f32, columns: u32, mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
+hyper_inject_norm(x: &[f32], block: &[f32], logits: &[f32], norm_weight: &[f32], eps: f32, mut out: DisjointSlice<f32>, mut normed: DisjointSlice<f32>)  [src/gpu/mod.rs]
 add(a: &[f32], b: &[f32], mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 ple_gated_value(key_normed: &[f32], query_normed: &[f32], value: &[f32], columns: u32, mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 conv_silu(x: &[f32], taps: &[f32], kernel_size: u32, dilation: u32, history: &[f32], mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 shift_history(x: &[f32], history: &[f32], mut next: DisjointSlice<f32>)  [src/gpu/mod.rs]
 softplus(x: f32) -> f32  [src/gpu/mod.rs]
 delta_net_step(mixed: &[f32], b: &[f32], a: &[f32], a_log: &[f32], dt_bias: &[f32], mut memory: DisjointSlice<f32>, mut core: DisjointSlice<f32>)  [src/gpu/mod.rs]
+delta_conv_columns(qkv: &[f32], taps: &[f32], kernel_size: u32, history: &[f32], columns: u32, mut conv: DisjointSlice<f32>)  [src/gpu/mod.rs]
+delta_history_commit(qkv: &[f32], kernel_size: u32, channels: u32, count: u32, layers: u32, mut history: DisjointSlice<f32>)  [src/gpu/mod.rs]
+delta_net_columns(conv: &[f32], heads: &[f32], shape: &[u32], columns: u32, mode: u32, mut memory: DisjointSlice<f32>, mut core: DisjointSlice<f32>)  [src/gpu/mod.rs]
 gated_rms_norm(core: &[f32], gate: &[f32], weight: &[f32], eps: f32, mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 split_query_gate(query_gate: &[f32], head_dim: u32, mut query: DisjointSlice<f32>, mut gate: DisjointSlice<f32>)  [src/gpu/mod.rs]
 rotary(values: &[f32], inv_freq: &[f32], position: &[u32], head_dim: u32, mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
+rotary_columns(values: &[f32], inv_freq: &[f32], positions: &[u32], head_dim: u32, mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 kv_append(src: &[f32], position: &[u32], mut cache: DisjointSlice<f32>)  [src/gpu/mod.rs]
+kv_append_columns(src: &[f32], positions: &[u32], mut cache: DisjointSlice<f32>)  [src/gpu/mod.rs]
 attend(query: &[f32], keys: &[f32], values: &[f32], head_dim: u32, kv_width: u32, position: &[u32], mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
+attend_columns(query: &[f32], keys: &[f32], values: &[f32], head_dim: u32, kv_width: u32, positions: &[u32], mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 mul_sigmoid(core: &[f32], gate: &[f32], mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 swiglu(gate: &[f32], up: &[f32], up_offset: u32, mut act: DisjointSlice<f32>)  [src/gpu/mod.rs]
 add_scaled(y: &[f32], scale: f32, mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
@@ -4822,8 +5452,11 @@ grouped_conv(x: &[f32], dynamic: &[f32], base: &[f32], stage: u32, group_size: u
 add_sigmoid_scaled(y: &[f32], gate_logit: &[f32], mut out: DisjointSlice<f32>)  [src/gpu/mod.rs]
 bf16_kernel_for(matrix: &Matrix) -> Bf16Kernel  [src/gpu/mod.rs]
 int8_kernel_for(matrix: &Matrix) -> Int8Kernel  [src/gpu/mod.rs]
+is_block_int8(matrix: &Matrix) -> bool  [src/gpu/mod.rs]
+pairs_in_one_launch(a: &Matrix, b: &Matrix) -> bool  [src/gpu/mod.rs]
 round_columns(what: &str, len: usize, per_column: usize) -> usize  [src/gpu/mod.rs]
 checked_columns(name: &str, matrix: &Matrix, x_len: usize, y_len: usize) -> usize  [src/gpu/mod.rs]
+matrix_bytes(matrix: &Matrix) -> usize  [src/gpu/mod.rs]
 PickHomes.since(&self, before: &PickHomes) -> PickHomes  [src/gpu/mod.rs]
 ExpertGroup.experts(&self) -> usize  [src/gpu/mod.rs]
 ExpertGroup.bytes(&self) -> usize  [src/gpu/mod.rs]
@@ -4834,9 +5467,11 @@ bf16_matrix_on_card(stream: &Stream, tensor: &Tensor, bytes: &[u8]) -> Result<Ma
 int8_matrix_on_card(stream: &Stream, tensor: &Tensor, bytes: &[u8]) -> Result<Matrix, String>  [src/gpu/mod.rs]
 int8_matrix(bytes: &[u8], cols: usize) -> Int8Rows  [src/gpu/mod.rs]
 Gpu.start() -> Result<Gpu, String>  [src/gpu/mod.rs]
+Gpu.options(&self) -> PlacementOptions  [src/gpu/mod.rs]
 Gpu.open(weights: &WeightSet) -> Result<Gpu, String>  [src/gpu/mod.rs]
 Gpu.open_with_use(weights: &WeightSet, expert_vram_bytes: Option<usize>, uses: Option<&ExpertUse>) -> Result<Gpu, String>  [src/gpu/mod.rs]
 Gpu.open_with_dflash(weights: &WeightSet, expert_vram_bytes: Option<usize>, uses: Option<&ExpertUse>, dflash: Option<&WeightSet>) -> Result<Gpu, String>  [src/gpu/mod.rs]
+Gpu.open_with_options(weights: &WeightSet, expert_vram_bytes: Option<usize>, uses: Option<&ExpertUse>, dflash: Option<&WeightSet>, options: PlacementOptions) -> Result<Gpu, String>  [src/gpu/mod.rs]
 Gpu.load_weights(&mut self, weights: &WeightSet, expert_vram_bytes: Option<usize>, uses: Option<&ExpertUse>, dflash: Option<&WeightSet>) -> Result<(), String>  [src/gpu/mod.rs]
 Gpu.load_groups(&mut self, weights: &WeightSet, groups: Vec<ExpertGroup>, expert_vram_bytes: Option<usize>, uses: Option<&ExpertUse>, dflash: Option<&WeightSet>) -> Result<(), String>  [src/gpu/mod.rs]
 Gpu.upload_weights(&mut self, weights: &WeightSet, eight_bit: bool, dflash: Option<&WeightSet>) -> Result<(), String>  [src/gpu/mod.rs]
@@ -4848,8 +5483,8 @@ Gpu.place_by_budget(&mut self, weights: &WeightSet, groups: Vec<ExpertGroup>, bu
 Gpu.place_each(&mut self, weights: &WeightSet, groups: Vec<ExpertGroup>, in_vram: &[Vec<bool>]) -> Result<(), String>  [src/gpu/mod.rs]
 Gpu.place_group(&mut self, weights: &WeightSet, group: ExpertGroup, in_vram: &[bool]) -> Result<(), String>  [src/gpu/mod.rs]
 Gpu.upload_vram(&self, group: &ExpertGroup, numbers: &[usize]) -> Result<Option<DeviceBuffer<u32>>, String>  [src/gpu/mod.rs]
-Gpu.pin_records(&self, group: &ExpertGroup, numbers: &[usize]) -> Result<Option<PinnedHostBuffer<u8>>, String>  [src/gpu/mod.rs]
-Gpu.insert_layer(&mut self, group: ExpertGroup, in_vram: &[bool], vram: Option<DeviceBuffer<u32>>, pinned: Option<PinnedHostBuffer<u8>>)  [src/gpu/mod.rs]
+Gpu.pin_records(&self, group: &ExpertGroup, numbers: &[usize], spare_slots: usize) -> Result<Option<PinnedHostBuffer<u8>>, String>  [src/gpu/mod.rs]
+Gpu.insert_layer(&mut self, group: ExpertGroup, in_vram: &[bool], vram: Option<DeviceBuffer<u32>>, pinned: Option<PinnedHostBuffer<u8>>, spare_slots: usize)  [src/gpu/mod.rs]
 Gpu.placement(&self) -> &Placement  [src/gpu/mod.rs]
 Gpu.read_matvec(&self, name: &str, x: &[f32], launch: impl FnOnce(&DeviceBuffer<f32>, &mut DeviceBuffer<f32>)) -> Vec<f32>  [src/gpu/mod.rs]
 Gpu.matvec(&self, name: &str, x: &[f32]) -> Vec<f32>  [src/gpu/mod.rs]
@@ -4858,18 +5493,27 @@ Gpu.matvec_int8_with(&self, name: &str, x: &[f32], kernel: Int8Kernel) -> Vec<f3
 Gpu.matmul_int8_with(&self, name: &str, x: &[f32], kernel: Int8Kernel) -> Vec<f32>  [src/gpu/mod.rs]
 Gpu.matrix(&self, name: &str) -> &Matrix  [src/gpu/mod.rs]
 Gpu.multiply(&self, name: &str, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>)  [src/gpu/mod.rs]
+Gpu.multiply_pair(&self, a: &str, b: &str, x: &DeviceBuffer<f32>, y_a: &mut DeviceBuffer<f32>, y_b: &mut DeviceBuffer<f32>)  [src/gpu/mod.rs]
 Gpu.launch_bf16(&self, kernel: Bf16Kernel, matrix: &Matrix, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>)  [src/gpu/mod.rs]
 Gpu.launch_int8(&self, kernel: Int8Kernel, matrix: &Matrix, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>)  [src/gpu/mod.rs]
 Gpu.launch_int8_matmul(&self, kernel: Int8Kernel, matrix: &Matrix, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>)  [src/gpu/mod.rs]
+Gpu.launch_int8_pair(&self, a: &Matrix, b: &Matrix, x: &DeviceBuffer<f32>, y_a: &mut DeviceBuffer<f32>, y_b: &mut DeviceBuffer<f32>)  [src/gpu/mod.rs]
 Gpu.matvec_bf16(&self, bytes: &[u8], rows: usize, cols: usize, x: &[f32]) -> Vec<f32>  [src/gpu/mod.rs]
 Gpu.multiply_bf16_expert(&self, bytes: &[u8], rows: usize, cols: usize, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>)  [src/gpu/mod.rs]
 Gpu.expert_work(&self, inner: usize, hidden: usize) -> Result<ExpertWork, String>  [src/gpu/mod.rs]
 Gpu.expert_layer(&self, group: &str) -> &ExpertLayer  [src/gpu/mod.rs]
 Gpu.choose_experts(&self, group: &str, router: &DeviceBuffer<f32>, work: &mut ExpertWork)  [src/gpu/mod.rs]
+Gpu.pick(&self, group: &str, router: &DeviceBuffer<f32>, plan: &mut DeviceBuffer<u32>, factors: &mut DeviceBuffer<f32>, counts: &mut HashMap<String, DeviceBuffer<u32>>)  [src/gpu/mod.rs]
+Gpu.host_fits(&self, work: &ExpertWork) -> bool  [src/gpu/mod.rs]
+Gpu.choose_experts_split(&self, group: &str, router: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, work: &mut ExpertWork)  [src/gpu/mod.rs]
+Gpu.merge_host_experts(&self, work: &mut ExpertWork)  [src/gpu/mod.rs]
+Gpu.check_host_experts(&self)  [src/gpu/mod.rs]
+Gpu.host(&self) -> Option<&HostExperts>  [src/gpu/mod.rs]
+Gpu.host_mut(&mut self) -> Option<&mut HostExperts>  [src/gpu/mod.rs]
 Gpu.count_tables(&self, work: &'a ExpertWork) -> Vec<(&'a String, &'a DeviceBuffer<u32>)>  [src/gpu/mod.rs]
 Gpu.read_counts(&self, work: &ExpertWork) -> ExpertUse  [src/gpu/mod.rs]
 Gpu.read_pick_homes(&self, work: &ExpertWork) -> PickHomes  [src/gpu/mod.rs]
-Gpu.pinned_view(&self, records: &PinnedHostBuffer<u8>) -> DeviceBuffer<u32>  [src/gpu/mod.rs]
+Gpu.pinned_view(&self, records: &PinnedHostBuffer<T>) -> DeviceBuffer<u32>  [src/gpu/mod.rs]
 Gpu.view_of(&self, buffer: &DeviceBuffer<T>, first: usize, len: usize) -> DeviceBuffer<T>  [src/gpu/mod.rs]
 Gpu.multiply_experts(&self, group: &str, x: &DeviceBuffer<f32>, work: &mut ExpertWork)  [src/gpu/mod.rs]
 Gpu.combine_experts(&self, work: &ExpertWork, shared: &DeviceBuffer<f32>, gate_logit: &DeviceBuffer<f32>, block: &mut DeviceBuffer<f32>)  [src/gpu/mod.rs]
@@ -4881,13 +5525,14 @@ Gpu.start_timer(&self)  [src/gpu/mod.rs]
 Gpu.timer_on(&self) -> bool  [src/gpu/mod.rs]
 Gpu.take_timings(&self) -> Timings  [src/gpu/mod.rs]
 Gpu.mark(&self, part: Part)  [src/gpu/mod.rs]
+Gpu.count_reads(&self, bytes: usize)  [src/gpu/mod.rs]
 Gpu.host_time(&self, part: Part, work: impl FnOnce() -> T) -> T  [src/gpu/mod.rs]
 Gpu.is_capturing(&self) -> bool  [src/gpu/mod.rs]
 Gpu.with_timer(&self, record: impl FnOnce(&mut Timer))  [src/gpu/mod.rs]
-Gpu.take_marks(&self) -> Vec<Part>  [src/gpu/mod.rs]
+Gpu.take_marks(&self) -> Vec<(Part, u64)>  [src/gpu/mod.rs]
 TokenGraph.drop(&mut self)  [src/gpu/mod.rs]
 Capture.drop(&mut self)  [src/gpu/mod.rs]
-reserve_bytes(dflash: bool) -> usize  [src/gpu/mod.rs]
+reserve_bytes(dflash: bool, low: bool) -> usize  [src/gpu/mod.rs]
 expert_budget(expert_vram_bytes: Option<usize>, reserve: usize) -> Result<usize, String>  [src/gpu/mod.rs]
 free_vram_bytes() -> Result<usize, String>  [src/gpu/mod.rs]
 expert_groups(weights: &WeightSet) -> Result<Vec<ExpertGroup<'_>>, String>  [src/gpu/mod.rs]
@@ -4902,12 +5547,18 @@ write_records(target: &mut [u8], group: &ExpertGroup, numbers: &[usize])  [src/g
 copy_expert(out: &mut [u8], source: &[u8], number: usize)  [src/gpu/mod.rs]
 group_name(tensor_name: &str) -> &str  [src/gpu/mod.rs]
 layer_number(group: &str) -> usize  [src/gpu/mod.rs]
+Steps.from_names(text: &str) -> Result<Steps, String>  [src/gpu/model.rs]
+Steps.from_list(text: &str) -> Result<Steps, String>  [src/gpu/model.rs]
+Steps.from_environment() -> Result<Steps, String>  [src/gpu/model.rs]
+Steps.swaps_on(&self) -> bool  [src/gpu/model.rs]
+unknown_step(bad: &str) -> String  [src/gpu/model.rs]
 GpuModel.open(dir: &str) -> Result<GpuModel, String>  [src/gpu/model.rs]
 GpuModel.open_with_budget(dir: &str, budget: Option<usize>) -> Result<GpuModel, String>  [src/gpu/model.rs]
 GpuModel.open_with_dflash(dir: &str, budget: Option<usize>, dflash_dir: Option<&str>) -> Result<GpuModel, String>  [src/gpu/model.rs]
 GpuModel.new_state(&self) -> GpuState  [src/gpu/model.rs]
 GpuModel.expert_use(&self, state: &GpuState) -> ExpertUse  [src/gpu/model.rs]
 GpuModel.pick_homes(&self, state: &GpuState) -> PickHomes  [src/gpu/model.rs]
+GpuModel.attention_read_bytes(&self, state: &GpuState) -> u64  [src/gpu/model.rs]
 GpuModel.start_timer(&self)  [src/gpu/model.rs]
 GpuModel.take_timings(&self) -> Timings  [src/gpu/model.rs]
 GpuModel.placement(&self) -> &Placement  [src/gpu/model.rs]
@@ -4923,9 +5574,14 @@ GpuModel.new_round(&self, columns: usize, check: bool) -> Round  [src/gpu/model.
 GpuModel.new_dflash_round(&self, config: &DflashConfig, columns: usize) -> DflashRound  [src/gpu/model.rs]
 GpuModel.new_fuse(&self, columns: usize) -> Fuse  [src/gpu/model.rs]
 GpuModel.new_check(&self, columns: usize) -> Check  [src/gpu/model.rs]
+GpuModel.quantized_input(&self, x: &DeviceBuffer<f32>, quantized: &'a mut Quantized) -> Option<&'a Quantized>  [src/gpu/model.rs]
 GpuModel.moe_scratch(&self, columns: usize) -> MoeScratch  [src/gpu/model.rs]
-GpuModel.delta_layers(&self) -> HashMap<usize, DeltaNetLayer>  [src/gpu/model.rs]
-GpuModel.delta_layer(&self) -> DeltaNetLayer  [src/gpu/model.rs]
+GpuModel.delta_pool(&self) -> DeltaPool  [src/gpu/model.rs]
+GpuModel.delta_layer_indices(&self) -> Vec<usize>  [src/gpu/model.rs]
+GpuModel.delta_layers(&self, pool: &DeltaPool) -> HashMap<usize, DeltaNetLayer>  [src/gpu/model.rs]
+GpuModel.delta_memory_len(&self) -> usize  [src/gpu/model.rs]
+GpuModel.delta_history_len(&self) -> usize  [src/gpu/model.rs]
+GpuModel.delta_heads_len(&self) -> usize  [src/gpu/model.rs]
 GpuModel.delta_scratch(&self, columns: usize, saves: bool) -> DeltaNetScratch  [src/gpu/model.rs]
 GpuModel.delta_channels(&self) -> usize  [src/gpu/model.rs]
 GpuModel.attention_layers(&self) -> HashMap<usize, AttentionLayer>  [src/gpu/model.rs]
@@ -4946,23 +5602,36 @@ GpuModel.add(&self, a: &DeviceBuffer<f32>, b: &DeviceBuffer<f32>, out: &mut Devi
 GpuModel.hyper_mix(&self, mix: &mut Mix, columns: usize, layer: usize, name: &str, x: &DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.final_mix(&self, state: &mut GpuState)  [src/gpu/model.rs]
 GpuModel.scores(&self, state: &mut GpuState) -> Vec<f32>  [src/gpu/model.rs]
+GpuModel.lm_head(&self, mix: &mut Mix, logits: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.mix(&self, mix: &mut Mix, columns: usize, prefix: &str, x: &DeviceBuffer<f32>)  [src/gpu/model.rs]
+GpuModel.read_normed(&self, mix: &mut Mix, prefix: &str, x: &DeviceBuffer<f32>)  [src/gpu/model.rs]
+GpuModel.finish_mix(&self, mix: &mut Mix, columns: usize, prefix: &str)  [src/gpu/model.rs]
 GpuModel.inject(&self, x: &DeviceBuffer<f32>, block: &DeviceBuffer<f32>, logits: &DeviceBuffer<f32>, columns: usize, out: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.run_layer(&self, kept: &mut Kept, round: &mut Round, layer: usize)  [src/gpu/model.rs]
+GpuModel.inject_norm(&self, mix: &mut Mix, x: &DeviceBuffer<f32>, block: &DeviceBuffer<f32>, out: &mut DeviceBuffer<f32>, norm: &str)  [src/gpu/model.rs]
+GpuModel.next_read_norm(&self, layer: usize, check: Option<&Check>) -> Option<String>  [src/gpu/model.rs]
 GpuModel.save_tap(&self, dflash: &mut Option<DflashRound>, layer: usize, columns: usize, mixed: &DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.block_output(&self, layer: usize, kept: &mut Kept, delta: &'a mut DeltaNetScratch, attention: &'a mut AttentionScratch, columns: usize, x: &DeviceBuffer<f32>) -> &'a DeviceBuffer<f32>  [src/gpu/model.rs]
 GpuModel.delta_net(&self, layer: usize, state: &mut DeltaNetLayer, delta: &mut DeltaNetScratch, columns: usize, x: &DeviceBuffer<f32>)  [src/gpu/model.rs]
+GpuModel.delta_net_pooled(&self, layer: usize, state: &mut DeltaNetLayer, pool: &DeltaPool, delta: &mut DeltaNetScratch, columns: usize, x: &DeviceBuffer<f32>)  [src/gpu/model.rs]
+GpuModel.delta_logs(&self, pool: &DeltaPool, index: usize, columns: usize) -> DeltaLogs  [src/gpu/model.rs]
+GpuModel.delta_conv_pooled(&self, layer: usize, state: &mut DeltaNetLayer, logs: &mut DeltaLogs, delta: &DeltaNetScratch, columns: usize)  [src/gpu/model.rs]
+GpuModel.delta_step_pooled(&self, state: &mut DeltaNetLayer, pool: &DeltaPool, logs: &DeltaLogs, delta: &mut DeltaNetScratch, columns: usize)  [src/gpu/model.rs]
 GpuModel.delta_conv(&self, layer: usize, state: &mut DeltaNetLayer, delta: &mut DeltaNetScratch, columns: usize)  [src/gpu/model.rs]
 GpuModel.delta_step(&self, layer: usize, state: &mut DeltaNetLayer, delta: &mut DeltaNetScratch, columns: usize)  [src/gpu/model.rs]
 GpuModel.delta_gated_norm(&self, layer: usize, delta: &mut DeltaNetScratch)  [src/gpu/model.rs]
 GpuModel.attention(&self, layer: usize, cache: &mut AttentionLayer, scratch: &mut AttentionScratch, columns: usize, x: &DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.attention_column(&self, cache: &mut AttentionLayer, scratch: &mut AttentionScratch, index: usize, columns: usize)  [src/gpu/model.rs]
+GpuModel.attention_columns(&self, cache: &mut AttentionLayer, scratch: &mut AttentionScratch)  [src/gpu/model.rs]
 GpuModel.split_query_gate(&self, scratch: &mut AttentionScratch)  [src/gpu/model.rs]
 GpuModel.rotary(&self, values: &DeviceBuffer<f32>, position: &DeviceBuffer<u32>, out: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.rotary_with(&self, values: &DeviceBuffer<f32>, inv_freq: &DeviceBuffer<f32>, head_dim: usize, position: &DeviceBuffer<u32>, out: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.kv_append(&self, src: &DeviceBuffer<f32>, position: &DeviceBuffer<u32>, cache: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.attend(&self, query: &DeviceBuffer<f32>, cache: &AttentionLayer, position: &DeviceBuffer<u32>, core: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.attend_with(&self, query: &DeviceBuffer<f32>, cache: &AttentionLayer, head_dim: usize, kv_width: usize, position: &DeviceBuffer<u32>, core: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
+GpuModel.rotary_columns(&self, values: &DeviceBuffer<f32>, inv_freq: &DeviceBuffer<f32>, head_dim: usize, positions: &DeviceBuffer<u32>, out: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
+GpuModel.kv_append_columns(&self, src: &DeviceBuffer<f32>, positions: &DeviceBuffer<u32>, cache: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
+GpuModel.attend_columns(&self, query: &DeviceBuffer<f32>, cache: &AttentionLayer, positions: &DeviceBuffer<u32>, core: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.mul_sigmoid(&self, scratch: &mut AttentionScratch)  [src/gpu/model.rs]
 GpuModel.moe(&self, kept: &mut Kept, scratch: &mut MoeScratch, layer: usize, x: &DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.read_router(&self, host: &mut PinnedHostBuffer<f32>, router: &DeviceBuffer<f32>)  [src/gpu/model.rs]
@@ -4975,11 +5644,19 @@ GpuModel.swiglu(&self, gate: &DeviceBuffer<f32>, up: &DeviceBuffer<f32>, up_offs
 GpuModel.add_scaled(&self, y: &DeviceBuffer<f32>, scale: f32, out: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.add_sigmoid_scaled(&self, y: &DeviceBuffer<f32>, gate_logit: &DeviceBuffer<f32>, out: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.stage_round(&self, kept: &mut Kept, round: &mut Round, tokens: &[u32])  [src/gpu/model.rs]
+GpuModel.stage_head(&self, position: usize, inputs: &mut Inputs, tokens: &[u32])  [src/gpu/model.rs]
+GpuModel.stage_ple_rows(&self, kept: &mut Kept, inputs: &mut Inputs, tokens: &[u32])  [src/gpu/model.rs]
+GpuModel.stage_rows_at_once(&self, kept: &mut Kept, inputs: &mut Inputs, tokens: &[u32])  [src/gpu/model.rs]
+GpuModel.stage_rows_per_token(&self, kept: &mut Kept, inputs: &mut Inputs, tokens: &[u32])  [src/gpu/model.rs]
 GpuModel.upload_inputs(&self, round: &mut Round)  [src/gpu/model.rs]
+GpuModel.upload_head(&self, round: &mut Round)  [src/gpu/model.rs]
+GpuModel.upload_ple_rows(&self, round: &mut Round)  [src/gpu/model.rs]
 GpuModel.upload_fuse_embedding(&self, round: &mut Round)  [src/gpu/model.rs]
 GpuModel.copy_back(&self, source: &DeviceBuffer<T>, target: &mut DeviceBuffer<T>)  [src/gpu/model.rs]
 GpuModel.upload(&self, host: &PinnedHostBuffer<T>, device: &mut DeviceBuffer<T>)  [src/gpu/model.rs]
 GpuModel.run_round(&self, kept: &mut Kept, round: &mut Round, out: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
+GpuModel.run_layers(&self, kept: &mut Kept, round: &mut Round, layers: Range<usize>)  [src/gpu/model.rs]
+GpuModel.run_after_layers(&self, kept: &mut Kept, round: &mut Round, out: &mut DeviceBuffer<f32>)  [src/gpu/model.rs]
 GpuModel.fill_context(&self, drafter: &Dflash, fill: &mut DflashRound)  [src/gpu/model.rs]
 GpuModel.run_dflash_fill(&self, kept: &mut Kept, round: &mut Round)  [src/gpu/model.rs]
 GpuModel.run_check(&self, round: &mut Round)  [src/gpu/model.rs]
@@ -4987,7 +5664,11 @@ GpuModel.gather_hidden(&self, round: &mut Round, previous: &DeviceBuffer<f32>)  
 GpuModel.fuse(&self, round: &mut Round)  [src/gpu/model.rs]
 GpuModel.run_mtp(&self, kept: &mut Kept, round: &mut Round)  [src/gpu/model.rs]
 GpuModel.capture_round(&self, kept: &mut Kept, round: &mut Round, out: &mut DeviceBuffer<f32>) -> TokenGraph  [src/gpu/model.rs]
+GpuModel.capture_head(&self, kept: &mut Kept, round: &mut Round, split: usize) -> TokenGraph  [src/gpu/model.rs]
+GpuModel.capture_tail(&self, kept: &mut Kept, round: &mut Round, out: &mut DeviceBuffer<f32>, split: usize) -> TokenGraph  [src/gpu/model.rs]
 GpuModel.feed_lane(&self, kept: &mut Kept, round: &mut Round, out: &mut DeviceBuffer<f32>, tokens: &[u32], capture: bool)  [src/gpu/model.rs]
+GpuModel.feed_whole(&self, kept: &mut Kept, round: &mut Round, out: &mut DeviceBuffer<f32>, tokens: &[u32], capture: bool)  [src/gpu/model.rs]
+GpuModel.feed_overlapped(&self, kept: &mut Kept, round: &mut Round, out: &mut DeviceBuffer<f32>, tokens: &[u32], split: usize)  [src/gpu/model.rs]
 GpuModel.finish_round(&self, kept: &mut Kept, columns: usize)  [src/gpu/model.rs]
 GpuModel.feed_in_round(&self, state: &mut GpuState, tokens: &[u32], capture: bool)  [src/gpu/model.rs]
 GpuModel.feed_round_with(&self, state: &mut GpuState, tokens: &[u32], capture: bool)  [src/gpu/model.rs]
@@ -4998,6 +5679,8 @@ GpuModel.check(&self, state: &mut GpuState, tokens: &[u32]) -> Vec<Vec<f32>>  [s
 GpuModel.check_eager(&self, state: &mut GpuState, tokens: &[u32]) -> Vec<Vec<f32>>  [src/gpu/model.rs]
 GpuModel.check_with(&self, state: &mut GpuState, tokens: &[u32], capture: bool) -> Vec<Vec<f32>>  [src/gpu/model.rs]
 GpuModel.check_rows(&self, round: &Round) -> Vec<Vec<f32>>  [src/gpu/model.rs]
+GpuModel.settle(&self, state: &mut GpuState)  [src/gpu/model.rs]
+GpuModel.commit_delta(&self, kept: &mut Kept, count: usize)  [src/gpu/model.rs]
 GpuModel.keep(&self, state: &mut GpuState, count: usize)  [src/gpu/model.rs]
 GpuModel.roll_back(&self, state: &mut GpuState, pending: &Pending, count: usize)  [src/gpu/model.rs]
 GpuModel.stage_draft(&self, kept: &Kept, round: &mut Round, token: u32)  [src/gpu/model.rs]
@@ -5047,15 +5730,40 @@ ranking(a: &(u32, f32), b: &(u32, f32)) -> Ordering  [src/gpu/selector.rs]
 best_candidate(options: &[(u32, f32)], before: &[f32], projected: &[f32], successor: &[u8]) -> (u32, f32)  [src/gpu/selector.rs]
 path_score(before: &[f32], projected: &[f32], after: &[f32]) -> f32  [src/gpu/selector.rs]
 codebook_row(codebook: &[u8], id: u32, rank: usize) -> Vec<f32>  [src/gpu/selector.rs]
+Usage.new(layers: usize, experts: usize) -> Usage  [src/gpu/swaps.rs]
+Usage.add_round(&mut self, picks: &[Vec<u32>])  [src/gpu/swaps.rs]
+Usage.choose(&self, in_vram: &[Vec<bool>], spares: &[usize], most: usize) -> Vec<Swap>  [src/gpu/swaps.rs]
+layer_swaps(layer: usize, usage: &[f32], in_vram: &[bool], spares: usize) -> Vec<Found>  [src/gpu/swaps.rs]
+SwapLayer.new(group: String, homes: Vec<u32>, spare: Vec<usize>) -> SwapLayer  [src/gpu/swaps.rs]
+Swaps.new(copy: Arc<Stream>) -> Swaps  [src/gpu/swaps.rs]
+Swaps.add_layer(&mut self, layer: SwapLayer)  [src/gpu/swaps.rs]
+Swaps.restart_counts(&mut self)  [src/gpu/swaps.rs]
+Swaps.take_picks(&mut self, totals: &[Vec<u32>]) -> Vec<Vec<u32>>  [src/gpu/swaps.rs]
+land(swaps: &mut Swaps) -> bool  [src/gpu/swaps.rs]
+slot_of(home: u32) -> usize  [src/gpu/swaps.rs]
+copy_out_of_vram(card: &ExpertLayer, copy: &Stream, vram_slot: usize, spare: usize)  [src/gpu/swaps.rs]
+copy_into_vram(card: &ExpertLayer, copy: &Stream, pinned_slot: usize, vram_slot: usize)  [src/gpu/swaps.rs]
+Gpu.swap_round(&self, work: &ExpertWork)  [src/gpu/swaps.rs]
+Gpu.start_swaps(&self, swaps: &mut Swaps) -> bool  [src/gpu/swaps.rs]
+Gpu.start_move(&self, copy: &Stream, layer: &mut SwapLayer, swap: Swap) -> Landing  [src/gpu/swaps.rs]
+Gpu.write_homes(&self, swaps: &Swaps)  [src/gpu/swaps.rs]
+tiles_fit(inner: usize, hidden: usize) -> bool  [src/gpu/tiles.rs]
+Gpu.multiply_expert_tiles(&self, group: &str, x: &DeviceBuffer<f32>, work: &mut ExpertWork)  [src/gpu/tiles.rs]
+Gpu.gate_up_tiles(&self, group: &str, x: &DeviceBuffer<f32>, work: &mut ExpertWork)  [src/gpu/tiles.rs]
+Gpu.down_tiles(&self, group: &str, work: &mut ExpertWork)  [src/gpu/tiles.rs]
 Part.name(self) -> &'static str  [src/gpu/timer.rs]
 Part.is_card(self) -> bool  [src/gpu/timer.rs]
 Timings.ms(&self, part: Part) -> f64  [src/gpu/timer.rs]
+Timings.bytes(&self, part: Part) -> u64  [src/gpu/timer.rs]
 Timings.add(&mut self, part: Part, milliseconds: f64)  [src/gpu/timer.rs]
+Timings.add_bytes(&mut self, part: Part, bytes: u64)  [src/gpu/timer.rs]
 Timer.clear_plan(&mut self)  [src/gpu/timer.rs]
-Timer.take_plan(&mut self) -> Vec<Part>  [src/gpu/timer.rs]
+Timer.take_plan(&mut self) -> Vec<(Part, u64)>  [src/gpu/timer.rs]
+Timer.count_reads(&mut self, bytes: u64)  [src/gpu/timer.rs]
 Timer.mark(&mut self, stream: &Stream, part: Part)  [src/gpu/timer.rs]
-Timer.collect(&mut self, marks: &[Part], waited: Duration)  [src/gpu/timer.rs]
+Timer.collect(&mut self, marks: &[(Part, u64)], waited: Duration)  [src/gpu/timer.rs]
 Timer.add_host(&mut self, part: Part, elapsed: Duration)  [src/gpu/timer.rs]
+Timer.add_bytes(&mut self, part: Part, bytes: u64)  [src/gpu/timer.rs]
 Timer.take(&mut self) -> Timings  [src/gpu/timer.rs]
 to_milliseconds(elapsed: Duration) -> f64  [src/gpu/timer.rs]
 posix_fadvise(fd: i32, offset: i64, length: i64, advice: i32) -> i32  [src/weights.rs]
