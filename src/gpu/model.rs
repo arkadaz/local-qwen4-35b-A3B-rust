@@ -7456,4 +7456,108 @@ mod tests {
         std::fs::remove_dir_all(&folder).expect("remove the test folder");
         std::fs::remove_dir_all(&dflash).expect("remove the test folder");
     }
+
+    #[test]
+    fn paged_warp_attention_matches_f32_across_multiple_pages() {
+        let gpu = crate::gpu::Gpu::start().expect("start GPU");
+        let head_dim = 256usize;
+        let kv_heads = 2usize;
+        let q_heads = 4usize;
+        let kv_width = kv_heads * head_dim;
+        let q_width = q_heads * head_dim;
+        let total = 600usize;
+        let mut kv = super::PagedAttentionLayer::new(&gpu.stream, kv_width);
+        let all_pos: Vec<u32> = (0..total as u32).collect();
+        kv.ensure_positions(&gpu.stream, &all_pos);
+
+        let mut host_k = vec![0.0f32; total * kv_width];
+        let mut host_v = vec![0.0f32; total * kv_width];
+        for t in 0..total {
+            for i in 0..kv_width {
+                let k = (((t * 13 + i * 7) % 97) as f32 - 48.0) * 0.03;
+                let v = (((t * 17 + i * 11) % 89) as f32 - 44.0) * 0.03;
+                host_k[t * kv_width + i] = k;
+                host_v[t * kv_width + i] = v;
+            }
+            let k_dev =
+                DeviceBuffer::from_host(&gpu.stream, &host_k[t * kv_width..(t + 1) * kv_width])
+                    .expect("upload k row");
+            let v_dev =
+                DeviceBuffer::from_host(&gpu.stream, &host_v[t * kv_width..(t + 1) * kv_width])
+                    .expect("upload v row");
+            let pos_dev = DeviceBuffer::from_host(&gpu.stream, &[t as u32]).expect("upload pos");
+            unsafe {
+                gpu.module
+                    .kv_append_paged(
+                        &gpu.stream,
+                        crate::gpu::launch_blocks(kv_width, 256),
+                        &k_dev,
+                        &pos_dev,
+                        &kv.keys_ptrs,
+                    )
+                    .expect("append k");
+                gpu.module
+                    .kv_append_paged(
+                        &gpu.stream,
+                        crate::gpu::launch_blocks(kv_width, 256),
+                        &v_dev,
+                        &pos_dev,
+                        &kv.values_ptrs,
+                    )
+                    .expect("append v");
+            }
+        }
+
+        let mut query = vec![0.0f32; q_width];
+        for (i, slot) in query.iter_mut().enumerate() {
+            *slot = (((i * 29) % 73) as f32 - 36.0) * 0.04;
+        }
+        let q_dev = DeviceBuffer::from_host(&gpu.stream, &query).expect("upload q");
+        let pos_dev =
+            DeviceBuffer::from_host(&gpu.stream, &[(total - 1) as u32]).expect("upload q pos");
+        let mut out_dev = DeviceBuffer::<f32>::zeroed(&gpu.stream, q_width).expect("alloc out");
+        unsafe {
+            gpu.module
+                .attend_paged(
+                    &gpu.stream,
+                    crate::gpu::launch_blocks(q_heads, head_dim),
+                    &q_dev,
+                    &kv.keys_ptrs,
+                    &kv.values_ptrs,
+                    head_dim as u32,
+                    kv_width as u32,
+                    &pos_dev,
+                    &mut out_dev,
+                )
+                .expect("attend_paged");
+        }
+        let got = out_dev.to_host_vec(&gpu.stream).expect("read out");
+
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let heads_per_kv = q_heads / kv_heads;
+        let mut want = vec![0.0f32; q_width];
+        for h in 0..q_heads {
+            let kv_first = (h / heads_per_kv) * head_dim;
+            let qh = &query[h * head_dim..(h + 1) * head_dim];
+            let mut scores = Vec::with_capacity(total);
+            let mut max_s = f32::NEG_INFINITY;
+            for t in 0..total {
+                let kh = &host_k[t * kv_width + kv_first..t * kv_width + kv_first + head_dim];
+                let dot: f32 = qh.iter().zip(kh).map(|(a, b)| a * b).sum();
+                let s = dot * scale;
+                max_s = max_s.max(s);
+                scores.push(s);
+            }
+            let exps: Vec<f32> = scores.iter().map(|s| (s - max_s).exp()).collect();
+            let sum_e: f32 = exps.iter().sum();
+            for t in 0..total {
+                let w = exps[t] / sum_e;
+                let vh = &host_v[t * kv_width + kv_first..t * kv_width + kv_first + head_dim];
+                for d in 0..head_dim {
+                    want[h * head_dim + d] += w * vh[d];
+                }
+            }
+        }
+        assert_close(&got, &want, "256-dim multi-page warp attend_paged");
+    }
 }

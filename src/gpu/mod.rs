@@ -27,7 +27,7 @@ use cuda_device::{
 use dflash::{PREDECESSOR, SUCCESSOR};
 use expert_use::{ExpertUse, placing_order};
 use host_experts::HostExperts;
-use kv::{DFLASH_WINDOW, KV_PAGE_MASK, KV_PAGE_SHIFT};
+use kv::{DFLASH_WINDOW, KV_PAGE_MASK, KV_PAGE_SHIFT, KV_PAGE_TOKENS};
 use rayon::prelude::*;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -81,10 +81,11 @@ pub const DELTA_STEP: u32 = 1;
 pub const DELTA_COMMIT: u32 = 2;
 pub const CHOSEN_EXPERTS: usize = 8;
 pub const ROUND_WIDTH: usize = 8;
-pub const PREFILL_CHUNK: usize = 128;
+pub const PREFILL_CHUNK: usize = 512;
+pub const CHUNK_BATCH: usize = 16;
 pub const CHUNK_SLOTS: usize = PREFILL_CHUNK * CHOSEN_EXPERTS;
 const MAX_CHUNK_EXPERTS: usize = 512;
-pub const MAX_CHUNK_BATCHES: usize = MAX_CHUNK_EXPERTS + CHUNK_SLOTS / ROUND_WIDTH;
+pub const MAX_CHUNK_BATCHES: usize = MAX_CHUNK_EXPERTS + CHUNK_SLOTS / CHUNK_BATCH;
 pub const CHUNK_BATCH_WORDS: usize = 5;
 const MOST_DISTINCT: usize = ROUND_WIDTH * CHOSEN_EXPERTS;
 const FACTOR_DOWN: usize = MOST_DISTINCT;
@@ -852,11 +853,11 @@ pub mod kernels {
     }
 
     #[device]
-    fn reduce_columns(sums: [f32; ROUND_WIDTH], columns: usize) -> [f32; ROUND_WIDTH] {
-        let mut totals = [0.0f32; ROUND_WIDTH];
+    fn reduce_columns<const N: usize>(sums: [f32; N], columns: usize) -> [f32; N] {
+        let mut totals = [0.0f32; N];
         let mut column = 0;
         #[unroll]
-        while column < ROUND_WIDTH {
+        while column < N {
             if column < columns {
                 totals[column] = warp::reduce_sum_f32(sums[column]);
             }
@@ -865,8 +866,8 @@ pub mod kernels {
         totals
     }
 
-    fn reduce_half_columns(sums: [f32; ROUND_WIDTH], columns: usize) -> [f32; ROUND_WIDTH] {
-        let mut totals = [0.0f32; ROUND_WIDTH];
+    fn reduce_half_columns<const N: usize>(sums: [f32; N], columns: usize) -> [f32; N] {
+        let mut totals = [0.0f32; N];
         for (column, total) in totals.iter_mut().enumerate() {
             if column < columns {
                 *total = half_warp_sum(sums[column]);
@@ -2685,8 +2686,9 @@ pub mod kernels {
         let experts = gate_up_scales.len();
         let columns = columns as usize;
         let tid = thread::threadIdx_x() as usize;
-        if tid < columns {
-            let row_start = tid * experts;
+        let mut col = tid;
+        while col < columns {
+            let row_start = col * experts;
             let mut chosen = [0usize; CHOSEN_EXPERTS];
             let mut chosen_logits = [f32::NEG_INFINITY; CHOSEN_EXPERTS];
             for rank in 0..CHOSEN_EXPERTS {
@@ -2715,7 +2717,7 @@ pub mod kernels {
             for rank in 0..CHOSEN_EXPERTS {
                 let w = (chosen_logits[rank] - largest).exp();
                 sum += w;
-                let idx = tid * CHOSEN_EXPERTS + rank;
+                let idx = col * CHOSEN_EXPERTS + rank;
                 unsafe {
                     (&raw mut PICKS[idx]).write(chosen[rank] as u16);
                     (&raw mut WEIGHTS[idx]).write(w);
@@ -2723,12 +2725,13 @@ pub mod kernels {
             }
             let inv_sum = 1.0 / sum;
             for rank in 0..CHOSEN_EXPERTS {
-                let idx = tid * CHOSEN_EXPERTS + rank;
+                let idx = col * CHOSEN_EXPERTS + rank;
                 unsafe {
                     let w = (&raw const WEIGHTS[idx]).read();
                     (&raw mut WEIGHTS[idx]).write(w * inv_sum);
                 }
             }
+            col += BLOCK_THREADS;
         }
         thread::sync_threads();
         if tid == 0 {
@@ -2754,7 +2757,7 @@ pub mod kernels {
                 let mut offset = 0usize;
                 while offset < count {
                     let rem = count - offset;
-                    let take = if rem < ROUND_WIDTH { rem } else { ROUND_WIDTH };
+                    let take = if rem < CHUNK_BATCH { rem } else { CHUNK_BATCH };
                     let b_at = batch_cursor * CHUNK_BATCH_WORDS;
                     unsafe {
                         batch_tasks.as_mut_ptr().add(b_at).write(home);
@@ -2767,7 +2770,7 @@ pub mod kernels {
                         batch_tasks.as_mut_ptr().add(b_at + 4).write(down_bits);
                     }
                     batch_cursor += 1;
-                    offset += ROUND_WIDTH;
+                    offset += CHUNK_BATCH;
                 }
                 slot_cursor += count;
             }
@@ -2845,12 +2848,12 @@ pub mod kernels {
             let gate_scales = scales_at + row * row_blocks;
             let up_scales = scales_at + (inner + row) * row_blocks;
             let vectors = row_bytes / VECTOR_BYTES;
-            let mut batch_tokens = [0usize; ROUND_WIDTH];
+            let mut batch_tokens = [0usize; CHUNK_BATCH];
             for k in 0..count {
                 batch_tokens[k] = slot_tokens[slot_start + k] as usize;
             }
-            let mut gate = [0.0f32; ROUND_WIDTH];
-            let mut up = [0.0f32; ROUND_WIDTH];
+            let mut gate = [0.0f32; CHUNK_BATCH];
+            let mut up = [0.0f32; CHUNK_BATCH];
             let mut vector = lane;
             while vector < vectors {
                 let first_quad = vector * QUADS_PER_VECTOR;
@@ -2945,7 +2948,7 @@ pub mod kernels {
             let scales_at = down_scales_at + row * row_blocks;
             let quads_per_slot = inner / FLOATS_PER_QUAD;
             let vectors = row_bytes / VECTOR_BYTES;
-            let mut sums = [0.0f32; ROUND_WIDTH];
+            let mut sums = [0.0f32; CHUNK_BATCH];
             let mut vector = lane_in_half;
             while vector < vectors {
                 let block = scales_at + vector * BLOCKS_PER_VECTOR;
@@ -3070,16 +3073,16 @@ pub mod kernels {
     }
 
     #[device]
-    fn attend_over_paged_cache(
+    fn attend_over_paged_cache_scalar(
         query_head: *const f32,
         scores: *mut f32,
         key_ptrs: &[u64],
         value_ptrs: &[u64],
         layout: [usize; 4],
         positions: usize,
+        scale: f32,
     ) -> f32 {
-        let [head_dim, kv_width, kv_first, within] = layout;
-        let scale = 1.0 / (head_dim as f32).sqrt();
+        let [_head_dim, kv_width, kv_first, within] = layout;
         let mut largest = f32::NEG_INFINITY;
         let mut tile_start = 0;
         while tile_start < positions {
@@ -3138,6 +3141,133 @@ pub mod kernels {
             tile_start += SCORE_TILE;
         }
         acc / total
+    }
+
+    #[device]
+    fn attend_over_paged_cache(
+        query_head: *const f32,
+        scores: *mut f32,
+        key_ptrs: &[u64],
+        value_ptrs: &[u64],
+        layout: [usize; 4],
+        positions: usize,
+    ) -> f32 {
+        let [head_dim, kv_width, kv_first, within] = layout;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        if head_dim < WARP_SIZE || !head_dim.is_multiple_of(WARP_SIZE) {
+            return attend_over_paged_cache_scalar(
+                query_head, scores, key_ptrs, value_ptrs, layout, positions, scale,
+            );
+        }
+        let warps = head_dim / WARP_SIZE;
+        let warp_id = within / WARP_SIZE;
+        let lane = within % WARP_SIZE;
+        let mut running_max = f32::NEG_INFINITY;
+        let mut running_sum = 0.0f32;
+        let mut acc = 0.0f32;
+        let mut page_idx = 0usize;
+        while page_idx * KV_PAGE_TOKENS < positions {
+            let page_start = page_idx * KV_PAGE_TOKENS;
+            let remaining = positions - page_start;
+            let page_len = if remaining < KV_PAGE_TOKENS {
+                remaining
+            } else {
+                KV_PAGE_TOKENS
+            };
+            let k_base = key_ptrs[page_idx];
+            let v_base = value_ptrs[page_idx];
+            let mut local_max = f32::NEG_INFINITY;
+            if k_base == 0 {
+                let mut t = within;
+                while t < page_len {
+                    unsafe { *scores.add(t) = 0.0 };
+                    t += head_dim;
+                }
+                if page_len > 0 {
+                    local_max = 0.0;
+                }
+            } else {
+                let k_ptr = k_base as *const u16;
+                let mut p = warp_id;
+                while p < page_len {
+                    let k_row = unsafe { k_ptr.add(p * kv_width + kv_first) };
+                    let mut dot = 0.0f32;
+                    let mut d = lane;
+                    while d < head_dim {
+                        let k_val = from_f16(unsafe { *k_row.add(d) });
+                        dot += unsafe { *query_head.add(d) } * k_val;
+                        d += WARP_SIZE;
+                    }
+                    let s = warp::reduce_sum_f32(dot) * scale;
+                    if lane == 0 {
+                        unsafe { *scores.add(p) = s };
+                    }
+                    if s > local_max {
+                        local_max = s;
+                    }
+                    p += warps;
+                }
+            }
+            let mut wmax = local_max;
+            let mut off = (WARP_SIZE / 2) as u32;
+            while off > 0 {
+                let other = warp::shuffle_xor_f32(wmax, off);
+                if other > wmax {
+                    wmax = other;
+                }
+                off >>= 1;
+            }
+            if lane == 0 {
+                unsafe { *scores.add(KV_PAGE_TOKENS + warp_id) = wmax };
+            }
+            thread::sync_threads();
+            let mut tile_max = f32::NEG_INFINITY;
+            for w in 0..warps {
+                let m = unsafe { *scores.add(KV_PAGE_TOKENS + w) };
+                if m > tile_max {
+                    tile_max = m;
+                }
+            }
+            let new_max = running_max.max(tile_max);
+            let rescale = if running_max == f32::NEG_INFINITY {
+                0.0
+            } else {
+                (running_max - new_max).exp()
+            };
+            let mut local_sum = 0.0f32;
+            let mut t = within;
+            while t < page_len {
+                let w = (unsafe { *scores.add(t) } - new_max).exp();
+                unsafe { *scores.add(t) = w };
+                local_sum += w;
+                t += head_dim;
+            }
+            let wsum = warp::reduce_sum_f32(local_sum);
+            thread::sync_threads();
+            if lane == 0 {
+                unsafe { *scores.add(KV_PAGE_TOKENS + warp_id) = wsum };
+            }
+            thread::sync_threads();
+            let mut tile_sum = 0.0f32;
+            for w in 0..warps {
+                tile_sum += unsafe { *scores.add(KV_PAGE_TOKENS + w) };
+            }
+            running_max = new_max;
+            running_sum = running_sum * rescale + tile_sum;
+            acc *= rescale;
+            if v_base != 0 {
+                let v_ptr = v_base as *const u16;
+                let v_col = unsafe { v_ptr.add(kv_first + within) };
+                for t in 0..page_len {
+                    let w = unsafe { *scores.add(t) };
+                    let v_val = from_f16(unsafe { *v_col.add(t * kv_width) });
+                    acc += w * v_val;
+                }
+            }
+            thread::sync_threads();
+            page_idx += 1;
+        }
+        acc / running_sum
     }
 
     #[kernel]
