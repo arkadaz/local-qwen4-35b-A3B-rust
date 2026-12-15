@@ -15,10 +15,11 @@ use local_llm::tool_calls::{
 };
 use serde::Deserialize;
 use serde_json::{Number, Value, json};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
@@ -576,7 +577,7 @@ fn streamed_answer(
         }
     });
     Sse::new(UnboundedReceiverStream::new(rx))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(5)))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(2)))
         .into_response()
 }
 
@@ -770,9 +771,11 @@ fn answer_job(full: &Tokenizer, engine: &mut GpuEngine<'_>, job: &Job) -> Option
 
 fn finish_job(job: Job, answer: Answer, started: Instant) {
     let summary = format!(
-        "request {}: done, {} new tokens, {}, {:.1} s",
+        "request {}: done, {} new tokens, {}/{} drafts, {}, {:.1} s",
         job.id,
         answer.new_tokens,
+        answer.accepted,
+        answer.drafted,
         finish_name(&answer.finish),
         started.elapsed().as_secs_f64()
     );
@@ -842,13 +845,87 @@ fn load_disk_checkpoint(
     }
 }
 
+struct SaveJob {
+    path: std::path::PathBuf,
+    label: &'static str,
+    tag: String,
+    tokens: usize,
+    ckpt: local_llm::gpu::model::PrefixCheckpoint,
+}
+
+struct DiskWriter {
+    state: Arc<(Mutex<VecDeque<SaveJob>>, Condvar)>,
+}
+
+impl DiskWriter {
+    fn start(stream: Arc<cuda_core::Stream>) -> DiskWriter {
+        let state = Arc::new((Mutex::new(VecDeque::<SaveJob>::new()), Condvar::new()));
+        let worker = Arc::clone(&state);
+        thread::spawn(move || {
+            loop {
+                let job = {
+                    let (lock, cond) = &*worker;
+                    let mut queue = lock.lock().expect("lock the save queue");
+                    while queue.is_empty() {
+                        queue = cond.wait(queue).expect("wait for a save");
+                    }
+                    queue.pop_front().expect("a queued save")
+                };
+                let bytes = match job.ckpt.to_bytes(&job.tag, &stream) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        eprintln!("{} cache encode failed: {err}", job.label);
+                        continue;
+                    }
+                };
+                match write_checkpoint_bytes(&job.path, &bytes) {
+                    Ok(()) => eprintln!(
+                        "saved {} cache: {} tokens ({})",
+                        job.label,
+                        job.tokens,
+                        job.path.display()
+                    ),
+                    Err(err) => eprintln!("{} cache save failed: {err}", job.label),
+                }
+            }
+        });
+        DiskWriter { state }
+    }
+
+    fn queue(&self, job: SaveJob) {
+        let (lock, cond) = &*self.state;
+        let mut queue = lock.lock().expect("lock the save queue");
+        if let Some(pending) = queue.iter_mut().find(|pending| pending.path == job.path) {
+            *pending = job;
+        } else {
+            queue.push_back(job);
+        }
+        cond.notify_one();
+    }
+}
+
+fn write_checkpoint_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
+    }
+    let tmp = path.with_extension("ckpt.tmp");
+    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("create {tmp:?}: {e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("write {tmp:?}: {e}"))?;
+    file.flush().map_err(|e| format!("flush cache: {e}"))?;
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {tmp:?} -> {path:?}: {e}"))
+}
+
 fn sync_disk_checkpoint(
     path: &Option<std::path::PathBuf>,
-    label: &str,
+    label: &'static str,
     tag: &str,
     ckpt: Option<&local_llm::gpu::model::PrefixCheckpoint>,
     saved_ptr: &mut usize,
     saved_len: &mut usize,
+    writer: &DiskWriter,
 ) {
     let (p, c) = match (path.as_ref(), ckpt) {
         (Some(p), Some(c)) => (p, c),
@@ -857,16 +934,15 @@ fn sync_disk_checkpoint(
     let ptr = std::ptr::from_ref(c) as usize;
     let len = c.tokens.len();
     if ptr != *saved_ptr || len != *saved_len {
-        match c.save_to_path(p, tag) {
-            Ok(()) => {
-                *saved_ptr = ptr;
-                *saved_len = len;
-                eprintln!("saved {label} cache: {len} tokens ({})", p.display());
-            }
-            Err(err) => {
-                eprintln!("{label} cache save failed: {err}");
-            }
-        }
+        *saved_ptr = ptr;
+        *saved_len = len;
+        writer.queue(SaveJob {
+            path: p.clone(),
+            label,
+            tag: tag.to_string(),
+            tokens: len,
+            ckpt: c.clone(),
+        });
     }
 }
 
@@ -915,6 +991,10 @@ fn main() {
     let mut saved_sess_len = engine
         .latest_session_checkpoint()
         .map_or(0, |c| c.tokens.len());
+    let save_stream = engine
+        .checkpoint_stream()
+        .expect("create the checkpoint stream");
+    let writer = DiskWriter::start(save_stream);
     for job in jobs {
         run_job(job, |job| answer_job(&full, &mut engine, job));
         sync_disk_checkpoint(
@@ -924,6 +1004,7 @@ fn main() {
             engine.static_checkpoint(),
             &mut saved_ckpt_ptr,
             &mut saved_ckpt_len,
+            &writer,
         );
         sync_disk_checkpoint(
             &session_path,
@@ -932,6 +1013,7 @@ fn main() {
             engine.latest_session_checkpoint(),
             &mut saved_sess_ptr,
             &mut saved_sess_len,
+            &writer,
         );
     }
     server.join().expect("the server thread stopped");

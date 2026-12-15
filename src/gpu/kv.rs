@@ -280,6 +280,52 @@ impl PagedAttentionLayer {
         }
     }
 
+    /// Move KV pages that fell back to pinned host RAM back into VRAM while free
+    /// VRAM allows, so long-context decode does not read them over PCIe.
+    pub fn promote_host_pages(&mut self, stream: &Stream) -> usize {
+        let slab_bytes = self.format.slab_bytes(self.width, self.head_dim);
+        let page_bytes = 2 * slab_bytes;
+        let mut promoted = 0usize;
+        for page_idx in 0..self.pages.len() {
+            let Some(pair) = self.pages[page_idx].as_ref() else {
+                continue;
+            };
+            if pair.keys.is_vram() && pair.values.is_vram() {
+                continue;
+            }
+            if page_idx >= VRAM_KV_PAGES_PER_LAYER
+                || !free_vram_bytes().is_some_and(|free| free > page_bytes + VRAM_KV_MIN_FREE_BYTES)
+            {
+                break;
+            }
+            let keys_bytes = pair.keys.read_all_sync();
+            let values_bytes = pair.values.read_all_sync();
+            let mut keys = match DeviceBuffer::<u8>::zeroed(stream, slab_bytes) {
+                Ok(buffer) => buffer,
+                Err(_) => break,
+            };
+            let mut values = match DeviceBuffer::<u8>::zeroed(stream, slab_bytes) {
+                Ok(buffer) => buffer,
+                Err(_) => break,
+            };
+            keys.copy_from_host(stream, &keys_bytes)
+                .expect("copy KV key page into VRAM");
+            values
+                .copy_from_host(stream, &values_bytes)
+                .expect("copy KV value page into VRAM");
+            let promoted_pair = Arc::new(PagePair {
+                keys: KvSlab::Vram(keys),
+                values: KvSlab::Vram(values),
+            });
+            self.install_page(stream, page_idx, promoted_pair);
+            promoted += 1;
+        }
+        if promoted > 0 {
+            self.sync_ptr_tables(stream);
+        }
+        promoted
+    }
+
     pub fn snapshot_shared_up_to(
         &self,
         stream: &Stream,
@@ -565,5 +611,47 @@ impl DflashCache {
             values: DeviceBuffer::<f32>::zeroed(stream, len).expect("allocate DFlash value ring"),
             width,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KvFormat, KvSlab, PagePair, PagedAttentionLayer};
+    use crate::gpu::Gpu;
+    use cuda_core::PinnedHostBuffer;
+    use std::sync::Arc;
+
+    #[test]
+    fn promote_host_pages_moves_pinned_pages_to_vram_keeping_their_bytes() {
+        let gpu = Gpu::start().expect("start GPU");
+        let stream = &gpu.stream;
+        let mut layer = PagedAttentionLayer::with_format(stream, 32, 16, KvFormat::Fp8);
+        layer.ensure_positions(stream, &[0]);
+        let keys: Vec<f32> = (0..32).map(|i| (i as f32 + 1.0) * 0.5).collect();
+        layer.write_keys_at_host(stream, 0, &keys);
+        let before = layer.read_keys_at(stream, 0);
+        let pair = layer.pages[0].as_ref().expect("page").clone();
+        let key_bytes = pair.keys.read_all(stream);
+        let value_bytes = pair.values.read_all(stream);
+        let mut host_keys = PinnedHostBuffer::<u8>::zeroed(stream.context(), key_bytes.len())
+            .expect("pin host keys");
+        host_keys.as_mut_slice().copy_from_slice(&key_bytes);
+        let mut host_values = PinnedHostBuffer::<u8>::zeroed(stream.context(), value_bytes.len())
+            .expect("pin host values");
+        host_values.as_mut_slice().copy_from_slice(&value_bytes);
+        let host_pair = Arc::new(PagePair {
+            keys: KvSlab::Host(host_keys),
+            values: KvSlab::Host(host_values),
+        });
+        layer.install_page(stream, 0, host_pair);
+        assert_eq!(layer.host_pages(), 1);
+
+        let promoted = layer.promote_host_pages(stream);
+
+        assert_eq!(promoted, 1);
+        assert_eq!(layer.host_pages(), 0);
+        assert_eq!(layer.vram_pages(), 1);
+        let got = layer.read_keys_at(stream, 0);
+        assert_eq!(got, before);
     }
 }

@@ -245,7 +245,18 @@ impl PrefixCheckpoint {
         }
     }
 
-    pub fn save_to_path(&self, path: &std::path::Path, tag: &str) -> Result<(), String> {
+    pub fn to_bytes(&self, tag: &str, stream: &Stream) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::with_capacity(self.kv_bytes() + (64 << 20));
+        self.write_to(&mut bytes, tag, stream)?;
+        Ok(bytes)
+    }
+
+    pub fn save_to_path(
+        &self,
+        path: &std::path::Path,
+        tag: &str,
+        stream: &Stream,
+    ) -> Result<(), String> {
         use std::io::Write;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
@@ -253,6 +264,18 @@ impl PrefixCheckpoint {
         let tmp = path.with_extension("ckpt.tmp");
         let file = std::fs::File::create(&tmp).map_err(|e| format!("create {tmp:?}: {e}"))?;
         let mut w = std::io::BufWriter::with_capacity(4 << 20, file);
+        self.write_to(&mut w, tag, stream)?;
+        w.flush().map_err(|e| format!("flush cache: {e}"))?;
+        drop(w);
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename {tmp:?} -> {path:?}: {e}"))
+    }
+
+    fn write_to(
+        &self,
+        mut w: &mut impl std::io::Write,
+        tag: &str,
+        stream: &Stream,
+    ) -> Result<(), String> {
         w.write_all(b"LLMCKPT2")
             .map_err(|e| format!("write magic: {e}"))?;
         write_str(&mut w, tag)?;
@@ -289,8 +312,8 @@ impl PrefixCheckpoint {
                     for page in pages {
                         match page {
                             Some(pair) => {
-                                let kb = pair.keys.read_all_sync();
-                                let vb = pair.values.read_all_sync();
+                                let kb = pair.keys.read_all(stream);
+                                let vb = pair.values.read_all(stream);
                                 write_u8_slice(&mut w, &kb)?;
                                 write_u8_slice(&mut w, &vb)?;
                             }
@@ -319,9 +342,7 @@ impl PrefixCheckpoint {
                 .write_all(&[0u8])
                 .map_err(|e| format!("write kv flag: {e}"))?,
         }
-        w.flush().map_err(|e| format!("flush cache: {e}"))?;
-        drop(w);
-        std::fs::rename(&tmp, path).map_err(|e| format!("rename {tmp:?} -> {path:?}: {e}"))
+        Ok(())
     }
 
     pub fn load_from_path(path: &std::path::Path, expected_tag: &str) -> Result<Self, String> {
@@ -845,6 +866,14 @@ impl GpuModel {
         }
     }
 
+    pub fn checkpoint_stream(&self) -> Result<Arc<Stream>, String> {
+        self.gpu
+            .stream
+            .context()
+            .new_stream()
+            .map_err(|e| format!("create checkpoint stream: {e:?}"))
+    }
+
     pub fn cache_tag(&self) -> String {
         format!(
             "ctx={}|page={}|df={}|h={}|l={}|v={}|attn={}|delta={}|dflash={}",
@@ -991,6 +1020,39 @@ impl GpuModel {
                 None => panic!("requested KV restore for checkpoint without KV snapshot"),
             }
         }
+    }
+
+    /// Free the chunk prefill scratch (idle after prefill) and use the freed VRAM
+    /// to move any host-spilled KV pages back onto the card before decode starts.
+    pub fn release_chunk_and_promote(&self, state: &mut GpuState) -> usize {
+        let host_pages: usize = state
+            .kept
+            .attention
+            .values()
+            .map(|cache| cache.host_pages())
+            .sum();
+        if host_pages == 0 {
+            return 0;
+        }
+        if state.chunk.is_some() {
+            self.gpu
+                .stream
+                .synchronize()
+                .expect("sync before releasing chunk scratch");
+            state.chunk = None;
+        }
+        let mut promoted = 0usize;
+        for cache in state.kept.attention.values_mut() {
+            promoted += cache.promote_host_pages(&self.gpu.stream);
+        }
+        if promoted > 0 {
+            self.gpu
+                .stream
+                .synchronize()
+                .expect("sync after promoting KV pages");
+            eprintln!("promoted {promoted} KV pages from pinned host to VRAM");
+        }
+        promoted
     }
 
     pub fn expert_use(&self, state: &GpuState) -> ExpertUse {
@@ -8233,8 +8295,17 @@ mod tests {
 
         let ckpt_path = std::path::PathBuf::from(&folder).join("static-prefix.ckpt");
         let tag = model.cache_tag();
-        ckpt.save_to_path(&ckpt_path, &tag)
+        ckpt.save_to_path(&ckpt_path, &tag, &model.gpu.stream)
             .expect("save prefix checkpoint to disk");
+        let bytes_path = std::path::PathBuf::from(&folder).join("encoded-prefix.ckpt");
+        std::fs::write(
+            &bytes_path,
+            ckpt.to_bytes(&tag, &model.gpu.stream)
+                .expect("encode prefix checkpoint"),
+        )
+        .expect("write encoded checkpoint");
+        super::PrefixCheckpoint::load_from_path(&bytes_path, &tag)
+            .expect("load encoded checkpoint from disk");
         let loaded_ckpt = super::PrefixCheckpoint::load_from_path(&ckpt_path, &tag)
             .expect("load prefix checkpoint from disk");
         assert!(super::PrefixCheckpoint::load_from_path(&ckpt_path, "wrong-tag").is_err());

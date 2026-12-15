@@ -5,8 +5,10 @@ use crate::gpu::expert_use::ExpertUse;
 use crate::gpu::kv::DFLASH_WINDOW;
 use crate::gpu::model::{GpuModel, GpuState, PrefixCheckpoint};
 use crate::gpu::{PREFILL_CHUNK, PickHomes, ROUND_WIDTH};
+use cuda_core::Stream;
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
 use tokenizers::Tokenizer;
 
 const CHECKPOINT_STRIDE: usize = PREFILL_CHUNK;
@@ -33,6 +35,15 @@ pub fn open_model() -> Result<GpuModel, String> {
 }
 
 pub const MOST_DRAFTS: usize = ROUND_WIDTH - 1;
+
+fn adaptive_drafts_from_env() -> bool {
+    !matches!(
+        std::env::var_os("LOCAL_LLM_ADAPTIVE_DRAFTS")
+            .as_deref()
+            .and_then(|v| v.to_str()),
+        Some("0")
+    )
+}
 
 pub struct CommandLine<'a> {
     pub drafts: usize,
@@ -106,6 +117,7 @@ pub struct GpuEngine<'a> {
     model: &'a GpuModel,
     state: GpuState,
     drafts: usize,
+    adaptive_drafts: bool,
     static_ckpt: Option<PrefixCheckpoint>,
     session_kv_ckpts: VecDeque<PrefixCheckpoint>,
     ring_ckpts: VecDeque<PrefixCheckpoint>,
@@ -123,6 +135,7 @@ impl<'a> GpuEngine<'a> {
             model,
             state: model.new_state(),
             drafts,
+            adaptive_drafts: adaptive_drafts_from_env(),
             static_ckpt: None,
             session_kv_ckpts: VecDeque::new(),
             ring_ckpts: VecDeque::new(),
@@ -237,6 +250,10 @@ impl<'a> GpuEngine<'a> {
         true
     }
 
+    pub fn checkpoint_stream(&self) -> Result<Arc<Stream>, String> {
+        self.model.checkpoint_stream()
+    }
+
     pub fn static_checkpoint(&self) -> Option<&PrefixCheckpoint> {
         self.static_ckpt.as_ref()
     }
@@ -268,9 +285,10 @@ impl Engine for GpuEngine<'_> {
     }
 
     fn draft(&mut self, id: u32) -> Vec<u32> {
-        let mut guesses = match self.model.has_dflash() {
-            true => self.model.draft_block_adaptive(&mut self.state, id),
-            false => vec![self.model.draft(&mut self.state, id)],
+        let mut guesses = match (self.model.has_dflash(), self.adaptive_drafts) {
+            (true, true) => self.model.draft_block_adaptive(&mut self.state, id),
+            (true, false) => self.model.draft_block(&mut self.state, id),
+            (false, _) => vec![self.model.draft(&mut self.state, id)],
         };
         guesses.truncate(self.drafts);
         guesses
@@ -367,6 +385,7 @@ impl Engine for GpuEngine<'_> {
                 }
             }
         }
+        self.model.release_chunk_and_promote(&mut self.state);
         if total > 64 {
             self.push_ring_checkpoint(self.model.checkpoint(&self.state, false));
         }
