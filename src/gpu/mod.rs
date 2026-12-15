@@ -8,6 +8,7 @@ pub mod swaps;
 pub mod tiles;
 pub mod timer;
 
+use crate::cpu::expert_int8::CHUNK_VALUES;
 use crate::cpu::model::CONTEXT_LIMIT;
 use crate::cpu::ngram::GATE_FLOOR;
 use crate::formats::{
@@ -24,8 +25,9 @@ use cuda_device::{
 };
 use dflash::{PREDECESSOR, SUCCESSOR};
 use expert_use::{ExpertUse, placing_order};
+use host_experts::HostExperts;
 use rayon::prelude::*;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -86,6 +88,21 @@ const PLAN_COLUMNS: usize = 1;
 const PLAN_HOMES: usize = 2;
 const PLAN_RANKS: usize = PLAN_HOMES + MOST_DISTINCT;
 const PLAN_LEN: usize = PLAN_RANKS + MOST_DISTINCT * ROUND_WIDTH;
+const BOX_SEQUENCE: usize = 0;
+const BOX_DONE: usize = 1;
+const BOX_ERROR: usize = 2;
+const BOX_GROUP: usize = 3;
+const BOX_PLAN: usize = 4;
+const BOX_FACTORS: usize = BOX_PLAN + PLAN_LEN;
+const BOX_SERVED: usize = BOX_FACTORS + FACTORS;
+const BOX_INPUT: usize = BOX_SERVED + MOST_DISTINCT;
+const WAIT_POLLS: u32 = 20_000_000;
+fn box_output(hidden: usize) -> usize {
+    BOX_INPUT + ROUND_WIDTH * hidden
+}
+fn box_words(hidden: usize) -> usize {
+    box_output(hidden) + MOST_DISTINCT * hidden
+}
 pub const PINNED_HOME: u32 = 1 << 31;
 pub const MTP_PREFIX: &str = "mtp.";
 pub const DFLASH_PREFIX: &str = "dflash.";
@@ -1609,6 +1626,125 @@ pub mod kernels {
         *slot = sum + sigmoid(gate_logit[column]) * shared[i];
     }
 
+    fn put<T>(slots: &mut DisjointSlice<T>, index: usize, value: T) {
+        if index < slots.len() {
+            unsafe { slots.as_mut_ptr().add(index).write(value) };
+        }
+    }
+
+    fn word_at(mailbox: &mut DisjointSlice<u32>, index: usize) -> u32 {
+        if index < mailbox.len() {
+            unsafe { mailbox.as_mut_ptr().add(index).read_volatile() }
+        } else {
+            0
+        }
+    }
+
+    fn compact_vram(
+        picked_plan: &[u32],
+        picked_factors: &[f32],
+        plan: &mut DisjointSlice<u32>,
+        factors: &mut DisjointSlice<f32>,
+    ) {
+        let distinct = picked_plan[PLAN_COUNT] as usize;
+        let mut vram = 0;
+        for position in 0..distinct {
+            let home = picked_plan[PLAN_HOMES + position];
+            if (home & PINNED_HOME) == 0 {
+                put(plan, PLAN_HOMES + vram, home);
+                for column in 0..ROUND_WIDTH {
+                    let rank = picked_plan[PLAN_RANKS + position * ROUND_WIDTH + column];
+                    put(plan, PLAN_RANKS + vram * ROUND_WIDTH + column, rank);
+                }
+                put(factors, vram, picked_factors[position]);
+                put(
+                    factors,
+                    FACTOR_DOWN + vram,
+                    picked_factors[FACTOR_DOWN + position],
+                );
+                vram += 1;
+            }
+        }
+        put(plan, PLAN_COUNT, vram as u32);
+        put(plan, PLAN_COLUMNS, picked_plan[PLAN_COLUMNS]);
+    }
+
+    #[kernel]
+    pub fn split_for_host(
+        picked_plan: &[u32],
+        picked_factors: &[f32],
+        x: &[f32],
+        mut plan: DisjointSlice<u32>,
+        mut factors: DisjointSlice<f32>,
+        mut mailbox: DisjointSlice<u32>,
+        group: u32,
+    ) {
+        let t = thread::threadIdx_x() as usize;
+        let mut index = t;
+        while index < picked_plan.len() {
+            put(&mut mailbox, BOX_PLAN + index, picked_plan[index]);
+            index += BLOCK_THREADS;
+        }
+        index = t;
+        while index < picked_factors.len() {
+            put(
+                &mut mailbox,
+                BOX_FACTORS + index,
+                picked_factors[index].to_bits(),
+            );
+            if index >= FACTOR_WEIGHT {
+                put(&mut factors, index, picked_factors[index]);
+            }
+            index += BLOCK_THREADS;
+        }
+        index = t;
+        while index < x.len() {
+            put(&mut mailbox, BOX_INPUT + index, x[index].to_bits());
+            index += BLOCK_THREADS;
+        }
+        index = t;
+        while index < MOST_DISTINCT {
+            put(&mut mailbox, BOX_SERVED + index, 0);
+            index += BLOCK_THREADS;
+        }
+        cuda_device::fence::threadfence_system();
+        thread::sync_threads();
+        if t == 0 {
+            compact_vram(picked_plan, picked_factors, &mut plan, &mut factors);
+            put(&mut mailbox, BOX_GROUP, group);
+            let sequence = word_at(&mut mailbox, BOX_SEQUENCE) + 1;
+            put(&mut mailbox, BOX_SEQUENCE, sequence);
+        }
+    }
+
+    #[kernel]
+    pub fn wait_for_host(mut mailbox: DisjointSlice<u32>, polls: u32) {
+        let sequence = word_at(&mut mailbox, BOX_SEQUENCE);
+        let mut left = polls;
+        while word_at(&mut mailbox, BOX_DONE) != sequence {
+            if left == 0 {
+                put(&mut mailbox, BOX_ERROR, 1);
+                return;
+            }
+            left -= 1;
+            unsafe { cuda_device::barrier::nanosleep(1000) };
+        }
+    }
+
+    #[kernel]
+    pub fn merge_from_host(mailbox: &[u32], output_at: u32, mut out: DisjointSlice<f32>) {
+        let index = thread::index_1d();
+        let i = index.get();
+        let hidden = out.len() / MOST_DISTINCT;
+        let slot = match out.get_mut(index) {
+            Some(slot) => slot,
+            None => return,
+        };
+        if mailbox[BOX_SERVED + i / hidden] != 0 {
+            *slot = f32::from_bits(mailbox[output_at as usize + i]);
+        }
+    }
+
     fn sigmoid(x: f32) -> f32 {
         1.0 / (1.0 + (-x).exp())
     }
@@ -2556,6 +2692,7 @@ pub struct Gpu {
     stream: Arc<Stream>,
     module: kernels::LoadedModule,
     matrices: HashMap<String, Matrix>,
+    host: OnceCell<HostExperts>,
     experts: HashMap<String, ExpertLayer>,
     placement: Placement,
     options: PlacementOptions,
@@ -2675,6 +2812,8 @@ struct ExpertLayer {
 pub struct ExpertWork {
     plan: DeviceBuffer<u32>,
     factors: DeviceBuffer<f32>,
+    picked_plan: DeviceBuffer<u32>,
+    picked_factors: DeviceBuffer<f32>,
     act: DeviceBuffer<f32>,
     out: DeviceBuffer<f32>,
     counts: HashMap<String, DeviceBuffer<u32>>,
@@ -2841,6 +2980,7 @@ impl Gpu {
             stream,
             module,
             matrices: HashMap::new(),
+            host: OnceCell::new(),
             experts: HashMap::new(),
             placement: Placement::default(),
             options: PlacementOptions::default(),
@@ -3491,6 +3631,14 @@ impl Gpu {
             Ok(buffer) => buffer,
             Err(error) => return Err(format!("allocate the expert factors: {error:?}")),
         };
+        let picked_plan = match DeviceBuffer::<u32>::zeroed(&self.stream, PLAN_LEN) {
+            Ok(buffer) => buffer,
+            Err(error) => return Err(format!("allocate the picked plan: {error:?}")),
+        };
+        let picked_factors = match DeviceBuffer::<f32>::zeroed(&self.stream, FACTORS) {
+            Ok(buffer) => buffer,
+            Err(error) => return Err(format!("allocate the picked factors: {error:?}")),
+        };
         let act = match DeviceBuffer::<f32>::zeroed(&self.stream, MOST_DISTINCT * inner) {
             Ok(buffer) => buffer,
             Err(error) => return Err(format!("allocate the expert activations: {error:?}")),
@@ -3511,6 +3659,8 @@ impl Gpu {
         Ok(ExpertWork {
             plan,
             factors,
+            picked_plan,
+            picked_factors,
             act,
             out,
             counts,
@@ -3525,14 +3675,30 @@ impl Gpu {
     }
 
     pub fn choose_experts(&self, group: &str, router: &DeviceBuffer<f32>, work: &mut ExpertWork) {
+        self.pick(
+            group,
+            router,
+            &mut work.plan,
+            &mut work.factors,
+            &mut work.counts,
+        );
+    }
+
+    fn pick(
+        &self,
+        group: &str,
+        router: &DeviceBuffer<f32>,
+        plan: &mut DeviceBuffer<u32>,
+        factors: &mut DeviceBuffer<f32>,
+        counts: &mut HashMap<String, DeviceBuffer<u32>>,
+    ) {
         let layer = self.expert_layer(group);
         round_columns(
             "the router scores",
             router.len(),
             layer.gate_up_scales.len(),
         );
-        let counts = work
-            .counts
+        let counts = counts
             .get_mut(group)
             .expect("the work counts every expert group");
         unsafe {
@@ -3543,12 +3709,104 @@ impl Gpu {
                 &layer.gate_up_scales,
                 &layer.down_scales,
                 &layer.homes,
-                &mut work.plan,
-                &mut work.factors,
+                plan,
+                factors,
                 counts,
             )
         }
         .expect("launch pick_experts");
+    }
+
+    pub fn host_fits(&self, work: &ExpertWork) -> bool {
+        let hidden = work.out.len() / MOST_DISTINCT;
+        let inner = work.act.len() / MOST_DISTINCT;
+        hidden.is_multiple_of(CHUNK_VALUES) && inner.is_multiple_of(CHUNK_VALUES)
+    }
+
+    pub fn choose_experts_split(
+        &self,
+        group: &str,
+        router: &DeviceBuffer<f32>,
+        x: &DeviceBuffer<f32>,
+        work: &mut ExpertWork,
+    ) {
+        let layer = self.expert_layer(group);
+        let hidden = work.out.len() / MOST_DISTINCT;
+        let inner = work.act.len() / MOST_DISTINCT;
+        let host = self.host.get_or_init(|| {
+            let mailbox = PinnedHostBuffer::<u32>::zeroed(self.stream.context(), box_words(hidden))
+                .expect("pin the CPU experts' mailbox");
+            HostExperts::start(mailbox, hidden, inner).expect("start the CPU experts")
+        });
+        host.register(
+            layer_number(group) as u32,
+            layer.pinned.as_ref(),
+            layer.record_bytes,
+        );
+        self.pick(
+            group,
+            router,
+            &mut work.picked_plan,
+            &mut work.picked_factors,
+            &mut work.counts,
+        );
+        let mut mailbox = self.pinned_view(host.mailbox());
+        unsafe {
+            self.module.split_for_host(
+                &self.stream,
+                launch_blocks(1, BLOCK_THREADS),
+                &work.picked_plan,
+                &work.picked_factors,
+                x,
+                &mut work.plan,
+                &mut work.factors,
+                &mut mailbox,
+                layer_number(group) as u32,
+            )
+        }
+        .expect("launch split_for_host");
+    }
+
+    pub fn merge_host_experts(&self, work: &mut ExpertWork) {
+        let host = self
+            .host
+            .get()
+            .expect("the CPU experts started by choose_experts_split");
+        let hidden = work.out.len() / MOST_DISTINCT;
+        let mut mailbox = self.pinned_view(host.mailbox());
+        unsafe {
+            self.module
+                .wait_for_host(&self.stream, launch_blocks(1, 1), &mut mailbox, WAIT_POLLS)
+        }
+        .expect("launch wait_for_host");
+        unsafe {
+            self.module.merge_from_host(
+                &self.stream,
+                LaunchConfig::for_num_elems(work.out.len() as u32),
+                &mailbox,
+                box_output(hidden) as u32,
+                &mut work.out,
+            )
+        }
+        .expect("launch merge_from_host");
+    }
+
+    pub fn check_host_experts(&self) {
+        let host = match self.host.get() {
+            Some(host) => host,
+            None => return,
+        };
+        host.check();
+    }
+
+    #[cfg(test)]
+    fn host(&self) -> Option<&HostExperts> {
+        self.host.get()
+    }
+
+    #[cfg(test)]
+    fn host_mut(&mut self) -> Option<&mut HostExperts> {
+        self.host.get_mut()
     }
 
     fn count_tables<'a>(&self, work: &'a ExpertWork) -> Vec<(&'a String, &'a DeviceBuffer<u32>)> {
@@ -3605,8 +3863,11 @@ impl Gpu {
         picks
     }
 
-    fn pinned_view(&self, records: &PinnedHostBuffer<u8>) -> DeviceBuffer<u32> {
-        let bytes = records.len();
+    fn pinned_view<T: cuda_core::DeviceCopy>(
+        &self,
+        records: &PinnedHostBuffer<T>,
+    ) -> DeviceBuffer<u32> {
+        let bytes = records.len() * std::mem::size_of::<T>();
         let storage = unsafe {
             RawDeviceBuffer::borrowed_from_raw_parts(
                 records.as_ptr() as u64,
@@ -4886,7 +5147,7 @@ mod tests {
         );
     }
 
-    fn eight_per_token() -> Config {
+    pub(super) fn eight_per_token() -> Config {
         let json = std::fs::read_to_string(format!("{TINY_KEY_DIR}/model/config.json"))
             .expect("the tiny config is there");
         let mut config = Config::from_json(&json).expect("the tiny config reads");

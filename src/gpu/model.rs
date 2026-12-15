@@ -6,9 +6,9 @@ use super::tiles::tiles_fit;
 use super::timer::{Part, Timings};
 use super::{
     BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CONV_STAGES, DELTA_COMMIT, DELTA_SLICES, DELTA_STEP,
-    DELTA_WINDOW, DFLASH_PREFIX, ExpertWork, F32_BYTES, Gpu, MAX_HEAD_DIM, MIB, PickHomes,
-    Placement, PlacementOptions, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER, STATE_SLICE, TokenGraph,
-    launch_blocks,
+    DELTA_WINDOW, DFLASH_PREFIX, ExpertWork, F32_BYTES, Gpu, MAX_HEAD_DIM, MIB, MTP_PREFIX,
+    PickHomes, Placement, PlacementOptions, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER, STATE_SLICE,
+    TokenGraph, launch_blocks,
 };
 use crate::cpu::check::top_index;
 use crate::cpu::config::{Config, LayerKind};
@@ -1989,7 +1989,14 @@ impl GpuModel {
         let group = mlp_name(layer, "experts");
         self.shared_expert(scratch, layer, x);
         self.gpu.mark(Part::SharedExpert);
-        self.gpu.choose_experts(&group, &scratch.router, experts);
+        let on_host =
+            self.steps.cpu_experts && !group.starts_with(MTP_PREFIX) && self.gpu.host_fits(experts);
+        if on_host {
+            self.gpu
+                .choose_experts_split(&group, &scratch.router, x, experts);
+        } else {
+            self.gpu.choose_experts(&group, &scratch.router, experts);
+        }
         if self.steps.expert_tiles
             && layer != MTP_LAYER
             && tiles_fit(self.config.moe_intermediate_size, self.config.hidden_size)
@@ -1997,6 +2004,9 @@ impl GpuModel {
             self.gpu.multiply_expert_tiles(&group, x, experts);
         } else {
             self.gpu.multiply_experts(&group, x, experts);
+        }
+        if on_host {
+            self.gpu.merge_host_experts(experts);
         }
         self.gpu.combine_experts(
             experts,
@@ -2586,6 +2596,7 @@ impl GpuModel {
 
     fn finish_round(&self, kept: &mut Kept, columns: usize) {
         self.gpu.stream.synchronize().expect("wait for the GPU");
+        self.gpu.check_host_experts();
         if self.steps.swaps_on() {
             self.gpu.swap_round(&kept.experts);
         }
