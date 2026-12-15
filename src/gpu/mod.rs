@@ -84,6 +84,7 @@ pub const DELTA_STEP: u32 = 1;
 pub const DELTA_COMMIT: u32 = 2;
 pub const CHOSEN_EXPERTS: usize = 8;
 pub const ROUND_WIDTH: usize = 8;
+pub const CHUNK_COLUMNS: usize = 64;
 pub const PREFILL_CHUNK: usize = 1536;
 pub const CHUNK_BATCH: usize = 16;
 pub const CHUNK_SLOTS: usize = PREFILL_CHUNK * CHOSEN_EXPERTS;
@@ -810,6 +811,853 @@ pub mod kernels {
             } else {
                 write_dense_totals(totals, columns, row, rows, row_scales[row], &mut y_a);
             }
+        }
+    }
+
+    #[kernel]
+    pub fn dense_matmul_columns(
+        w: &[u32],
+        row_scales: &[f32],
+        q: &[u32],
+        chunk_start: u32,
+        accumulate: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let row = thread::blockIdx_x() as usize * WARPS_PER_BLOCK
+            + thread::threadIdx_x() as usize / WARP_SIZE;
+        let rows = row_scales.len();
+        if row >= rows {
+            return;
+        }
+        let weights = match as_vectors::<U32x4>(w) {
+            Some(weights) => weights,
+            None => return,
+        };
+        let codes = match as_vectors::<U32x4>(q) {
+            Some(codes) => codes,
+            None => return,
+        };
+        let cols = WORD_BYTES * w.len() / rows;
+        let columns = y.len() / rows;
+        let groups = cols / VECTOR_BYTES;
+        let lanes = DENSE_CHUNK / VECTOR_BYTES;
+        let chunks = cols / DENSE_CHUNK;
+        let lane = warp::lane_id() as usize;
+        let scales = &q[columns * cols / WORD_BYTES..];
+        const MAX_CHUNKS: usize = 8;
+        let first_chunk = chunk_start as usize;
+        let mut cached = [[0u32; WORDS_PER_VECTOR]; MAX_CHUNKS];
+        let mut local = 0usize;
+        #[unroll]
+        while local < MAX_CHUNKS {
+            let chunk = first_chunk + local;
+            if chunk < chunks {
+                cached[local] = weights[row * groups + chunk * lanes + lane].0;
+            }
+            local += 1;
+        }
+        let mut base = 0usize;
+        while base < columns {
+            let take = (columns - base).min(ROUND_WIDTH);
+            let mut sums = [0.0f32; ROUND_WIDTH];
+            let mut local = 0usize;
+            #[unroll]
+            while local < MAX_CHUNKS {
+                let chunk = first_chunk + local;
+                if chunk < chunks {
+                    let weight = cached[local];
+                    let mut column = 0usize;
+                    #[unroll]
+                    while column < ROUND_WIDTH {
+                        if column < take {
+                            let col = base + column;
+                            let code = codes[col * groups + chunk * lanes + lane].0;
+                            let lane_dot = dense_dot(weight, code);
+                            let block_dot = lane_dot + warp::shuffle_xor(lane_dot as u32, 1) as i32;
+                            let block = col * cols / QUANT_BLOCK
+                                + chunk * (DENSE_CHUNK / QUANT_BLOCK)
+                                + lane / 2;
+                            sums[column] += f32::from_bits(scales[block]) * block_dot as f32;
+                        }
+                        column += 1;
+                    }
+                }
+                local += 1;
+            }
+            let mut column = 0usize;
+            #[unroll]
+            while column < ROUND_WIDTH {
+                if column < take {
+                    let total = parity_sum(sums[column]);
+                    if lane == 0 {
+                        let at = (base + column) * rows + row;
+                        if at < y.len() {
+                            let value = total * row_scales[row];
+                            unsafe {
+                                if accumulate != 0 {
+                                    *y.as_mut_ptr().add(at) += value;
+                                } else {
+                                    *y.as_mut_ptr().add(at) = value;
+                                }
+                            }
+                        }
+                    }
+                }
+                column += 1;
+            }
+            base += ROUND_WIDTH;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn dense_matmul_pair_columns(
+        w_a: &[u32],
+        scales_a: &[f32],
+        w_b: &[u32],
+        scales_b: &[f32],
+        q: &[u32],
+        chunk_start: u32,
+        accumulate: u32,
+        mut y_a: DisjointSlice<f32>,
+        mut y_b: DisjointSlice<f32>,
+    ) {
+        let warp_index = thread::blockIdx_x() as usize * WARPS_PER_BLOCK
+            + thread::threadIdx_x() as usize / WARP_SIZE;
+        let rows_a = scales_a.len();
+        let on_b = warp_index >= rows_a;
+        let row = if on_b {
+            warp_index - rows_a
+        } else {
+            warp_index
+        };
+        let (w, row_scales) = if on_b {
+            (w_b, scales_b)
+        } else {
+            (w_a, scales_a)
+        };
+        let rows = row_scales.len();
+        if row >= rows {
+            return;
+        }
+        let weights = match as_vectors::<U32x4>(w) {
+            Some(weights) => weights,
+            None => return,
+        };
+        let codes = match as_vectors::<U32x4>(q) {
+            Some(codes) => codes,
+            None => return,
+        };
+        let cols = WORD_BYTES * w_a.len() / rows_a;
+        let columns = y_a.len() / rows_a;
+        let groups = cols / VECTOR_BYTES;
+        let lanes = DENSE_CHUNK / VECTOR_BYTES;
+        let chunks = cols / DENSE_CHUNK;
+        let lane = warp::lane_id() as usize;
+        let scales = &q[columns * cols / WORD_BYTES..];
+        const MAX_CHUNKS: usize = 8;
+        let first_chunk = chunk_start as usize;
+        let mut cached = [[0u32; WORDS_PER_VECTOR]; MAX_CHUNKS];
+        let mut local = 0usize;
+        #[unroll]
+        while local < MAX_CHUNKS {
+            let chunk = first_chunk + local;
+            if chunk < chunks {
+                cached[local] = weights[row * groups + chunk * lanes + lane].0;
+            }
+            local += 1;
+        }
+        let mut base = 0usize;
+        while base < columns {
+            let take = (columns - base).min(ROUND_WIDTH);
+            let mut sums = [0.0f32; ROUND_WIDTH];
+            let mut local = 0usize;
+            #[unroll]
+            while local < MAX_CHUNKS {
+                let chunk = first_chunk + local;
+                if chunk < chunks {
+                    let weight = cached[local];
+                    let mut column = 0usize;
+                    #[unroll]
+                    while column < ROUND_WIDTH {
+                        if column < take {
+                            let col = base + column;
+                            let code = codes[col * groups + chunk * lanes + lane].0;
+                            let lane_dot = dense_dot(weight, code);
+                            let block_dot = lane_dot + warp::shuffle_xor(lane_dot as u32, 1) as i32;
+                            let block = col * cols / QUANT_BLOCK
+                                + chunk * (DENSE_CHUNK / QUANT_BLOCK)
+                                + lane / 2;
+                            sums[column] += f32::from_bits(scales[block]) * block_dot as f32;
+                        }
+                        column += 1;
+                    }
+                }
+                local += 1;
+            }
+            let mut column = 0usize;
+            #[unroll]
+            while column < ROUND_WIDTH {
+                if column < take {
+                    let total = parity_sum(sums[column]);
+                    if lane == 0 {
+                        let at = (base + column) * rows + row;
+                        let value = total * row_scales[row];
+                        if on_b {
+                            if at < y_b.len() {
+                                unsafe {
+                                    if accumulate != 0 {
+                                        *y_b.as_mut_ptr().add(at) += value;
+                                    } else {
+                                        *y_b.as_mut_ptr().add(at) = value;
+                                    }
+                                }
+                            }
+                        } else if at < y_a.len() {
+                            unsafe {
+                                if accumulate != 0 {
+                                    *y_a.as_mut_ptr().add(at) += value;
+                                } else {
+                                    *y_a.as_mut_ptr().add(at) = value;
+                                }
+                            }
+                        }
+                    }
+                }
+                column += 1;
+            }
+            base += ROUND_WIDTH;
+        }
+    }
+
+    #[kernel]
+    pub fn dense_matmul_tiles(w: &[u32], row_scales: &[f32], q: &[u32], mut y: DisjointSlice<f32>) {
+        let rows = row_scales.len();
+        let tiles = rows.div_ceil(16);
+        let warp_index = thread::blockIdx_x() as usize * WARPS_PER_BLOCK
+            + thread::threadIdx_x() as usize / WARP_SIZE;
+        if warp_index >= tiles {
+            return;
+        }
+        let tile_row = warp_index * 16;
+        let lane = warp::lane_id() as usize;
+        let group = lane / 4;
+        let part = lane % 4;
+        let row0 = tile_row + group;
+        let row1 = row0 + 8;
+        let cols = WORD_BYTES * w.len() / rows;
+        let columns = y.len() / rows;
+        let row_words = cols / WORD_BYTES;
+        let blocks = cols / QUANT_BLOCK;
+        let scales = &q[columns * row_words..];
+        const MAX_GROUPS: usize = CHUNK_COLUMNS / ROUND_WIDTH;
+        let mut totals = [[0.0f32; 4]; MAX_GROUPS];
+        let mut kb = 0usize;
+        while kb < blocks {
+            let w_at = kb * (QUANT_BLOCK / WORD_BYTES);
+            let a = [
+                if row0 < rows {
+                    w[row0 * row_words + w_at + part]
+                } else {
+                    0
+                },
+                if row1 < rows {
+                    w[row1 * row_words + w_at + part]
+                } else {
+                    0
+                },
+                if row0 < rows {
+                    w[row0 * row_words + w_at + part + 4]
+                } else {
+                    0
+                },
+                if row1 < rows {
+                    w[row1 * row_words + w_at + part + 4]
+                } else {
+                    0
+                },
+            ];
+            let mut g = 0usize;
+            #[unroll]
+            while g < MAX_GROUPS {
+                let base_col = g * ROUND_WIDTH;
+                if base_col < columns {
+                    let col = base_col + group;
+                    let b = if col < columns {
+                        let at = col * row_words + w_at + part;
+                        [q[at], q[at + 4]]
+                    } else {
+                        [0u32; 2]
+                    };
+                    let c = unsafe { cuda_device::wmma::mma_m16n8k32_s32_s8([0i32; 4], a, b) };
+                    let out0 = base_col + part * 2;
+                    let out1 = out0 + 1;
+                    let s0 = if out0 < columns {
+                        f32::from_bits(scales[out0 * blocks + kb])
+                    } else {
+                        0.0
+                    };
+                    let s1 = if out1 < columns {
+                        f32::from_bits(scales[out1 * blocks + kb])
+                    } else {
+                        0.0
+                    };
+                    totals[g][0] += c[0] as f32 * s0;
+                    totals[g][1] += c[1] as f32 * s1;
+                    totals[g][2] += c[2] as f32 * s0;
+                    totals[g][3] += c[3] as f32 * s1;
+                }
+                g += 1;
+            }
+            kb += 1;
+        }
+        let mut g = 0usize;
+        #[unroll]
+        while g < MAX_GROUPS {
+            let base_col = g * ROUND_WIDTH;
+            if base_col < columns {
+                let out0 = base_col + part * 2;
+                let out1 = out0 + 1;
+                if out0 < columns {
+                    if row0 < rows {
+                        let at = out0 * rows + row0;
+                        if at < y.len() {
+                            unsafe { *y.as_mut_ptr().add(at) = totals[g][0] * row_scales[row0] };
+                        }
+                    }
+                    if row1 < rows {
+                        let at = out0 * rows + row1;
+                        if at < y.len() {
+                            unsafe { *y.as_mut_ptr().add(at) = totals[g][2] * row_scales[row1] };
+                        }
+                    }
+                }
+                if out1 < columns {
+                    if row0 < rows {
+                        let at = out1 * rows + row0;
+                        if at < y.len() {
+                            unsafe { *y.as_mut_ptr().add(at) = totals[g][1] * row_scales[row0] };
+                        }
+                    }
+                    if row1 < rows {
+                        let at = out1 * rows + row1;
+                        if at < y.len() {
+                            unsafe { *y.as_mut_ptr().add(at) = totals[g][3] * row_scales[row1] };
+                        }
+                    }
+                }
+            }
+            g += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn dense_matmul_pair_tiles(
+        w_a: &[u32],
+        scales_a: &[f32],
+        w_b: &[u32],
+        scales_b: &[f32],
+        q: &[u32],
+        mut y_a: DisjointSlice<f32>,
+        mut y_b: DisjointSlice<f32>,
+    ) {
+        let rows_a = scales_a.len();
+        let tiles_a = rows_a.div_ceil(16);
+        let rows_b = scales_b.len();
+        let tiles_b = rows_b.div_ceil(16);
+        let warp_index = thread::blockIdx_x() as usize * WARPS_PER_BLOCK
+            + thread::threadIdx_x() as usize / WARP_SIZE;
+        if warp_index >= tiles_a + tiles_b {
+            return;
+        }
+        let on_b = warp_index >= tiles_a;
+        let (w, row_scales, rows, tile_row, target_a, target_b) = if on_b {
+            (
+                w_b,
+                scales_b,
+                rows_b,
+                (warp_index - tiles_a) * 16,
+                false,
+                true,
+            )
+        } else {
+            (w_a, scales_a, rows_a, warp_index * 16, true, false)
+        };
+        let _ = (target_a, target_b);
+        let lane = warp::lane_id() as usize;
+        let group = lane / 4;
+        let part = lane % 4;
+        let row0 = tile_row + group;
+        let row1 = row0 + 8;
+        let cols = WORD_BYTES * w_a.len() / rows_a;
+        let columns = y_a.len() / rows_a;
+        let row_words = cols / WORD_BYTES;
+        let blocks = cols / QUANT_BLOCK;
+        let scales = &q[columns * row_words..];
+        const MAX_GROUPS: usize = CHUNK_COLUMNS / ROUND_WIDTH;
+        let mut totals = [[0.0f32; 4]; MAX_GROUPS];
+        let mut kb = 0usize;
+        while kb < blocks {
+            let w_at = kb * (QUANT_BLOCK / WORD_BYTES);
+            let a = [
+                if row0 < rows {
+                    w[row0 * row_words + w_at + part]
+                } else {
+                    0
+                },
+                if row1 < rows {
+                    w[row1 * row_words + w_at + part]
+                } else {
+                    0
+                },
+                if row0 < rows {
+                    w[row0 * row_words + w_at + part + 4]
+                } else {
+                    0
+                },
+                if row1 < rows {
+                    w[row1 * row_words + w_at + part + 4]
+                } else {
+                    0
+                },
+            ];
+            let mut g = 0usize;
+            #[unroll]
+            while g < MAX_GROUPS {
+                let base_col = g * ROUND_WIDTH;
+                if base_col < columns {
+                    let col = base_col + group;
+                    let b = if col < columns {
+                        let at = col * row_words + w_at + part;
+                        [q[at], q[at + 4]]
+                    } else {
+                        [0u32; 2]
+                    };
+                    let c = unsafe { cuda_device::wmma::mma_m16n8k32_s32_s8([0i32; 4], a, b) };
+                    let out0 = base_col + part * 2;
+                    let out1 = out0 + 1;
+                    let s0 = if out0 < columns {
+                        f32::from_bits(scales[out0 * blocks + kb])
+                    } else {
+                        0.0
+                    };
+                    let s1 = if out1 < columns {
+                        f32::from_bits(scales[out1 * blocks + kb])
+                    } else {
+                        0.0
+                    };
+                    totals[g][0] += c[0] as f32 * s0;
+                    totals[g][1] += c[1] as f32 * s1;
+                    totals[g][2] += c[2] as f32 * s0;
+                    totals[g][3] += c[3] as f32 * s1;
+                }
+                g += 1;
+            }
+            kb += 1;
+        }
+        let mut g = 0usize;
+        #[unroll]
+        while g < MAX_GROUPS {
+            let base_col = g * ROUND_WIDTH;
+            if base_col < columns {
+                let out0 = base_col + part * 2;
+                let out1 = out0 + 1;
+                if out0 < columns {
+                    let at0 = out0 * rows + row0;
+                    let at1 = out0 * rows + row1;
+                    if row0 < rows {
+                        let value = totals[g][0] * row_scales[row0];
+                        if on_b {
+                            if at0 < y_b.len() {
+                                unsafe { *y_b.as_mut_ptr().add(at0) = value };
+                            }
+                        } else if at0 < y_a.len() {
+                            unsafe { *y_a.as_mut_ptr().add(at0) = value };
+                        }
+                    }
+                    if row1 < rows {
+                        let value = totals[g][2] * row_scales[row1];
+                        if on_b {
+                            if at1 < y_b.len() {
+                                unsafe { *y_b.as_mut_ptr().add(at1) = value };
+                            }
+                        } else if at1 < y_a.len() {
+                            unsafe { *y_a.as_mut_ptr().add(at1) = value };
+                        }
+                    }
+                }
+                if out1 < columns {
+                    let at0 = out1 * rows + row0;
+                    let at1 = out1 * rows + row1;
+                    if row0 < rows {
+                        let value = totals[g][1] * row_scales[row0];
+                        if on_b {
+                            if at0 < y_b.len() {
+                                unsafe { *y_b.as_mut_ptr().add(at0) = value };
+                            }
+                        } else if at0 < y_a.len() {
+                            unsafe { *y_a.as_mut_ptr().add(at0) = value };
+                        }
+                    }
+                    if row1 < rows {
+                        let value = totals[g][3] * row_scales[row1];
+                        if on_b {
+                            if at1 < y_b.len() {
+                                unsafe { *y_b.as_mut_ptr().add(at1) = value };
+                            }
+                        } else if at1 < y_a.len() {
+                            unsafe { *y_a.as_mut_ptr().add(at1) = value };
+                        }
+                    }
+                }
+            }
+            g += 1;
+        }
+    }
+
+    #[kernel]
+    pub fn dense_matmul_split_tiles(
+        w: &[u32],
+        row_scales: &[f32],
+        q: &[u32],
+        mut y: DisjointSlice<f32>,
+    ) {
+        const MAX_GROUPS: usize = CHUNK_COLUMNS / ROUND_WIDTH;
+        let rows = row_scales.len();
+        let tiles = rows.div_ceil(16);
+        let warp_index = thread::blockIdx_x() as usize * WARPS_PER_BLOCK
+            + thread::threadIdx_x() as usize / WARP_SIZE;
+        if warp_index >= tiles * MAX_GROUPS {
+            return;
+        }
+        let tile = warp_index / MAX_GROUPS;
+        let group_index = warp_index % MAX_GROUPS;
+        let base_col = group_index * ROUND_WIDTH;
+        let columns = y.len() / rows;
+        if base_col >= columns {
+            return;
+        }
+        let tile_row = tile * 16;
+        let lane = warp::lane_id() as usize;
+        let group = lane / 4;
+        let part = lane % 4;
+        let row0 = tile_row + group;
+        let row1 = row0 + 8;
+        let cols = WORD_BYTES * w.len() / rows;
+        let row_words = cols / WORD_BYTES;
+        let blocks = cols / QUANT_BLOCK;
+        let scales = &q[columns * row_words..];
+        let mut total = [0.0f32; 4];
+        let mut kb = 0usize;
+        while kb < blocks {
+            let w_at = kb * (QUANT_BLOCK / WORD_BYTES);
+            let a = [
+                if row0 < rows {
+                    w[row0 * row_words + w_at + part]
+                } else {
+                    0
+                },
+                if row1 < rows {
+                    w[row1 * row_words + w_at + part]
+                } else {
+                    0
+                },
+                if row0 < rows {
+                    w[row0 * row_words + w_at + part + 4]
+                } else {
+                    0
+                },
+                if row1 < rows {
+                    w[row1 * row_words + w_at + part + 4]
+                } else {
+                    0
+                },
+            ];
+            let col = base_col + group;
+            let b = if col < columns {
+                let at = col * row_words + w_at + part;
+                [q[at], q[at + 4]]
+            } else {
+                [0u32; 2]
+            };
+            let c = unsafe { cuda_device::wmma::mma_m16n8k32_s32_s8([0i32; 4], a, b) };
+            let out0 = base_col + part * 2;
+            let out1 = out0 + 1;
+            let s0 = if out0 < columns {
+                f32::from_bits(scales[out0 * blocks + kb])
+            } else {
+                0.0
+            };
+            let s1 = if out1 < columns {
+                f32::from_bits(scales[out1 * blocks + kb])
+            } else {
+                0.0
+            };
+            total[0] += c[0] as f32 * s0;
+            total[1] += c[1] as f32 * s1;
+            total[2] += c[2] as f32 * s0;
+            total[3] += c[3] as f32 * s1;
+            kb += 1;
+        }
+        let out0 = base_col + part * 2;
+        let out1 = out0 + 1;
+        if out0 < columns {
+            if row0 < rows {
+                let at = out0 * rows + row0;
+                if at < y.len() {
+                    unsafe { *y.as_mut_ptr().add(at) = total[0] * row_scales[row0] };
+                }
+            }
+            if row1 < rows {
+                let at = out0 * rows + row1;
+                if at < y.len() {
+                    unsafe { *y.as_mut_ptr().add(at) = total[2] * row_scales[row1] };
+                }
+            }
+        }
+        if out1 < columns {
+            if row0 < rows {
+                let at = out1 * rows + row0;
+                if at < y.len() {
+                    unsafe { *y.as_mut_ptr().add(at) = total[1] * row_scales[row0] };
+                }
+            }
+            if row1 < rows {
+                let at = out1 * rows + row1;
+                if at < y.len() {
+                    unsafe { *y.as_mut_ptr().add(at) = total[3] * row_scales[row1] };
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn dense_matmul_pair_split_tiles(
+        w_a: &[u32],
+        scales_a: &[f32],
+        w_b: &[u32],
+        scales_b: &[f32],
+        q: &[u32],
+        mut y_a: DisjointSlice<f32>,
+        mut y_b: DisjointSlice<f32>,
+    ) {
+        const MAX_GROUPS: usize = CHUNK_COLUMNS / ROUND_WIDTH;
+        let rows_a = scales_a.len();
+        let tiles_a = rows_a.div_ceil(16);
+        let rows_b = scales_b.len();
+        let tiles_b = rows_b.div_ceil(16);
+        let warp_index = thread::blockIdx_x() as usize * WARPS_PER_BLOCK
+            + thread::threadIdx_x() as usize / WARP_SIZE;
+        if warp_index >= (tiles_a + tiles_b) * MAX_GROUPS {
+            return;
+        }
+        let tile_warp = warp_index / MAX_GROUPS;
+        let group_index = warp_index % MAX_GROUPS;
+        let base_col = group_index * ROUND_WIDTH;
+        let on_b = tile_warp >= tiles_a;
+        let (w, row_scales, rows, tile_row) = if on_b {
+            (w_b, scales_b, rows_b, (tile_warp - tiles_a) * 16)
+        } else {
+            (w_a, scales_a, rows_a, tile_warp * 16)
+        };
+        let columns = y_a.len() / rows_a;
+        if base_col >= columns {
+            return;
+        }
+        let lane = warp::lane_id() as usize;
+        let group = lane / 4;
+        let part = lane % 4;
+        let row0 = tile_row + group;
+        let row1 = row0 + 8;
+        let cols = WORD_BYTES * w_a.len() / rows_a;
+        let row_words = cols / WORD_BYTES;
+        let blocks = cols / QUANT_BLOCK;
+        let scales = &q[columns * row_words..];
+        let mut total = [0.0f32; 4];
+        let mut kb = 0usize;
+        while kb < blocks {
+            let w_at = kb * (QUANT_BLOCK / WORD_BYTES);
+            let a = [
+                if row0 < rows {
+                    w[row0 * row_words + w_at + part]
+                } else {
+                    0
+                },
+                if row1 < rows {
+                    w[row1 * row_words + w_at + part]
+                } else {
+                    0
+                },
+                if row0 < rows {
+                    w[row0 * row_words + w_at + part + 4]
+                } else {
+                    0
+                },
+                if row1 < rows {
+                    w[row1 * row_words + w_at + part + 4]
+                } else {
+                    0
+                },
+            ];
+            let col = base_col + group;
+            let b = if col < columns {
+                let at = col * row_words + w_at + part;
+                [q[at], q[at + 4]]
+            } else {
+                [0u32; 2]
+            };
+            let c = unsafe { cuda_device::wmma::mma_m16n8k32_s32_s8([0i32; 4], a, b) };
+            let out0 = base_col + part * 2;
+            let out1 = out0 + 1;
+            let s0 = if out0 < columns {
+                f32::from_bits(scales[out0 * blocks + kb])
+            } else {
+                0.0
+            };
+            let s1 = if out1 < columns {
+                f32::from_bits(scales[out1 * blocks + kb])
+            } else {
+                0.0
+            };
+            total[0] += c[0] as f32 * s0;
+            total[1] += c[1] as f32 * s1;
+            total[2] += c[2] as f32 * s0;
+            total[3] += c[3] as f32 * s1;
+            kb += 1;
+        }
+        let out0 = base_col + part * 2;
+        let out1 = out0 + 1;
+        if out0 < columns {
+            if row0 < rows {
+                let at = out0 * rows + row0;
+                let value = total[0] * row_scales[row0];
+                if on_b {
+                    if at < y_b.len() {
+                        unsafe { *y_b.as_mut_ptr().add(at) = value };
+                    }
+                } else if at < y_a.len() {
+                    unsafe { *y_a.as_mut_ptr().add(at) = value };
+                }
+            }
+            if row1 < rows {
+                let at = out0 * rows + row1;
+                let value = total[2] * row_scales[row1];
+                if on_b {
+                    if at < y_b.len() {
+                        unsafe { *y_b.as_mut_ptr().add(at) = value };
+                    }
+                } else if at < y_a.len() {
+                    unsafe { *y_a.as_mut_ptr().add(at) = value };
+                }
+            }
+        }
+        if out1 < columns {
+            if row0 < rows {
+                let at = out1 * rows + row0;
+                let value = total[1] * row_scales[row0];
+                if on_b {
+                    if at < y_b.len() {
+                        unsafe { *y_b.as_mut_ptr().add(at) = value };
+                    }
+                } else if at < y_a.len() {
+                    unsafe { *y_a.as_mut_ptr().add(at) = value };
+                }
+            }
+            if row1 < rows {
+                let at = out1 * rows + row1;
+                let value = total[3] * row_scales[row1];
+                if on_b {
+                    if at < y_b.len() {
+                        unsafe { *y_b.as_mut_ptr().add(at) = value };
+                    }
+                } else if at < y_a.len() {
+                    unsafe { *y_a.as_mut_ptr().add(at) = value };
+                }
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn int8_matmul_columns(
+        w: &[u32],
+        row_scales: &[f32],
+        x: &[f32],
+        cols: u32,
+        columns: u32,
+        mut y: DisjointSlice<f32>,
+    ) {
+        let row = thread::blockIdx_x() as usize * WARPS_PER_BLOCK
+            + thread::threadIdx_x() as usize / WARP_SIZE;
+        let rows = row_scales.len();
+        if row >= rows {
+            return;
+        }
+        let cols = cols as usize;
+        let columns = columns as usize;
+        let groups = cols / VECTOR_BYTES;
+        let vectors = match as_vectors::<U32x4>(w) {
+            Some(vectors) => vectors,
+            None => return,
+        };
+        let quads = match as_vectors::<F32x4>(x) {
+            Some(quads) => quads,
+            None => return,
+        };
+        let quads_per_column = quads.len() / columns;
+        let lane = warp::lane_id() as usize;
+        const MAX_GROUPS: usize = 4;
+        let mut cached = [[0u32; WORDS_PER_VECTOR]; MAX_GROUPS];
+        let mut g = 0usize;
+        #[unroll]
+        while g < MAX_GROUPS {
+            let group = lane + g * WARP_SIZE;
+            if group < groups {
+                cached[g] = vectors[row * groups + group].0;
+            }
+            g += 1;
+        }
+        let mut base = 0usize;
+        while base < columns {
+            let take = (columns - base).min(ROUND_WIDTH);
+            let mut sums = [0.0f32; ROUND_WIDTH];
+            let mut g = 0usize;
+            #[unroll]
+            while g < MAX_GROUPS {
+                let group = lane + g * WARP_SIZE;
+                if group < groups {
+                    let words = cached[g];
+                    let mut word_index = 0usize;
+                    #[unroll]
+                    while word_index < WORDS_PER_VECTOR {
+                        let quad = group * WORDS_PER_VECTOR + word_index;
+                        let mut column = 0usize;
+                        #[unroll]
+                        while column < ROUND_WIDTH {
+                            if column < take {
+                                let x_values = quads[(base + column) * quads_per_column + quad].0;
+                                sums[column] = add_word(sums[column], words[word_index], x_values);
+                            }
+                            column += 1;
+                        }
+                        word_index += 1;
+                    }
+                }
+                g += 1;
+            }
+            let totals = reduce_columns(sums, take);
+            if lane == 0 {
+                let mut column = 0usize;
+                while column < take {
+                    let at = (base + column) * rows + row;
+                    if at < y.len() {
+                        unsafe { *y.as_mut_ptr().add(at) = totals[column] * row_scales[row] };
+                    }
+                    column += 1;
+                }
+            }
+            base += ROUND_WIDTH;
         }
     }
 
@@ -2185,7 +3033,7 @@ pub mod kernels {
         if first + past > history.len() {
             return;
         }
-        let qkv_first = layer * ROUND_WIDTH * channel_count + channel;
+        let qkv_first = layer * CHUNK_COLUMNS * channel_count + channel;
         let cells = history.as_mut_ptr();
         for at in 0..past {
             let source = count as usize + at;
@@ -2235,8 +3083,8 @@ pub mod kernels {
         let slice = block % slices;
         let key_size = key_heads * key_dim;
         let channels = 2 * key_size + value_heads * value_dim;
-        let conv_layer = ROUND_WIDTH * channels;
-        let heads_layer = 2 * value_heads + 2 * ROUND_WIDTH * value_heads;
+        let conv_layer = CHUNK_COLUMNS * channels;
+        let heads_layer = 2 * value_heads + 2 * CHUNK_COLUMNS * value_heads;
         let conv_first = layer * conv_layer;
         let heads_first = layer * heads_layer;
         let cell_first = layer * memory_layer + head * key_dim * value_dim + slice * width;
@@ -2290,7 +3138,7 @@ pub mod kernels {
             let query_scale = 1.0 / (query_total + L2_NORM_EPS).sqrt();
             let query_root = (key_dim as f32).sqrt();
             let beta_at = heads_first + 2 * value_heads + step_column * value_heads + head;
-            let decay_at = beta_at + ROUND_WIDTH * value_heads;
+            let decay_at = beta_at + CHUNK_COLUMNS * value_heads;
             let beta = sigmoid(heads[beta_at]);
             let decay = (-heads[heads_first + head].exp()
                 * softplus(heads[decay_at] + heads[heads_first + value_heads + head]))
@@ -4342,11 +5190,11 @@ fn checked_columns(name: &str, matrix: &Matrix, x_len: usize, y_len: usize) -> u
     };
     let fits = x_len == columns * matrix.cols
         && y_len == columns * matrix.rows
-        && (1..=ROUND_WIDTH).contains(&columns)
+        && (1..=CHUNK_COLUMNS).contains(&columns)
         && (is_int8 || columns == 1);
     if !fits {
         panic!(
-            "multiply {name} ({} x {}): x has {x_len} values and y {y_len}, a launch takes 1 to {ROUND_WIDTH} columns, BF16 only 1",
+            "multiply {name} ({} x {}): x has {x_len} values and y {y_len}, a launch takes 1 to {CHUNK_COLUMNS} columns, BF16 only 1",
             matrix.rows, matrix.cols
         );
     }
@@ -4966,7 +5814,10 @@ impl Gpu {
             Weights::Int8 { .. } if columns == 1 => {
                 self.launch_int8(int8_kernel_for(matrix), matrix, x, y)
             }
-            Weights::Int8 { .. } => self.launch_int8_matmul(int8_kernel_for(matrix), matrix, x, y),
+            Weights::Int8 { .. } if columns <= ROUND_WIDTH => {
+                self.launch_int8_matmul(int8_kernel_for(matrix), matrix, x, y)
+            }
+            Weights::Int8 { .. } => self.launch_int8_matmul_columns(matrix, x, y),
         }
     }
 
@@ -4980,7 +5831,7 @@ impl Gpu {
     ) {
         let matrix_a = self.matrix(a);
         let matrix_b = self.matrix(b);
-        if !pairs_in_one_launch(matrix_a, matrix_b) {
+        if !pairs_in_one_launch(matrix_a, matrix_b) || x.len() / matrix_a.cols > ROUND_WIDTH {
             self.multiply(a, x, y_a);
             self.multiply(b, x, y_b);
             return;
@@ -5127,6 +5978,36 @@ impl Gpu {
                 .expect("launch int8_matmul_block")
             }
         }
+    }
+
+    fn launch_int8_matmul_columns(
+        &self,
+        matrix: &Matrix,
+        x: &DeviceBuffer<f32>,
+        y: &mut DeviceBuffer<f32>,
+    ) {
+        let (words, row_scales) = match &matrix.weights {
+            Weights::Int8 { words, row_scales } => (words, row_scales),
+            Weights::Bf16 { .. } => {
+                panic!("a matrix of {} x {} is in BF16", matrix.rows, matrix.cols)
+            }
+        };
+        let cols = matrix.cols as u32;
+        let columns = (x.len() / matrix.cols) as u32;
+        let warp_threads = LaunchConfig::for_num_elems((matrix.rows * WARP_SIZE) as u32);
+        unsafe {
+            self.module.int8_matmul_columns(
+                &self.stream,
+                warp_threads,
+                words,
+                row_scales,
+                x,
+                cols,
+                columns,
+                y,
+            )
+        }
+        .expect("launch int8_matmul_columns");
     }
 
     fn launch_int8_pair(
@@ -6137,12 +7018,12 @@ mod tests {
     use super::expert_use::ExpertUse;
     use super::timer::Part;
     use super::{
-        BLOCK_THREADS, Bf16Kernel, CHOSEN_EXPERTS, CODES_PER_BYTE, CONV_STAGES, DELTA_COMMIT,
-        DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_RESERVE_BYTES, ExpertWork, FACTOR_DOWN,
-        FACTOR_WEIGHT, FACTORS, Gpu, Int8Kernel, LayerPlacement, MOST_DISTINCT, NO_RANK,
-        NVFP4_BLOCK, PINNED_HOME, PLAN_COLUMNS, PLAN_COUNT, PLAN_HOMES, PLAN_LEN, PLAN_RANKS,
-        ROUND_WIDTH, VRAM_RESERVE_BYTES, int8_kernel_for, is_matrix_in_vram, launch_blocks,
-        reserve_bytes,
+        BLOCK_THREADS, Bf16Kernel, CHOSEN_EXPERTS, CHUNK_COLUMNS, CODES_PER_BYTE, CONV_STAGES,
+        DELTA_COMMIT, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_RESERVE_BYTES, ExpertWork,
+        FACTOR_DOWN, FACTOR_WEIGHT, FACTORS, Gpu, Int8Kernel, LayerPlacement, MOST_DISTINCT,
+        NO_RANK, NVFP4_BLOCK, PINNED_HOME, PLAN_COLUMNS, PLAN_COUNT, PLAN_HOMES, PLAN_LEN,
+        PLAN_RANKS, ROUND_WIDTH, VRAM_RESERVE_BYTES, int8_kernel_for, is_matrix_in_vram,
+        launch_blocks, reserve_bytes,
     };
     use crate::cpu::check::{TINY_KEY_DIR, check};
     use crate::cpu::config::Config;
@@ -8485,7 +9366,7 @@ mod tests {
     const DELTA_HISTORY: usize = DELTA_CHANNELS * (DELTA_KERNEL_TAPS - 1);
     const DELTA_MEMORY: usize = DELTA_VALUE_HEADS * DELTA_DIM * DELTA_DIM;
     const DELTA_CORE: usize = DELTA_VALUE_HEADS * DELTA_DIM;
-    const DELTA_HEADS_STRIDE: usize = 2 * DELTA_VALUE_HEADS + 2 * ROUND_WIDTH * DELTA_VALUE_HEADS;
+    const DELTA_HEADS_STRIDE: usize = 2 * DELTA_VALUE_HEADS + 2 * CHUNK_COLUMNS * DELTA_VALUE_HEADS;
 
     fn delta_layer(layer: usize, columns: usize) -> DeltaLayer {
         let seed = |offset: usize, len: usize| -> Vec<f32> {
@@ -8582,7 +9463,7 @@ mod tests {
 
     fn padded(values: &[f32], per_column: usize) -> Vec<f32> {
         let mut out = values.to_vec();
-        out.resize(ROUND_WIDTH * per_column, 0.0);
+        out.resize(CHUNK_COLUMNS * per_column, 0.0);
         out
     }
 
@@ -8618,17 +9499,17 @@ mod tests {
         let heads = up(&heads_log);
         let history = up(&start_history);
         let memory = up(&start_memory);
-        let conv = blank(DELTA_LAYERS * ROUND_WIDTH * DELTA_CHANNELS);
+        let conv = blank(DELTA_LAYERS * CHUNK_COLUMNS * DELTA_CHANNELS);
         for (index, layer) in layers.iter().enumerate() {
             let taps = up(&layer.taps);
             let qkv_layer = gpu.view_of(
                 &qkv,
-                index * ROUND_WIDTH * DELTA_CHANNELS,
+                index * CHUNK_COLUMNS * DELTA_CHANNELS,
                 columns * DELTA_CHANNELS,
             );
             let mut conv_layer = gpu.view_of(
                 &conv,
-                index * ROUND_WIDTH * DELTA_CHANNELS,
+                index * CHUNK_COLUMNS * DELTA_CHANNELS,
                 columns * DELTA_CHANNELS,
             );
             let history_layer = gpu.view_of(&history, index * DELTA_HISTORY, DELTA_HISTORY);
@@ -8648,7 +9529,7 @@ mod tests {
         }
         let conv_host = conv.to_host_vec(&gpu.stream).expect("copy conv back");
         for (index, want) in stepped.iter().enumerate() {
-            let first = index * ROUND_WIDTH * DELTA_CHANNELS;
+            let first = index * CHUNK_COLUMNS * DELTA_CHANNELS;
             assert_eq!(
                 bits_of(&conv_host[first..][..columns * DELTA_CHANNELS]),
                 bits_of(&want.conv),
@@ -8659,8 +9540,8 @@ mod tests {
             for (index, want) in stepped.iter().enumerate() {
                 let conv_layer = gpu.view_of(
                     &conv,
-                    index * ROUND_WIDTH * DELTA_CHANNELS,
-                    ROUND_WIDTH * DELTA_CHANNELS,
+                    index * CHUNK_COLUMNS * DELTA_CHANNELS,
+                    CHUNK_COLUMNS * DELTA_CHANNELS,
                 );
                 let heads_layer =
                     gpu.view_of(&heads, index * DELTA_HEADS_STRIDE, DELTA_HEADS_STRIDE);

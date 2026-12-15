@@ -1,6 +1,6 @@
 use super::{
-    BLOCK_THREADS, DENSE_CHUNK, Gpu, Matrix, QUANT_BLOCK, WARPS_PER_BLOCK, WORD_BYTES, Weights,
-    checked_columns, launch_blocks, matrix_bytes,
+    BLOCK_THREADS, CHUNK_COLUMNS, DENSE_CHUNK, Gpu, Matrix, QUANT_BLOCK, ROUND_WIDTH,
+    WARPS_PER_BLOCK, WORD_BYTES, Weights, checked_columns, launch_blocks, matrix_bytes,
 };
 use cuda_core::DeviceBuffer;
 
@@ -31,9 +31,10 @@ fn is_dense_matrix(matrix: &Matrix) -> bool {
 }
 
 fn checked_dense(name: &str, matrix: &Matrix) {
-    if !is_dense_matrix(matrix) {
+    let is_int8 = matches!(&matrix.weights, Weights::Int8 { .. });
+    if !is_int8 || !matrix.cols.is_multiple_of(QUANT_BLOCK) {
         panic!(
-            "{name} ({} x {}) is not dense: the dense kernels need 8 bits and columns in whole {DENSE_CHUNK}-value chunks",
+            "{name} ({} x {}) is not dense: the dense kernels need 8 bits and columns in whole {QUANT_BLOCK}-value blocks",
             matrix.rows, matrix.cols
         );
     }
@@ -83,25 +84,61 @@ impl Gpu {
         is_dense_matrix(self.matrix(name))
     }
 
+    pub fn is_dense_tiles(&self, name: &str) -> bool {
+        let matrix = self.matrix(name);
+        let is_int8 = matches!(&matrix.weights, Weights::Int8 { .. });
+        is_int8 && matrix.cols.is_multiple_of(QUANT_BLOCK)
+    }
+
     pub fn multiply_dense(&self, name: &str, q: &Quantized, y: &mut DeviceBuffer<f32>) {
         let matrix = self.matrix(name);
-        checked_dense(name, matrix);
         let columns = y.len() / matrix.rows;
         checked_columns(name, matrix, columns * matrix.cols, y.len());
         checked_quantized(name, q, columns * matrix.cols);
         self.count_reads(matrix_bytes(matrix));
         let (words, row_scales) = int8_parts(name, matrix);
-        unsafe {
-            self.module.dense_matmul(
-                &self.stream,
-                launch_blocks(matrix.rows.div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
-                words,
-                row_scales,
-                &q.words,
-                y,
-            )
+        if columns <= ROUND_WIDTH && is_dense_matrix(matrix) {
+            unsafe {
+                self.module.dense_matmul(
+                    &self.stream,
+                    launch_blocks(matrix.rows.div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
+                    words,
+                    row_scales,
+                    &q.words,
+                    y,
+                )
+            }
+            .expect("launch dense_matmul");
+        } else {
+            checked_dense(name, matrix);
+            let tiles = matrix.rows.div_ceil(16);
+            let groups = CHUNK_COLUMNS / ROUND_WIDTH;
+            if tiles <= 64 {
+                unsafe {
+                    self.module.dense_matmul_split_tiles(
+                        &self.stream,
+                        launch_blocks((tiles * groups).div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
+                        words,
+                        row_scales,
+                        &q.words,
+                        &mut *y,
+                    )
+                }
+                .expect("launch dense_matmul_split_tiles");
+            } else {
+                unsafe {
+                    self.module.dense_matmul_tiles(
+                        &self.stream,
+                        launch_blocks(tiles.div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
+                        words,
+                        row_scales,
+                        &q.words,
+                        &mut *y,
+                    )
+                }
+                .expect("launch dense_matmul_tiles");
+            }
         }
-        .expect("launch dense_matmul");
     }
 
     pub fn multiply_dense_pair(
@@ -114,8 +151,6 @@ impl Gpu {
     ) {
         let matrix_a = self.matrix(a);
         let matrix_b = self.matrix(b);
-        checked_dense(a, matrix_a);
-        checked_dense(b, matrix_b);
         if matrix_a.cols != matrix_b.cols {
             panic!(
                 "{a} has {} columns and {b} has {}, a pair takes one width",
@@ -131,20 +166,60 @@ impl Gpu {
         let (words_a, scales_a) = int8_parts(a, matrix_a);
         let (words_b, scales_b) = int8_parts(b, matrix_b);
         let warps = matrix_a.rows + matrix_b.rows;
-        unsafe {
-            self.module.dense_matmul_pair(
-                &self.stream,
-                launch_blocks(warps.div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
-                words_a,
-                scales_a,
-                words_b,
-                scales_b,
-                &q.words,
-                y_a,
-                y_b,
-            )
+        if columns <= ROUND_WIDTH && is_dense_matrix(matrix_a) && is_dense_matrix(matrix_b) {
+            unsafe {
+                self.module.dense_matmul_pair(
+                    &self.stream,
+                    launch_blocks(warps.div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
+                    words_a,
+                    scales_a,
+                    words_b,
+                    scales_b,
+                    &q.words,
+                    y_a,
+                    y_b,
+                )
+            }
+            .expect("launch dense_matmul_pair");
+        } else {
+            checked_dense(a, matrix_a);
+            checked_dense(b, matrix_b);
+            let tiles_a = matrix_a.rows.div_ceil(16);
+            let tiles_b = matrix_b.rows.div_ceil(16);
+            let tiles = tiles_a + tiles_b;
+            let groups = CHUNK_COLUMNS / ROUND_WIDTH;
+            if tiles <= 64 {
+                unsafe {
+                    self.module.dense_matmul_pair_split_tiles(
+                        &self.stream,
+                        launch_blocks((tiles * groups).div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
+                        words_a,
+                        scales_a,
+                        words_b,
+                        scales_b,
+                        &q.words,
+                        &mut *y_a,
+                        &mut *y_b,
+                    )
+                }
+                .expect("launch dense_matmul_pair_split_tiles");
+            } else {
+                unsafe {
+                    self.module.dense_matmul_pair_tiles(
+                        &self.stream,
+                        launch_blocks(tiles.div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
+                        words_a,
+                        scales_a,
+                        words_b,
+                        scales_b,
+                        &q.words,
+                        &mut *y_a,
+                        &mut *y_b,
+                    )
+                }
+                .expect("launch dense_matmul_pair_tiles");
+            }
         }
-        .expect("launch dense_matmul_pair");
     }
 
     pub fn multiply_read(
@@ -155,7 +230,7 @@ impl Gpu {
         y: &mut DeviceBuffer<f32>,
     ) {
         match quantized {
-            Some(q) if self.is_dense(name) => self.multiply_dense(name, q, y),
+            Some(q) if self.is_dense_tiles(name) => self.multiply_dense(name, q, y),
             _ => self.multiply(name, x, y),
         }
     }
@@ -170,7 +245,7 @@ impl Gpu {
         y_b: &mut DeviceBuffer<f32>,
     ) {
         match quantized {
-            Some(q) if self.is_dense(a) && self.is_dense(b) => {
+            Some(q) if self.is_dense_tiles(a) && self.is_dense_tiles(b) => {
                 self.multiply_dense_pair(a, b, q, y_a, y_b)
             }
             _ => {

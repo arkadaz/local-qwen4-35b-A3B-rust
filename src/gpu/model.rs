@@ -6,11 +6,11 @@ use super::selector;
 use super::tiles::tiles_fit;
 use super::timer::{Part, Timings};
 use super::{
-    ATTN_SPLIT_STRIDE, ATTN_SPLITS, BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CONV_STAGES,
-    DELTA_COMMIT, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_PREFIX, ExpertChunkWork,
-    ExpertWork, F32_BYTES, Gpu, MAX_GQA_GROUP, MAX_HEAD_DIM, MIB, MTP_PREFIX, PREFILL_CHUNK,
-    PickHomes, Placement, PlacementOptions, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER, STATE_SLICE,
-    TokenGraph, launch_blocks,
+    ATTN_SPLIT_STRIDE, ATTN_SPLITS, BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CHUNK_COLUMNS,
+    CONV_STAGES, DELTA_COMMIT, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_PREFIX,
+    ExpertChunkWork, ExpertWork, F32_BYTES, Gpu, MAX_GQA_GROUP, MAX_HEAD_DIM, MIB, MTP_PREFIX,
+    PREFILL_CHUNK, PickHomes, Placement, PlacementOptions, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER,
+    STATE_SLICE, TokenGraph, launch_blocks,
 };
 use crate::cpu::check::top_index;
 use crate::cpu::config::{Config, LayerKind};
@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 const NO_DILATION: u32 = 1;
-const DENSE_INPUT_VALUES: usize = 8192 * ROUND_WIDTH;
+const DENSE_INPUT_VALUES: usize = 8192 * CHUNK_COLUMNS;
 const NGRAM_SHARD: &str = "ple_embedding.ngram_embedding.shard_";
 const MTP_LAYER: usize = usize::MAX;
 const DRAFTER_EXPERTS: &str = "mtp.layers.0.mlp.experts.gate_up_proj";
@@ -1170,7 +1170,7 @@ impl GpuModel {
             let mut dt_bias = self.gpu.view_of(&heads, first + value_heads, value_heads);
             self.copy_back(&self.small[&delta_name(*layer, "dt_bias")], &mut dt_bias);
         }
-        let logs = layers.len() * ROUND_WIDTH * self.delta_channels();
+        let logs = layers.len() * CHUNK_COLUMNS * self.delta_channels();
         DeltaPool {
             memory: self.zeroed(layers.len() * self.delta_memory_len()),
             history: self.zeroed(layers.len() * self.delta_history_len()),
@@ -1230,7 +1230,7 @@ impl GpuModel {
 
     fn delta_heads_len(&self) -> usize {
         let heads = self.config.linear_num_value_heads;
-        2 * heads + 2 * ROUND_WIDTH * heads
+        2 * heads + 2 * CHUNK_COLUMNS * heads
     }
 
     fn delta_scratch(&self, columns: usize, saves: bool) -> DeltaNetScratch {
@@ -1623,11 +1623,19 @@ impl GpuModel {
             )
         }
         .expect("launch scaled_silu");
-        self.gpu.multiply(
-            &format!("{prefix}.input_mix_weight_up.weight"),
-            &mix.low_rank,
-            &mut mix.up,
-        );
+        let up_name = format!("{prefix}.input_mix_weight_up.weight");
+        let quantized = if self.steps.dense
+            && mix.low_rank.len().is_multiple_of(32)
+            && self.gpu.is_dense_tiles(&up_name)
+        {
+            self.quantized_input(&mix.low_rank, &mut mix.quantized)
+        } else {
+            None
+        };
+        match quantized {
+            Some(q) => self.gpu.multiply_dense(&up_name, q, &mut mix.up),
+            None => self.gpu.multiply(&up_name, &mix.low_rank, &mut mix.up),
+        }
         unsafe {
             self.gpu.module.hyper_mix_sum(
                 &self.gpu.stream,
@@ -1892,7 +1900,7 @@ impl GpuModel {
             .view_of(&logs.heads, 2 * value_heads, columns * value_heads);
         let mut decay = self.gpu.view_of(
             &logs.heads,
-            2 * value_heads + ROUND_WIDTH * value_heads,
+            2 * value_heads + CHUNK_COLUMNS * value_heads,
             columns * value_heads,
         );
         let quantized = self.quantized_input(x, &mut delta.quantized);
@@ -1932,12 +1940,12 @@ impl GpuModel {
         DeltaLogs {
             qkv: self.gpu.view_of(
                 &pool.qkv,
-                index * ROUND_WIDTH * channels,
+                index * CHUNK_COLUMNS * channels,
                 columns * channels,
             ),
             conv: self.gpu.view_of(
                 &pool.conv,
-                index * ROUND_WIDTH * channels,
+                index * CHUNK_COLUMNS * channels,
                 columns * channels,
             ),
             heads: self.gpu.view_of(&pool.heads, index * heads_len, heads_len),
@@ -3259,9 +3267,9 @@ impl GpuModel {
         };
         let mut round_full = state
             .rounds
-            .remove(&ROUND_WIDTH)
-            .unwrap_or_else(|| self.new_round(ROUND_WIDTH, false));
-        let rem = tokens.len() % ROUND_WIDTH;
+            .remove(&CHUNK_COLUMNS)
+            .unwrap_or_else(|| self.new_round(CHUNK_COLUMNS, false));
+        let rem = tokens.len() % CHUNK_COLUMNS;
         let mut round_tail = if rem != 0 {
             Some(
                 state
@@ -3275,29 +3283,35 @@ impl GpuModel {
         let streams_len = self.streams_len();
         let hidden = self.config.hidden_size;
         let experts = self.experts_count();
-        let batch_count = tokens.len().div_ceil(ROUND_WIDTH);
+        let batch_count = tokens.len().div_ceil(CHUNK_COLUMNS);
         while chunk.micro.len() < batch_count {
             let idx = chunk.micro.len();
-            let cols = if (idx + 1) * ROUND_WIDTH <= tokens.len() {
-                ROUND_WIDTH
+            let cols = if (idx + 1) * CHUNK_COLUMNS <= tokens.len() {
+                CHUNK_COLUMNS
             } else {
-                tokens.len() - idx * ROUND_WIDTH
+                tokens.len() - idx * CHUNK_COLUMNS
             };
             chunk.micro.push(self.new_chunk_micro(cols));
         }
         let profile = std::env::var_os("LOCAL_LLM_PROFILE_CHUNK").is_some();
         let mut dense_ms = 0.0f64;
+        let mut ple_ms = 0.0f64;
+        let mut mix_ms = 0.0f64;
+        let mut block_ms = 0.0f64;
+        let mut delta_ms = 0.0f64;
+        let mut attn_ms = 0.0f64;
+        let mut moe_ms = 0.0f64;
         let mut experts_ms = 0.0f64;
         let mut post_ms = 0.0f64;
         let chunk_started = std::time::Instant::now();
         let mut pos_cursor = state.kept.position;
         let mut tok_off = 0usize;
-        for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
+        for (m, sub) in tokens.chunks(CHUNK_COLUMNS).enumerate() {
             let w_m = sub.len();
             if chunk.micro[m].positions.len() != w_m {
                 chunk.micro[m] = self.new_chunk_micro(w_m);
             }
-            let r = if w_m == ROUND_WIDTH {
+            let r = if w_m == CHUNK_COLUMNS {
                 &mut round_full
             } else {
                 match round_tail.as_mut() {
@@ -3325,9 +3339,9 @@ impl GpuModel {
         for layer in 0..self.config.layer_kinds.len() {
             let mut tok_off = 0usize;
             let dense_started = std::time::Instant::now();
-            for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
+            for (m, sub) in tokens.chunks(CHUNK_COLUMNS).enumerate() {
                 let w_m = sub.len();
-                let r = if w_m == ROUND_WIDTH {
+                let r = if w_m == CHUNK_COLUMNS {
                     &mut round_full
                 } else {
                     match round_tail.as_mut() {
@@ -3338,6 +3352,7 @@ impl GpuModel {
                 let mut s_view =
                     self.gpu
                         .view_of(&chunk.streams, tok_off * streams_len, w_m * streams_len);
+                let ple_started = std::time::Instant::now();
                 if self.config.ple_layers.contains(&layer) {
                     let ple_state = state
                         .kept
@@ -3350,6 +3365,11 @@ impl GpuModel {
                     self.ple(layer, ple_state, scratch, w_m, &s_view, &mut r.spare);
                     self.copy_back(&r.spare, &mut s_view);
                 }
+                if profile {
+                    self.gpu.stream.synchronize().expect("profile sync");
+                    ple_ms += ple_started.elapsed().as_secs_f64() * 1000.0;
+                }
+                let mix_started = std::time::Instant::now();
                 self.hyper_mix(&mut r.mix, w_m, layer, "attn_hyper_connection", &s_view);
                 if run_dflash
                     && let (Some(df), Some(saved_taps)) =
@@ -3363,6 +3383,11 @@ impl GpuModel {
                     };
                     std::mem::swap(&mut df2.taps, saved_taps);
                 }
+                if profile {
+                    self.gpu.stream.synchronize().expect("profile sync");
+                    mix_ms += mix_started.elapsed().as_secs_f64() * 1000.0;
+                }
+                let block_started = std::time::Instant::now();
                 self.copy_back(&chunk.micro[m].positions, &mut r.attention.positions);
                 let block = self.block_output(
                     layer,
@@ -3372,6 +3397,16 @@ impl GpuModel {
                     w_m,
                     &r.mix.mixed,
                 );
+                if profile {
+                    self.gpu.stream.synchronize().expect("profile sync");
+                    let elapsed = block_started.elapsed().as_secs_f64() * 1000.0;
+                    block_ms += elapsed;
+                    match self.config.layer_kinds[layer] {
+                        LayerKind::DeltaNet => delta_ms += elapsed,
+                        LayerKind::Attention => attn_ms += elapsed,
+                    }
+                }
+                let mix_started = std::time::Instant::now();
                 if self.steps.mix {
                     let mlp_read = format!(
                         "{}.mlp_hyper_connection.hc_norm.weight",
@@ -3384,6 +3419,11 @@ impl GpuModel {
                 self.hyper_mix(&mut r.mix, w_m, layer, "mlp_hyper_connection", &r.spare);
                 self.copy_back(&r.spare, &mut s_view);
                 self.copy_back(&r.mix.inject_logits, &mut chunk.micro[m].inject_logits);
+                if profile {
+                    self.gpu.stream.synchronize().expect("profile sync");
+                    mix_ms += mix_started.elapsed().as_secs_f64() * 1000.0;
+                }
+                let moe_started = std::time::Instant::now();
                 let mut mlp_view =
                     self.gpu
                         .view_of(&chunk.mlp_inputs, tok_off * hidden, w_m * hidden);
@@ -3406,6 +3446,10 @@ impl GpuModel {
                 self.copy_back(&r.moe.down, &mut shared_view);
                 let mut gate_view = self.gpu.view_of(&chunk.shared_gate_logit, tok_off, w_m);
                 self.copy_back(&r.moe.shared_gate_logit, &mut gate_view);
+                if profile {
+                    self.gpu.stream.synchronize().expect("profile sync");
+                    moe_ms += moe_started.elapsed().as_secs_f64() * 1000.0;
+                }
                 tok_off += w_m;
             }
             if profile {
@@ -3445,9 +3489,9 @@ impl GpuModel {
             let post_started = std::time::Instant::now();
             let next_read = self.next_read_norm(layer, None);
             let mut tok_off = 0usize;
-            for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
+            for (m, sub) in tokens.chunks(CHUNK_COLUMNS).enumerate() {
                 let w_m = sub.len();
-                let r = if w_m == ROUND_WIDTH {
+                let r = if w_m == CHUNK_COLUMNS {
                     &mut round_full
                 } else {
                     match round_tail.as_mut() {
@@ -3490,9 +3534,9 @@ impl GpuModel {
         );
         self.copy_back(&last_view, &mut state.streams);
         if run_dflash && self.has_dflash() {
-            for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
+            for (m, sub) in tokens.chunks(CHUNK_COLUMNS).enumerate() {
                 let w_m = sub.len();
-                let r = if w_m == ROUND_WIDTH {
+                let r = if w_m == CHUNK_COLUMNS {
                     &mut round_full
                 } else {
                     match round_tail.as_mut() {
@@ -3521,10 +3565,16 @@ impl GpuModel {
         if profile {
             let total_ms = chunk_started.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "chunk profile: tokens={} total={:.1}ms dense={:.1}ms experts={:.1}ms post={:.1}ms other={:.1}ms",
+                "chunk profile: tokens={} total={:.1}ms dense={:.1}ms ple={:.1}ms mix={:.1}ms block={:.1}ms delta={:.1}ms attn={:.1}ms moe_dense={:.1}ms experts={:.1}ms post={:.1}ms other={:.1}ms",
                 tokens.len(),
                 total_ms,
                 dense_ms,
+                ple_ms,
+                mix_ms,
+                block_ms,
+                delta_ms,
+                attn_ms,
+                moe_ms,
                 experts_ms,
                 post_ms,
                 total_ms - dense_ms - experts_ms - post_ms
@@ -3532,7 +3582,7 @@ impl GpuModel {
         }
         state.kept.position += tokens.len();
         state.kept.fed_tokens.extend_from_slice(tokens);
-        state.rounds.insert(ROUND_WIDTH, round_full);
+        state.rounds.insert(CHUNK_COLUMNS, round_full);
         if let Some(tail) = round_tail {
             state.rounds.insert(rem, tail);
         }
