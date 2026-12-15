@@ -793,6 +793,15 @@ fn serve(listener: TcpListener, app: Arc<App>) {
     });
 }
 
+fn prefix_cache_path() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("LOCAL_LLM_PREFIX_CACHE") {
+        let p = std::path::PathBuf::from(path);
+        return (!p.as_os_str().is_empty()).then_some(p);
+    }
+    std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".cache/local-llm/static-prefix.ckpt"))
+}
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let drafts = match drafts_to_check(&words) {
@@ -810,17 +819,58 @@ fn main() {
     eprintln!("opening the model");
     let Tokenizers { plain, full } = load_tokenizers();
     let model = open_model().expect("open our model");
+    let cache_tag = model.cache_tag();
+    let cache_path = prefix_cache_path();
     let (queue, jobs) = mpsc::channel();
     let app = Arc::new(App {
         plain,
         queue,
         last_id: AtomicU64::new(0),
     });
+    let mut engine = GpuEngine::with_drafts(&model, drafts);
+    if let Some(path) = &cache_path
+        && path.exists()
+    {
+        match local_llm::gpu::model::PrefixCheckpoint::load_from_path(path, &cache_tag) {
+            Ok(ckpt) => {
+                eprintln!(
+                    "loaded prefix cache: {} tokens ({})",
+                    ckpt.tokens.len(),
+                    path.display()
+                );
+                engine.set_static_checkpoint(ckpt);
+            }
+            Err(err) => {
+                eprintln!("prefix cache skipped: {err}");
+            }
+        }
+    }
     eprintln!("ready: http://{address}/v1");
     let server = thread::spawn(move || serve(listener, app));
-    let mut engine = GpuEngine::with_drafts(&model, drafts);
+    let mut saved_ckpt_ptr = engine
+        .static_checkpoint()
+        .map_or(0usize, |c| std::ptr::from_ref(c) as usize);
+    let mut saved_ckpt_len = engine.static_checkpoint().map_or(0, |c| c.tokens.len());
     for job in jobs {
         run_job(job, |job| answer_job(&full, &mut engine, job));
+        if let Some(path) = &cache_path
+            && let Some(ckpt) = engine.static_checkpoint()
+        {
+            let ptr = std::ptr::from_ref(ckpt) as usize;
+            let len = ckpt.tokens.len();
+            if ptr != saved_ckpt_ptr || len != saved_ckpt_len {
+                match ckpt.save_to_path(path, &cache_tag) {
+                    Ok(()) => {
+                        saved_ckpt_ptr = ptr;
+                        saved_ckpt_len = len;
+                        eprintln!("saved prefix cache: {len} tokens ({})", path.display());
+                    }
+                    Err(err) => {
+                        eprintln!("prefix cache save failed: {err}");
+                    }
+                }
+            }
+        }
     }
     server.join().expect("the server thread stopped");
 }

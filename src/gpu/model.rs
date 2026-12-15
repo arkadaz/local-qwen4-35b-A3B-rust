@@ -179,6 +179,224 @@ impl PrefixCheckpoint {
     pub fn has_kv(&self) -> bool {
         self.kv_snapshot.is_some()
     }
+
+    pub fn save_to_path(&self, path: &std::path::Path, tag: &str) -> Result<(), String> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
+        }
+        let tmp = path.with_extension("ckpt.tmp");
+        let file = std::fs::File::create(&tmp).map_err(|e| format!("create {tmp:?}: {e}"))?;
+        let mut w = std::io::BufWriter::with_capacity(4 << 20, file);
+        w.write_all(b"LLMCKPT1")
+            .map_err(|e| format!("write magic: {e}"))?;
+        write_str(&mut w, tag)?;
+        write_u32_slice(&mut w, &self.tokens)?;
+        write_usize(&mut w, self.delta_mem.len())?;
+        for (layer, vals) in &self.delta_mem {
+            write_usize(&mut w, *layer)?;
+            write_f32_slice(&mut w, vals)?;
+        }
+        write_usize(&mut w, self.delta_hist.len())?;
+        for (layer, vals) in &self.delta_hist {
+            write_usize(&mut w, *layer)?;
+            write_f32_slice(&mut w, vals)?;
+        }
+        write_usize(&mut w, self.ple.len())?;
+        for (layer, ids, hist) in &self.ple {
+            write_usize(&mut w, *layer)?;
+            write_u32_slice(&mut w, ids)?;
+            write_f32_slice(&mut w, hist)?;
+        }
+        write_usize(&mut w, self.dflash_kv.len())?;
+        for (keys, values) in &self.dflash_kv {
+            write_f32_slice(&mut w, keys)?;
+            write_f32_slice(&mut w, values)?;
+        }
+        match &self.kv_snapshot {
+            Some(layers) => {
+                w.write_all(&[1u8])
+                    .map_err(|e| format!("write kv flag: {e}"))?;
+                write_usize(&mut w, layers.len())?;
+                for (layer, pages) in layers {
+                    write_usize(&mut w, *layer)?;
+                    write_usize(&mut w, pages.len())?;
+                    for (k, v) in pages {
+                        write_u16_slice(&mut w, k)?;
+                        write_u16_slice(&mut w, v)?;
+                    }
+                }
+            }
+            None => w
+                .write_all(&[0u8])
+                .map_err(|e| format!("write kv flag: {e}"))?,
+        }
+        w.flush().map_err(|e| format!("flush cache: {e}"))?;
+        drop(w);
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename {tmp:?} -> {path:?}: {e}"))
+    }
+
+    pub fn load_from_path(path: &std::path::Path, expected_tag: &str) -> Result<Self, String> {
+        use std::io::Read;
+        let file = std::fs::File::open(path).map_err(|e| format!("open {path:?}: {e}"))?;
+        let mut r = std::io::BufReader::with_capacity(4 << 20, file);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)
+            .map_err(|e| format!("read magic: {e}"))?;
+        if &magic != b"LLMCKPT1" {
+            return Err("prefix cache magic mismatch".to_string());
+        }
+        let tag = read_str(&mut r)?;
+        if tag != expected_tag {
+            return Err("prefix cache tag mismatch".to_string());
+        }
+        let tokens = read_u32_vec(&mut r)?;
+        let n_dmem = read_usize(&mut r)?;
+        let mut delta_mem = Vec::with_capacity(n_dmem);
+        for _ in 0..n_dmem {
+            delta_mem.push((read_usize(&mut r)?, read_f32_vec(&mut r)?));
+        }
+        let n_dhist = read_usize(&mut r)?;
+        let mut delta_hist = Vec::with_capacity(n_dhist);
+        for _ in 0..n_dhist {
+            delta_hist.push((read_usize(&mut r)?, read_f32_vec(&mut r)?));
+        }
+        let n_ple = read_usize(&mut r)?;
+        let mut ple = Vec::with_capacity(n_ple);
+        for _ in 0..n_ple {
+            ple.push((
+                read_usize(&mut r)?,
+                read_u32_vec(&mut r)?,
+                read_f32_vec(&mut r)?,
+            ));
+        }
+        let n_df = read_usize(&mut r)?;
+        let mut dflash_kv = Vec::with_capacity(n_df);
+        for _ in 0..n_df {
+            dflash_kv.push((read_f32_vec(&mut r)?, read_f32_vec(&mut r)?));
+        }
+        let mut flag = [0u8; 1];
+        r.read_exact(&mut flag)
+            .map_err(|e| format!("read kv flag: {e}"))?;
+        let kv_snapshot = if flag[0] == 1 {
+            let n_layers = read_usize(&mut r)?;
+            let mut layers = Vec::with_capacity(n_layers);
+            for _ in 0..n_layers {
+                let layer = read_usize(&mut r)?;
+                let n_pages = read_usize(&mut r)?;
+                let mut pages = Vec::with_capacity(n_pages);
+                for _ in 0..n_pages {
+                    pages.push((read_u16_vec(&mut r)?, read_u16_vec(&mut r)?));
+                }
+                layers.push((layer, pages));
+            }
+            Some(layers)
+        } else {
+            None
+        };
+        Ok(Self {
+            tokens,
+            delta_mem,
+            delta_hist,
+            ple,
+            dflash_kv,
+            kv_snapshot,
+        })
+    }
+}
+
+fn write_usize(w: &mut impl std::io::Write, v: usize) -> Result<(), String> {
+    w.write_all(&(v as u64).to_le_bytes())
+        .map_err(|e| format!("write usize: {e}"))
+}
+
+fn read_usize(r: &mut impl std::io::Read) -> Result<usize, String> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)
+        .map_err(|e| format!("read usize: {e}"))?;
+    Ok(u64::from_le_bytes(b) as usize)
+}
+
+fn write_str(w: &mut impl std::io::Write, s: &str) -> Result<(), String> {
+    write_usize(w, s.len())?;
+    w.write_all(s.as_bytes())
+        .map_err(|e| format!("write str: {e}"))
+}
+
+fn read_str(r: &mut impl std::io::Read) -> Result<String, String> {
+    let len = read_usize(r)?;
+    let mut b = vec![0u8; len];
+    r.read_exact(&mut b).map_err(|e| format!("read str: {e}"))?;
+    String::from_utf8(b).map_err(|e| format!("utf8 str: {e}"))
+}
+
+fn write_u16_slice(w: &mut impl std::io::Write, s: &[u16]) -> Result<(), String> {
+    write_usize(w, s.len())?;
+    let mut buf = Vec::with_capacity(s.len() * 2);
+    for &v in s {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    w.write_all(&buf).map_err(|e| format!("write u16s: {e}"))
+}
+
+fn read_u16_vec(r: &mut impl std::io::Read) -> Result<Vec<u16>, String> {
+    let len = read_usize(r)?;
+    let mut buf = vec![0u8; len * 2];
+    r.read_exact(&mut buf)
+        .map_err(|e| format!("read u16s: {e}"))?;
+    Ok(buf
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect())
+}
+
+fn write_u32_slice(w: &mut impl std::io::Write, s: &[u32]) -> Result<(), String> {
+    write_usize(w, s.len())?;
+    let mut buf = Vec::with_capacity(s.len() * 4);
+    for &v in s {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    w.write_all(&buf).map_err(|e| format!("write u32s: {e}"))
+}
+
+fn read_u32_vec(r: &mut impl std::io::Read) -> Result<Vec<u32>, String> {
+    let len = read_usize(r)?;
+    let mut buf = vec![0u8; len * 4];
+    r.read_exact(&mut buf)
+        .map_err(|e| format!("read u32s: {e}"))?;
+    Ok(buf
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect())
+}
+
+fn write_f32_slice(w: &mut impl std::io::Write, s: &[f32]) -> Result<(), String> {
+    write_usize(w, s.len())?;
+    let mut buf = Vec::with_capacity(s.len() * 4);
+    for &v in s {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    w.write_all(&buf).map_err(|e| format!("write f32s: {e}"))
+}
+
+fn read_f32_vec(r: &mut impl std::io::Read) -> Result<Vec<f32>, String> {
+    let len = read_usize(r)?;
+    let mut buf = vec![0u8; len * 4];
+    r.read_exact(&mut buf)
+        .map_err(|e| format!("read f32s: {e}"))?;
+    Ok(buf
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect())
 }
 
 struct Pending {
@@ -547,6 +765,21 @@ impl GpuModel {
                 .copy_from_host(&self.gpu.stream, &zeros_v)
                 .expect("zero DFlash values");
         }
+    }
+
+    pub fn cache_tag(&self) -> String {
+        format!(
+            "ctx={}|page={}|df={}|h={}|l={}|v={}|attn={}|delta={}|dflash={}",
+            CONTEXT_LIMIT,
+            crate::gpu::KV_PAGE_TOKENS,
+            crate::gpu::kv::DFLASH_RING_SLOTS,
+            self.config.hidden_size,
+            self.config.layer_kinds.len(),
+            self.config.vocab_size,
+            self.steps.attention,
+            self.steps.delta,
+            self.has_dflash(),
+        )
     }
 
     pub fn checkpoint(&self, state: &GpuState, save_kv: bool) -> PrefixCheckpoint {
@@ -7452,6 +7685,19 @@ mod tests {
             &ref_scores,
             "restored checkpoint vs reference",
         );
+
+        let ckpt_path = std::path::PathBuf::from(&folder).join("static-prefix.ckpt");
+        let tag = model.cache_tag();
+        ckpt.save_to_path(&ckpt_path, &tag)
+            .expect("save prefix checkpoint to disk");
+        let loaded_ckpt = super::PrefixCheckpoint::load_from_path(&ckpt_path, &tag)
+            .expect("load prefix checkpoint from disk");
+        assert!(super::PrefixCheckpoint::load_from_path(&ckpt_path, "wrong-tag").is_err());
+        model.reset_state(&mut chunk_state);
+        model.restore_checkpoint(&mut chunk_state, &loaded_ckpt, true);
+        model.feed_chunk(&mut chunk_state, &tokens[13..19], true, true);
+        let disk_scores = model.scores(&mut chunk_state);
+        assert_close(&disk_scores, &ref_scores, "disk checkpoint vs reference");
 
         std::fs::remove_dir_all(&folder).expect("remove the test folder");
         std::fs::remove_dir_all(&dflash).expect("remove the test folder");

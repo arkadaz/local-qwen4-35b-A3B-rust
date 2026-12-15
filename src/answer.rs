@@ -158,6 +158,14 @@ impl<'a> GpuEngine<'a> {
         }
         true
     }
+
+    pub fn static_checkpoint(&self) -> Option<&PrefixCheckpoint> {
+        self.static_ckpt.as_ref()
+    }
+
+    pub fn set_static_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
+        self.static_ckpt = Some(ckpt);
+    }
 }
 
 impl Engine for GpuEngine<'_> {
@@ -249,7 +257,7 @@ impl Engine for GpuEngine<'_> {
         }
         let total = ids.len();
         match static_prefix_len {
-            Some(sp) if sp > cached && sp < total && sp <= 32_768 => {
+            Some(sp) if sp > cached && sp < total && sp <= 65_536 => {
                 if !self.feed_range_chunked(ids, cached, sp, total, false, on) {
                     return None;
                 }
@@ -523,11 +531,7 @@ pub fn answer_with(
                     return None;
                 }
             }
-            let width = if options.temperature > 0.0 {
-                0
-            } else {
-                engine.draft_width()
-            };
+            let width = engine.draft_width();
             if width == 0 || fed + 1 + width > CONTEXT_LIMIT {
                 engine.feed(token);
                 scores = engine.scores();
@@ -539,7 +543,11 @@ pub fn answer_with(
             checked.extend_from_slice(&drafts);
             let mut rows = engine.check(&checked);
             drafted += drafts.len();
-            let kept = leading_matches(&drafts, &rows);
+            let kept = if options.temperature > 0.0 {
+                accept_stochastic_drafts(&drafts, &mut rows, options, &mut rng_state)
+            } else {
+                leading_matches(&drafts, &rows)
+            };
             engine.keep(kept + 1);
             accepted += kept;
             match run.choose_drafts(full, &mut emit, &drafts[..kept], fed) {
@@ -599,14 +607,24 @@ fn earliest_stop_index(haystack: &str, stops: &[String]) -> Option<usize> {
     best
 }
 
-fn select_token(scores: &[f32], options: &SampleOptions, rng_state: &mut u64) -> u32 {
-    if options.temperature <= 0.0 {
-        return argmax(scores);
+fn next_u01(rng_state: &mut u64) -> f32 {
+    *rng_state ^= *rng_state << 13;
+    *rng_state ^= *rng_state >> 7;
+    *rng_state ^= *rng_state << 17;
+    if *rng_state == 0 {
+        *rng_state = 0x9E37_79B9_7F4A_7C15;
     }
+    ((*rng_state >> 11) as f64 / ((1u64 << 53) as f64)) as f32
+}
+
+fn candidate_probs(scores: &[f32], options: &SampleOptions) -> Vec<(usize, f32)> {
     let inv_t = 1.0 / options.temperature;
     let mut max_s = f32::NEG_INFINITY;
     for &s in scores {
         max_s = max_s.max(s);
+    }
+    if !max_s.is_finite() {
+        return vec![(argmax(scores) as usize, 1.0)];
     }
     let cutoff = max_s - 20.0 * options.temperature;
     let mut probs: Vec<(usize, f32)> = scores
@@ -617,7 +635,7 @@ fn select_token(scores: &[f32], options: &SampleOptions, rng_state: &mut u64) ->
         .collect();
     let total: f32 = probs.iter().map(|(_, p)| *p).sum();
     if total <= 0.0 || !total.is_finite() {
-        return argmax(scores);
+        return vec![(argmax(scores) as usize, 1.0)];
     }
     for (_, p) in &mut probs {
         *p /= total;
@@ -639,13 +657,42 @@ fn select_token(scores: &[f32], options: &SampleOptions, rng_state: &mut u64) ->
             *p /= sub_total;
         }
     }
-    *rng_state ^= *rng_state << 13;
-    *rng_state ^= *rng_state >> 7;
-    *rng_state ^= *rng_state << 17;
-    if *rng_state == 0 {
-        *rng_state = 0x9E37_79B9_7F4A_7C15;
+    probs
+}
+
+/// Verifies deterministic speculative drafts losslessly against target `(temperature, top_p)`
+/// probabilities and excludes any rejected draft logit so the caller samples `p(x)/(1-p(draft))`.
+fn accept_stochastic_drafts(
+    drafts: &[u32],
+    rows: &mut [Vec<f32>],
+    options: &SampleOptions,
+    rng_state: &mut u64,
+) -> usize {
+    let mut kept = 0usize;
+    for (&draft, row) in drafts.iter().zip(rows.iter_mut()) {
+        let probs = candidate_probs(row, options);
+        let p = probs
+            .iter()
+            .find(|&&(idx, _)| idx == draft as usize)
+            .map_or(0.0, |&(_, p)| p);
+        if next_u01(rng_state) < p {
+            kept += 1;
+        } else {
+            if let Some(slot) = row.get_mut(draft as usize) {
+                *slot = f32::NEG_INFINITY;
+            }
+            break;
+        }
     }
-    let u = ((*rng_state >> 11) as f64 / ((1u64 << 53) as f64)) as f32;
+    kept
+}
+
+fn select_token(scores: &[f32], options: &SampleOptions, rng_state: &mut u64) -> u32 {
+    if options.temperature <= 0.0 {
+        return argmax(scores);
+    }
+    let probs = candidate_probs(scores, options);
+    let u = next_u01(rng_state);
     let mut acc = 0.0f32;
     for (idx, p) in &probs {
         acc += *p;
@@ -1794,5 +1841,25 @@ mod tests {
                 format!("--draft must be a whole number from 0 to 7, got \"{got}\"")
             );
         }
+    }
+
+    #[test]
+    fn stochastic_drafts_accept_matching_and_exclude_rejected_tokens() {
+        let options = super::SampleOptions {
+            temperature: 1.0,
+            top_p: 0.95,
+            seed: Some(7),
+            stop: Vec::new(),
+        };
+        let drafts = vec![2u32, 1u32];
+        let mut rows = vec![vec![-30.0, -30.0, 20.0], vec![20.0, -30.0, -30.0]];
+        let mut rng = 42u64;
+        let kept = super::accept_stochastic_drafts(&drafts, &mut rows, &options, &mut rng);
+        assert_eq!(
+            kept, 1,
+            "token 2 has p=1 so accepted; token 1 has p=0 so rejected"
+        );
+        assert!(rows[1][1].is_infinite() && rows[1][1].is_sign_negative());
+        assert_eq!(super::select_token(&rows[1], &options, &mut rng), 0);
     }
 }
