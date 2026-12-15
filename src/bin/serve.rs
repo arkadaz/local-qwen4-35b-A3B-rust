@@ -754,6 +754,12 @@ fn answer_job(full: &Tokenizer, engine: &mut GpuEngine<'_>, job: &Job) -> Option
     ) {
         Some((answer, cached)) => {
             if cached > 0 {
+                eprintln!(
+                    "request {}: cache hit {} of {} tokens",
+                    job.id,
+                    cached,
+                    job.ids.len()
+                );
                 let _ = job.events.send(Event::Cached(cached));
             }
             Some(answer)

@@ -113,31 +113,17 @@ impl Gpu {
             checked_dense(name, matrix);
             let tiles = matrix.rows.div_ceil(16);
             let groups = CHUNK_COLUMNS / ROUND_WIDTH;
-            if tiles <= 64 {
-                unsafe {
-                    self.module.dense_matmul_split_tiles(
-                        &self.stream,
-                        launch_blocks((tiles * groups).div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
-                        words,
-                        row_scales,
-                        &q.words,
-                        &mut *y,
-                    )
-                }
-                .expect("launch dense_matmul_split_tiles");
-            } else {
-                unsafe {
-                    self.module.dense_matmul_tiles(
-                        &self.stream,
-                        launch_blocks(tiles.div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
-                        words,
-                        row_scales,
-                        &q.words,
-                        &mut *y,
-                    )
-                }
-                .expect("launch dense_matmul_tiles");
+            unsafe {
+                self.module.dense_matmul_split_tiles(
+                    &self.stream,
+                    launch_blocks((tiles * groups).div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
+                    words,
+                    row_scales,
+                    &q.words,
+                    &mut *y,
+                )
             }
+            .expect("launch dense_matmul_split_tiles");
         }
     }
 
@@ -188,37 +174,20 @@ impl Gpu {
             let tiles_b = matrix_b.rows.div_ceil(16);
             let tiles = tiles_a + tiles_b;
             let groups = CHUNK_COLUMNS / ROUND_WIDTH;
-            if tiles <= 64 {
-                unsafe {
-                    self.module.dense_matmul_pair_split_tiles(
-                        &self.stream,
-                        launch_blocks((tiles * groups).div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
-                        words_a,
-                        scales_a,
-                        words_b,
-                        scales_b,
-                        &q.words,
-                        &mut *y_a,
-                        &mut *y_b,
-                    )
-                }
-                .expect("launch dense_matmul_pair_split_tiles");
-            } else {
-                unsafe {
-                    self.module.dense_matmul_pair_tiles(
-                        &self.stream,
-                        launch_blocks(tiles.div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
-                        words_a,
-                        scales_a,
-                        words_b,
-                        scales_b,
-                        &q.words,
-                        &mut *y_a,
-                        &mut *y_b,
-                    )
-                }
-                .expect("launch dense_matmul_pair_tiles");
+            unsafe {
+                self.module.dense_matmul_pair_split_tiles(
+                    &self.stream,
+                    launch_blocks((tiles * groups).div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
+                    words_a,
+                    scales_a,
+                    words_b,
+                    scales_b,
+                    &q.words,
+                    &mut *y_a,
+                    &mut *y_b,
+                )
             }
+            .expect("launch dense_matmul_pair_split_tiles");
         }
     }
 

@@ -160,6 +160,7 @@ fn launch_blocks(blocks: usize, threads: usize) -> LaunchConfig {
 pub mod kernels {
     use super::*;
     use cuda_device::dotprod::dp4a_s32;
+    use cuda_device::launch_bounds;
 
     #[kernel]
     pub fn bf16_matvec(w: &[u8], x: &[f32], cols: u32, mut y: DisjointSlice<f32>) {
@@ -4480,6 +4481,7 @@ pub mod kernels {
     }
 
     #[kernel]
+    #[launch_bounds(256, 3)]
     pub fn attend_paged_gqa_split(
         query: &[f32],
         key_ptrs: &[u64],

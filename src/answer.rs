@@ -9,8 +9,10 @@ use std::collections::VecDeque;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
-const CHECKPOINT_STRIDE: usize = 2048;
-const MAX_PREFIX_CHECKPOINTS: usize = 24;
+const CHECKPOINT_STRIDE: usize = PREFILL_CHUNK;
+const MAX_PREFIX_CHECKPOINTS: usize = 48;
+const KV_CHECKPOINT_STRIDE: usize = 8_192;
+const MAX_KV_RING_CHECKPOINTS: usize = 8;
 const MAX_KV_CHECKPOINT_TOKENS: usize = 65_536;
 const MIN_STATIC_PREFIX_TOKENS: usize = 256;
 
@@ -102,6 +104,7 @@ pub struct GpuEngine<'a> {
     static_ckpt: Option<PrefixCheckpoint>,
     session_kv_ckpt: Option<PrefixCheckpoint>,
     ring_ckpts: VecDeque<PrefixCheckpoint>,
+    kv_ring_ckpts: VecDeque<PrefixCheckpoint>,
 }
 
 impl<'a> GpuEngine<'a> {
@@ -117,6 +120,7 @@ impl<'a> GpuEngine<'a> {
             static_ckpt: None,
             session_kv_ckpt: None,
             ring_ckpts: VecDeque::new(),
+            kv_ring_ckpts: VecDeque::new(),
         }
     }
 
@@ -141,6 +145,19 @@ impl<'a> GpuEngine<'a> {
         self.ring_ckpts.push_back(ckpt);
     }
 
+    fn push_kv_ring_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
+        if let Some(pos) = self
+            .kv_ring_ckpts
+            .iter()
+            .position(|c| c.tokens == ckpt.tokens)
+        {
+            self.kv_ring_ckpts.remove(pos);
+        } else if self.kv_ring_ckpts.len() >= MAX_KV_RING_CHECKPOINTS {
+            self.kv_ring_ckpts.pop_front();
+        }
+        self.kv_ring_ckpts.push_back(ckpt);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn feed_range_chunked(
         &mut self,
@@ -162,6 +179,7 @@ impl<'a> GpuEngine<'a> {
             None
         };
         let mut last_ckpt = start;
+        let mut last_kv_ckpt = start;
         let mut cursor = start;
         while cursor < end {
             let mut chunk_end = (cursor + PREFILL_CHUNK).min(end);
@@ -191,6 +209,10 @@ impl<'a> GpuEngine<'a> {
                 if at_pre_assistant || cursor >= last_ckpt + CHECKPOINT_STRIDE {
                     self.push_ring_checkpoint(self.model.checkpoint(&self.state, false));
                     last_ckpt = cursor;
+                }
+                if cursor >= last_kv_ckpt + KV_CHECKPOINT_STRIDE {
+                    self.push_kv_ring_checkpoint(self.model.checkpoint(&self.state, true));
+                    last_kv_ckpt = cursor;
                 }
             }
         }
@@ -260,7 +282,8 @@ impl Engine for GpuEngine<'_> {
             let candidates = [self.static_ckpt.as_ref(), self.session_kv_ckpt.as_ref()]
                 .into_iter()
                 .flatten()
-                .chain(self.ring_ckpts.iter());
+                .chain(self.ring_ckpts.iter())
+                .chain(self.kv_ring_ckpts.iter());
             match pick_best_checkpoint(candidates, ids, live_lcp) {
                 Some((ckpt, need_kv)) => {
                     let tokens_len = ckpt.tokens.len();
@@ -309,7 +332,16 @@ impl Engine for GpuEngine<'_> {
         if (MIN_STATIC_PREFIX_TOKENS..=MAX_KV_CHECKPOINT_TOKENS).contains(&total) {
             let matches_static = self.static_ckpt.as_ref().is_some_and(|s| s.tokens == ids);
             if !matches_static {
-                self.session_kv_ckpt = Some(self.model.checkpoint(&self.state, true));
+                let replace = match &self.session_kv_ckpt {
+                    None => true,
+                    Some(prev) => {
+                        total >= prev.tokens.len()
+                            || common_prefix_len(&prev.tokens, ids) * 4 >= prev.tokens.len() * 3
+                    }
+                };
+                if replace {
+                    self.session_kv_ckpt = Some(self.model.checkpoint(&self.state, true));
+                }
             }
         }
         Some(cached)
