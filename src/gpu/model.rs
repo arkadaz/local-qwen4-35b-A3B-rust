@@ -3414,8 +3414,13 @@ impl GpuModel {
             let mut moe_out_view = self.gpu.view_of(&chunk.moe_out, 0, tokens.len() * hidden);
             self.gpu
                 .choose_experts_chunk(&group, &router_view, tokens.len(), &mut chunk.work);
-            self.gpu
-                .multiply_experts_chunk(&group, &mlp_in_view, &mut chunk.work);
+            if self.steps.expert_tiles && tiles_fit(self.config.moe_intermediate_size, hidden) {
+                self.gpu
+                    .multiply_experts_chunk_tiles(&group, &mlp_in_view, &mut chunk.work);
+            } else {
+                self.gpu
+                    .multiply_experts_chunk(&group, &mlp_in_view, &mut chunk.work);
+            }
             self.gpu.combine_experts_chunk(
                 &chunk.work,
                 &shared_view,

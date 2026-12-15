@@ -57,7 +57,7 @@ const QUADS_PER_VECTOR: usize = VECTOR_CODES / FLOATS_PER_QUAD;
 const BLOCKS_PER_VECTOR: usize = VECTOR_CODES / NVFP4_BLOCK;
 const F32_BYTES: usize = 4;
 const MIB: usize = 1 << 20;
-const VRAM_RESERVE_BYTES: usize = 2304 * MIB;
+const VRAM_RESERVE_BYTES: usize = 2432 * MIB;
 const VRAM_RESERVE_LOW_BYTES: usize = 600 << 20;
 const DFLASH_RESERVE_BYTES: usize = 256 * MIB;
 const SPARE_SLOTS_PER_LAYER: usize = 10;
@@ -84,7 +84,7 @@ pub const DELTA_STEP: u32 = 1;
 pub const DELTA_COMMIT: u32 = 2;
 pub const CHOSEN_EXPERTS: usize = 8;
 pub const ROUND_WIDTH: usize = 8;
-pub const PREFILL_CHUNK: usize = 512;
+pub const PREFILL_CHUNK: usize = 1024;
 pub const CHUNK_BATCH: usize = 16;
 pub const CHUNK_SLOTS: usize = PREFILL_CHUNK * CHOSEN_EXPERTS;
 const MAX_CHUNK_EXPERTS: usize = 512;
@@ -2684,7 +2684,7 @@ pub mod kernels {
         mut token_slots: DisjointSlice<u32>,
         mut token_weights: DisjointSlice<f32>,
     ) {
-        static mut PICKS: SharedArray<u16, CHUNK_SLOTS> = SharedArray::UNINIT;
+        static mut PICKS: SharedArray<u8, CHUNK_SLOTS> = SharedArray::UNINIT;
         static mut WEIGHTS: SharedArray<f32, CHUNK_SLOTS> = SharedArray::UNINIT;
         let experts = gate_up_scales.len();
         let columns = columns as usize;
@@ -2722,7 +2722,7 @@ pub mod kernels {
                 sum += w;
                 let idx = col * CHOSEN_EXPERTS + rank;
                 unsafe {
-                    (&raw mut PICKS[idx]).write(chosen[rank] as u16);
+                    (&raw mut PICKS[idx]).write(chosen[rank] as u8);
                     (&raw mut WEIGHTS[idx]).write(w);
                 }
             }
@@ -2757,24 +2757,18 @@ pub mod kernels {
                 let gu_bits = gate_up_scales[e].to_bits();
                 let down_bits = down_scales[e].to_bits();
                 let home = homes[e];
-                let mut offset = 0usize;
-                while offset < count {
-                    let rem = count - offset;
-                    let take = if rem < CHUNK_BATCH { rem } else { CHUNK_BATCH };
-                    let b_at = batch_cursor * CHUNK_BATCH_WORDS;
-                    unsafe {
-                        batch_tasks.as_mut_ptr().add(b_at).write(home);
-                        batch_tasks
-                            .as_mut_ptr()
-                            .add(b_at + 1)
-                            .write((slot_cursor + offset) as u32);
-                        batch_tasks.as_mut_ptr().add(b_at + 2).write(take as u32);
-                        batch_tasks.as_mut_ptr().add(b_at + 3).write(gu_bits);
-                        batch_tasks.as_mut_ptr().add(b_at + 4).write(down_bits);
-                    }
-                    batch_cursor += 1;
-                    offset += CHUNK_BATCH;
+                let b_at = batch_cursor * CHUNK_BATCH_WORDS;
+                unsafe {
+                    batch_tasks.as_mut_ptr().add(b_at).write(home);
+                    batch_tasks
+                        .as_mut_ptr()
+                        .add(b_at + 1)
+                        .write(slot_cursor as u32);
+                    batch_tasks.as_mut_ptr().add(b_at + 2).write(count as u32);
+                    batch_tasks.as_mut_ptr().add(b_at + 3).write(gu_bits);
+                    batch_tasks.as_mut_ptr().add(b_at + 4).write(down_bits);
                 }
+                batch_cursor += 1;
                 slot_cursor += count;
             }
             for t in 0..columns {
@@ -2851,38 +2845,64 @@ pub mod kernels {
             let gate_scales = scales_at + row * row_blocks;
             let up_scales = scales_at + (inner + row) * row_blocks;
             let vectors = row_bytes / VECTOR_BYTES;
-            let mut batch_tokens = [0usize; CHUNK_BATCH];
-            for k in 0..count {
-                batch_tokens[k] = slot_tokens[slot_start + k] as usize;
-            }
-            let mut gate = [0.0f32; CHUNK_BATCH];
-            let mut up = [0.0f32; CHUNK_BATCH];
-            let mut vector = lane;
-            while vector < vectors {
-                let first_quad = vector * QUADS_PER_VECTOR;
-                let gate_block = gate_scales + vector * BLOCKS_PER_VECTOR;
-                let up_block = up_scales + vector * BLOCKS_PER_VECTOR;
-                let gate_code = codes[gate_vectors + vector];
-                let up_code = codes[up_vectors + vector];
-                let gate_bscales = block_scales(fp8, records, gate_block);
-                let up_bscales = block_scales(fp8, records, up_block);
-                for k in 0..count {
-                    let column_quad = batch_tokens[k] * quads_per_column + first_quad;
-                    gate[k] += vector_dot(gate_code, quads, column_quad, fp4, gate_bscales);
-                    up[k] += vector_dot(up_code, quads, column_quad, fp4, up_bscales);
+            const MAX_ROW_VECTORS: usize = 2;
+            let mut gate_codes = [U32x4::splat(0); MAX_ROW_VECTORS];
+            let mut up_codes = [U32x4::splat(0); MAX_ROW_VECTORS];
+            let mut gate_scales_v = [[0.0f32; 2]; MAX_ROW_VECTORS];
+            let mut up_scales_v = [[0.0f32; 2]; MAX_ROW_VECTORS];
+            let mut v = 0usize;
+            #[unroll]
+            while v < MAX_ROW_VECTORS {
+                let vector = lane + v * WARP_SIZE;
+                if vector < vectors {
+                    gate_codes[v] = codes[gate_vectors + vector];
+                    up_codes[v] = codes[up_vectors + vector];
+                    gate_scales_v[v] =
+                        block_scales(fp8, records, gate_scales + vector * BLOCKS_PER_VECTOR);
+                    up_scales_v[v] =
+                        block_scales(fp8, records, up_scales + vector * BLOCKS_PER_VECTOR);
                 }
-                vector += WARP_SIZE;
+                v += 1;
             }
-            let gate_totals = reduce_columns(gate, count);
-            let up_totals = reduce_columns(up, count);
-            if lane == 0 {
-                for k in 0..count {
-                    let gate_total = gate_totals[k] * tensor_scale;
-                    let up_total = up_totals[k] * tensor_scale;
-                    let value = silu(gate_total) * up_total;
-                    let slot = slot_start + k;
-                    unsafe { act.as_mut_ptr().add(slot * inner + row).write(value) };
+            let mut group = 0usize;
+            while group < count {
+                let take = (count - group).min(CHUNK_BATCH);
+                let mut batch_tokens = [0usize; CHUNK_BATCH];
+                for k in 0..take {
+                    batch_tokens[k] = slot_tokens[slot_start + group + k] as usize;
                 }
+                let mut gate = [0.0f32; CHUNK_BATCH];
+                let mut up = [0.0f32; CHUNK_BATCH];
+                let mut v = 0usize;
+                #[unroll]
+                while v < MAX_ROW_VECTORS {
+                    let vector = lane + v * WARP_SIZE;
+                    if vector < vectors {
+                        let first_quad = vector * QUADS_PER_VECTOR;
+                        let gate_code = gate_codes[v];
+                        let up_code = up_codes[v];
+                        let gate_bscales = gate_scales_v[v];
+                        let up_bscales = up_scales_v[v];
+                        for k in 0..take {
+                            let column_quad = batch_tokens[k] * quads_per_column + first_quad;
+                            gate[k] += vector_dot(gate_code, quads, column_quad, fp4, gate_bscales);
+                            up[k] += vector_dot(up_code, quads, column_quad, fp4, up_bscales);
+                        }
+                    }
+                    v += 1;
+                }
+                let gate_totals = reduce_columns(gate, take);
+                let up_totals = reduce_columns(up, take);
+                if lane == 0 {
+                    for k in 0..take {
+                        let gate_total = gate_totals[k] * tensor_scale;
+                        let up_total = up_totals[k] * tensor_scale;
+                        let value = silu(gate_total) * up_total;
+                        let slot = slot_start + group + k;
+                        unsafe { act.as_mut_ptr().add(slot * inner + row).write(value) };
+                    }
+                }
+                group += CHUNK_BATCH;
             }
             warp_number += thread::gridDim_x() as usize * WARPS_PER_BLOCK;
         }
@@ -2943,26 +2963,302 @@ pub mod kernels {
             let scales_at = down_scales_at + row * row_blocks;
             let quads_per_slot = inner / FLOATS_PER_QUAD;
             let vectors = row_bytes / VECTOR_BYTES;
-            let mut sums = [0.0f32; CHUNK_BATCH];
-            let mut vector = lane_in_half;
-            while vector < vectors {
-                let block = scales_at + vector * BLOCKS_PER_VECTOR;
-                let code = codes[code_vectors + vector];
-                let bscales = block_scales(fp8, records, block);
-                for (k, sum) in sums.iter_mut().take(count).enumerate() {
-                    let slot = slot_start + k;
-                    let first_quad = slot * quads_per_slot + vector * QUADS_PER_VECTOR;
-                    *sum += vector_dot(code, quads, first_quad, fp4, bscales);
+            const MAX_DOWN_VECTORS: usize = 1;
+            let mut row_codes = [U32x4::splat(0); MAX_DOWN_VECTORS];
+            let mut row_scales = [[0.0f32; 2]; MAX_DOWN_VECTORS];
+            let mut v = 0usize;
+            #[unroll]
+            while v < MAX_DOWN_VECTORS {
+                let vector = lane_in_half + v * HALF_WARP;
+                if vector < vectors {
+                    row_codes[v] = codes[code_vectors + vector];
+                    row_scales[v] =
+                        block_scales(fp8, records, scales_at + vector * BLOCKS_PER_VECTOR);
                 }
-                vector += HALF_WARP;
+                v += 1;
             }
-            let totals = reduce_half_columns(sums, count);
-            if lane_in_half == 0 {
-                for (k, total) in totals.iter().take(count).enumerate() {
-                    let slot = slot_start + k;
-                    let value = *total * tensor_scale;
-                    unsafe { out.as_mut_ptr().add(slot * hidden + row).write(value) };
+            let mut group = 0usize;
+            while group < count {
+                let take = (count - group).min(CHUNK_BATCH);
+                let mut sums = [0.0f32; CHUNK_BATCH];
+                let mut v = 0usize;
+                #[unroll]
+                while v < MAX_DOWN_VECTORS {
+                    let vector = lane_in_half + v * HALF_WARP;
+                    if vector < vectors {
+                        let code = row_codes[v];
+                        let bscales = row_scales[v];
+                        for (k, sum) in sums.iter_mut().take(take).enumerate() {
+                            let slot = slot_start + group + k;
+                            let first_quad = slot * quads_per_slot + vector * QUADS_PER_VECTOR;
+                            *sum += vector_dot(code, quads, first_quad, fp4, bscales);
+                        }
+                    }
+                    v += 1;
                 }
+                let totals = reduce_half_columns(sums, take);
+                if lane_in_half == 0 {
+                    for (k, total) in totals.iter().take(take).enumerate() {
+                        let slot = slot_start + group + k;
+                        let value = *total * tensor_scale;
+                        unsafe { out.as_mut_ptr().add(slot * hidden + row).write(value) };
+                    }
+                }
+                group += CHUNK_BATCH;
+            }
+            warp_number += thread::gridDim_x() as usize * WARPS_PER_BLOCK;
+        }
+    }
+
+    const TOKEN_GROUPS: usize = 8;
+    const GROUP_SLOTS: usize = ROUND_WIDTH;
+    const PASS_SLOTS: usize = TOKEN_GROUPS * GROUP_SLOTS;
+    const TILE_K_STEPS: usize = NVFP4_BLOCK / FLOATS_PER_QUAD;
+    const NO_START: u32 = u32::MAX;
+
+    fn tile_a(lo: TileRun, hi: TileRun, byte: usize) -> [u32; 4] {
+        [
+            run_pair(lo, byte),
+            run_pair(hi, byte),
+            run_pair(lo, byte + 1),
+            run_pair(hi, byte + 1),
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn experts_gate_up_chunk_tiles(
+        vram_records: &[u32],
+        pinned_records: &[u32],
+        x: &[f32],
+        header: &[u32],
+        batch_tasks: &[u32],
+        slot_tokens: &[u32],
+        record_bytes: u32,
+        inner: u32,
+        hidden: u32,
+        mut act: DisjointSlice<f32>,
+    ) {
+        let batches = header[0] as usize;
+        let inner = inner as usize;
+        let hidden = hidden as usize;
+        let lane = warp::lane_id() as usize;
+        let lane_column = lane / LANES_PER_COLUMN;
+        let quad = lane % LANES_PER_COLUMN;
+        let tiles = inner / TILE_ROWS;
+        let warps = batches * tiles;
+        let mut warp_number = thread::index_1d().get() / WARP_SIZE;
+        while warp_number < warps {
+            let batch_idx = warp_number / tiles;
+            let tile_row = (warp_number % tiles) * TILE_ROWS;
+            let b_at = batch_idx * CHUNK_BATCH_WORDS;
+            let home = batch_tasks[b_at];
+            let slot_start = batch_tasks[b_at + 1] as usize;
+            let count = batch_tasks[b_at + 2] as usize;
+            let scale = f32::from_bits(batch_tasks[b_at + 3]);
+            let records = expert_records(home, vram_records, pinned_records);
+            let record = expert_slot(home) * record_bytes as usize;
+            let matrix = TileMatrix {
+                codes: record,
+                row_bytes: hidden / CODES_PER_BYTE,
+                scales: record + inner * hidden,
+                row_blocks: hidden / NVFP4_BLOCK,
+            };
+            let row = tile_row + lane_column;
+            let mut pass = 0usize;
+            while pass < count {
+                let pass_count = (count - pass).min(PASS_SLOTS);
+                let mut starts = [NO_START; TOKEN_GROUPS];
+                let mut g = 0usize;
+                #[unroll]
+                while g < TOKEN_GROUPS {
+                    let in_pass = g * GROUP_SLOTS + lane_column;
+                    if in_pass < pass_count {
+                        let token = slot_tokens[slot_start + pass + in_pass] as usize;
+                        starts[g] = (token * hidden) as u32;
+                    }
+                    g += 1;
+                }
+                let mut gate = [[0.0f32; 4]; TOKEN_GROUPS];
+                let mut up = [[0.0f32; 4]; TOKEN_GROUPS];
+                for group in 0..hidden / TILE_VALUES {
+                    let k_first = group * TILE_VALUES + quad * NVFP4_BLOCK;
+                    let gate_lo = tile_run(records, matrix, row, group, quad);
+                    let gate_hi = tile_run(records, matrix, row + HALF_TILE_ROWS, group, quad);
+                    let up_lo = tile_run(records, matrix, inner + row, group, quad);
+                    let up_hi =
+                        tile_run(records, matrix, inner + row + HALF_TILE_ROWS, group, quad);
+                    let mut step = 0usize;
+                    #[unroll]
+                    while step < TILE_K_STEPS {
+                        let byte = step * 2;
+                        let k_at = k_first + step * FLOATS_PER_QUAD;
+                        let gate_a = tile_a(gate_lo, gate_hi, byte);
+                        let up_a = tile_a(up_lo, up_hi, byte);
+                        let mut g = 0usize;
+                        #[unroll]
+                        while g < TOKEN_GROUPS {
+                            if g * GROUP_SLOTS < pass_count {
+                                let start = if starts[g] == NO_START {
+                                    None
+                                } else {
+                                    Some(starts[g] as usize)
+                                };
+                                let b = activation_fragment(x, start, k_at);
+                                gate[g] = unsafe {
+                                    cuda_device::wmma::mma_m16n8k16_f32_f16(gate[g], gate_a, b)
+                                };
+                                up[g] = unsafe {
+                                    cuda_device::wmma::mma_m16n8k16_f32_f16(up[g], up_a, b)
+                                };
+                            }
+                            g += 1;
+                        }
+                        step += 1;
+                    }
+                }
+                let out_column = 2 * quad;
+                let mut g = 0usize;
+                #[unroll]
+                while g < TOKEN_GROUPS {
+                    let group_offset = g * GROUP_SLOTS;
+                    if group_offset + out_column < pass_count {
+                        let slot = slot_start + pass + group_offset + out_column;
+                        put(
+                            &mut act,
+                            slot * inner + row,
+                            gated(gate[g][0], up[g][0], scale),
+                        );
+                        put(
+                            &mut act,
+                            slot * inner + row + HALF_TILE_ROWS,
+                            gated(gate[g][2], up[g][2], scale),
+                        );
+                    }
+                    if group_offset + out_column + 1 < pass_count {
+                        let slot = slot_start + pass + group_offset + out_column + 1;
+                        put(
+                            &mut act,
+                            slot * inner + row,
+                            gated(gate[g][1], up[g][1], scale),
+                        );
+                        put(
+                            &mut act,
+                            slot * inner + row + HALF_TILE_ROWS,
+                            gated(gate[g][3], up[g][3], scale),
+                        );
+                    }
+                    g += 1;
+                }
+                pass += PASS_SLOTS;
+            }
+            warp_number += thread::gridDim_x() as usize * WARPS_PER_BLOCK;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn experts_down_chunk_tiles(
+        vram_records: &[u32],
+        pinned_records: &[u32],
+        act: &[f32],
+        header: &[u32],
+        batch_tasks: &[u32],
+        slot_tokens: &[u32],
+        record_bytes: u32,
+        inner: u32,
+        hidden: u32,
+        mut out: DisjointSlice<f32>,
+    ) {
+        let _ = slot_tokens;
+        let batches = header[0] as usize;
+        let inner = inner as usize;
+        let hidden = hidden as usize;
+        let lane = warp::lane_id() as usize;
+        let lane_column = lane / LANES_PER_COLUMN;
+        let quad = lane % LANES_PER_COLUMN;
+        let tiles = hidden / TILE_ROWS;
+        let warps = batches * tiles;
+        let mut warp_number = thread::index_1d().get() / WARP_SIZE;
+        while warp_number < warps {
+            let batch_idx = warp_number / tiles;
+            let tile_row = (warp_number % tiles) * TILE_ROWS;
+            let b_at = batch_idx * CHUNK_BATCH_WORDS;
+            let home = batch_tasks[b_at];
+            let slot_start = batch_tasks[b_at + 1] as usize;
+            let count = batch_tasks[b_at + 2] as usize;
+            let scale = f32::from_bits(batch_tasks[b_at + 4]);
+            let records = expert_records(home, vram_records, pinned_records);
+            let record = expert_slot(home) * record_bytes as usize;
+            let codes = record + inner * hidden + 2 * inner * hidden / NVFP4_BLOCK;
+            let matrix = TileMatrix {
+                codes,
+                row_bytes: inner / CODES_PER_BYTE,
+                scales: codes + hidden * inner / CODES_PER_BYTE,
+                row_blocks: inner / NVFP4_BLOCK,
+            };
+            let row = tile_row + lane_column;
+            let group_stride = GROUP_SLOTS * inner;
+            let mut pass = 0usize;
+            while pass < count {
+                let pass_count = (count - pass).min(PASS_SLOTS);
+                let pass_lane_off = (slot_start + pass + lane_column) * inner;
+                let mut total = [[0.0f32; 4]; TOKEN_GROUPS];
+                for group in 0..inner / TILE_VALUES {
+                    let k_first = group * TILE_VALUES + quad * NVFP4_BLOCK;
+                    let lo = tile_run(records, matrix, row, group, quad);
+                    let hi = tile_run(records, matrix, row + HALF_TILE_ROWS, group, quad);
+                    let mut step = 0usize;
+                    #[unroll]
+                    while step < TILE_K_STEPS {
+                        let a = tile_a(lo, hi, step * 2);
+                        let k_at = k_first + step * FLOATS_PER_QUAD;
+                        let mut g = 0usize;
+                        #[unroll]
+                        while g < TOKEN_GROUPS {
+                            let group_offset = g * GROUP_SLOTS;
+                            if group_offset < pass_count {
+                                let start = if group_offset + lane_column < pass_count {
+                                    Some(pass_lane_off + g * group_stride)
+                                } else {
+                                    None
+                                };
+                                let b = activation_fragment(act, start, k_at);
+                                total[g] = unsafe {
+                                    cuda_device::wmma::mma_m16n8k16_f32_f16(total[g], a, b)
+                                };
+                            }
+                            g += 1;
+                        }
+                        step += 1;
+                    }
+                }
+                let out_column = 2 * quad;
+                let mut g = 0usize;
+                #[unroll]
+                while g < TOKEN_GROUPS {
+                    let group_offset = g * GROUP_SLOTS;
+                    if group_offset + out_column < pass_count {
+                        let slot = slot_start + pass + group_offset + out_column;
+                        put(&mut out, slot * hidden + row, total[g][0] * scale);
+                        put(
+                            &mut out,
+                            slot * hidden + row + HALF_TILE_ROWS,
+                            total[g][2] * scale,
+                        );
+                    }
+                    if group_offset + out_column + 1 < pass_count {
+                        let slot = slot_start + pass + group_offset + out_column + 1;
+                        put(&mut out, slot * hidden + row, total[g][1] * scale);
+                        put(
+                            &mut out,
+                            slot * hidden + row + HALF_TILE_ROWS,
+                            total[g][3] * scale,
+                        );
+                    }
+                    g += 1;
+                }
+                pass += PASS_SLOTS;
             }
             warp_number += thread::gridDim_x() as usize * WARPS_PER_BLOCK;
         }
@@ -5371,6 +5667,63 @@ impl Gpu {
             )
         }
         .expect("launch experts_down_chunk");
+    }
+
+    pub fn multiply_experts_chunk_tiles(
+        &self,
+        group: &str,
+        x: &DeviceBuffer<f32>,
+        work: &mut ExpertChunkWork,
+    ) {
+        if !tiles::tiles_fit(work.inner, work.hidden) {
+            panic!(
+                "the expert chunk tiles need inner and hidden to be multiples of {}, got {} and {}",
+                kernels::TILE_VALUES,
+                work.inner,
+                work.hidden
+            );
+        }
+        let layer = self.expert_layer(group);
+        let pinned = layer
+            .pinned
+            .as_ref()
+            .map(|records| self.pinned_view(records));
+        let pinned_records = pinned.as_ref().unwrap_or(&self.stand_in);
+        let vram_records = layer.vram.as_ref().unwrap_or(&self.stand_in);
+        unsafe {
+            self.module.experts_gate_up_chunk_tiles(
+                &self.stream,
+                launch_blocks(EXPERT_BLOCKS, BLOCK_THREADS),
+                vram_records,
+                pinned_records,
+                x,
+                &work.header,
+                &work.batch_tasks,
+                &work.slot_tokens,
+                layer.record_bytes as u32,
+                work.inner as u32,
+                work.hidden as u32,
+                &mut work.act,
+            )
+        }
+        .expect("launch experts_gate_up_chunk_tiles");
+        unsafe {
+            self.module.experts_down_chunk_tiles(
+                &self.stream,
+                launch_blocks(EXPERT_BLOCKS, BLOCK_THREADS),
+                vram_records,
+                pinned_records,
+                &work.act,
+                &work.header,
+                &work.batch_tasks,
+                &work.slot_tokens,
+                layer.record_bytes as u32,
+                work.inner as u32,
+                work.hidden as u32,
+                &mut work.out,
+            )
+        }
+        .expect("launch experts_down_chunk_tiles");
     }
 
     pub fn combine_experts_chunk(

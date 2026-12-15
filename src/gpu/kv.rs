@@ -14,7 +14,7 @@ pub const DFLASH_RING_SLOTS: usize = 4096;
 /// spill into pinned host RAM and pay PCIe bandwidth on every attention read.
 /// Pages past the VRAM budget or the 1M context cap fall back to host memory.
 const VRAM_KV_PAGES_PER_LAYER: usize = 512;
-const VRAM_KV_MIN_FREE_BYTES: usize = 128 << 20;
+const VRAM_KV_MIN_FREE_BYTES: usize = 64 << 20;
 
 pub enum KvSlab {
     Vram(DeviceBuffer<u16>),
