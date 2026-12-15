@@ -6,7 +6,7 @@ A from-scratch Rust inference engine and OpenAI-compatible local API for **Qwen4
 
 ## Optimization Techniques
 
-Every layer of the engine is tuned end-to-end across `v1`–`v30` for a **16 GB RTX 5070 Ti (`sm_120a`, `896 GB/s` VRAM)** paired with pinned host RAM over PCIe. Think of execution **as if you live inside the GPU**:
+Every layer of the engine is tuned end-to-end across `v1`–`v32` for a **16 GB RTX 5070 Ti (`sm_120a`, `896 GB/s` VRAM)** paired with pinned host RAM over PCIe. Think of execution **as if you live inside the GPU**:
 
 ### Living Inside the GPU: First Token → `<|im_end|>`
 
@@ -189,7 +189,7 @@ flowchart TB
   - *Preemptible prefills (v32)*: `serve` counts queued jobs (`App.queued`); `on_progress` pauses a running job at the next `Progress::Read` chunk boundary when another job waits (`paused` flag), `run_job` returns the paused `Job`, and the loop serves fresh jobs ahead of `waiting` paused ones. `GpuEngine::save_live_checkpoint()` stores a shared-page `PrefixCheckpoint` at the pause boundary (radix + KV ring), so resume restores zero-copy state and continues prefilling; the client's SSE response stays open across the pause. Measured: short `17 * 23` request completed in `1.637 s` wall (`0.4 s` server, `391`) during a 52K cold prefill instead of waiting ~`69 s`; the paused job resumed with `cache hit 6157 of 52024 tokens` and finished in `78.49 s`.
   - *Measured*: `2,040`-token detokenization overhead dropped **`1.53 s → 0.18 s` (`-88%`)**; disconnect (`leave`) test passes `10/10` times while preserving cache/GPU readiness.
 
-### How It Evolved (`v1`–`v30`)
+### How It Evolved (`v1`–`v32`)
 
 | Era | Versions | Key Breakthroughs | Before → After Metrics |
 |---|---|---|---|
@@ -202,7 +202,7 @@ flowchart TB
 | **Async cache, KV promotion & chunk tuning** | `v31` | Background `DiskWriter` checkpoint saves on a dedicated stream, host-KV promotion after freeing chunk scratch, chunk sweep (kept `3072`), adaptive-draft switch + `accepted/drafted` log, 2 s SSE keepalive | 52K prefill **`79.9 → 79.6 s` (`651.1 → 653.8 tok/s`)**; 52K decode wall **`2.52 → 1.74 s`**; `200K` prefill **`248.8 → 239.4 s`**; `200K` decode **`5.0 → 3.0 s` server** (`12.5 → 20.5 tok/s` wall); 104K decode wall **`1.676 → 1.338 s`** |
 | **Preemptible prefills & promotion log** | `v32` | Pause a long prefill at a chunk boundary for waiting requests (`App.queued`, `paused` job, fresh-before-waiting loop), `save_live_checkpoint()` zero-copy pause checkpoint, promotion remainder log, decode profile analysis | Short side request during 52K prefill: **`1.637 s` wall / `0.4 s` server** (would wait ~`69 s`); paused 52K job resumed at `6,157` cached tokens and finished in `78.49 s`; repeat **`0.366 s`** |
 
-See [docs/human/README.md](docs/human/README.md) for every individual version note (`v1`–`v30`).
+See [docs/human/README.md](docs/human/README.md) for every individual version note (`v1`–`v32`).
 
 ## Quick start
 
@@ -259,7 +259,7 @@ Run Pi from Windows CMD/PowerShell:
 C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-a3b-ours
 ```
 
-## Current tuning (v30)
+## Current tuning (v32)
 
 | Constant | Value | Why |
 |---|---|---|
