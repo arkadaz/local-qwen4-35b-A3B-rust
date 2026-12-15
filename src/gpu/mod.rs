@@ -54,6 +54,7 @@ const BLOCKS_PER_VECTOR: usize = VECTOR_CODES / NVFP4_BLOCK;
 const F32_BYTES: usize = 4;
 const MIB: usize = 1 << 20;
 const VRAM_RESERVE_BYTES: usize = 1 << 30;
+const VRAM_RESERVE_LOW_BYTES: usize = 600 << 20;
 const DFLASH_RESERVE_BYTES: usize = 512 * MIB;
 const SPARE_SLOTS_PER_LAYER: usize = 10;
 const INJECT_MAX: f32 = 2.0;
@@ -2363,7 +2364,7 @@ impl Gpu {
             drafter.clear();
         }
         let experts_in_layer: Vec<usize> = layers.iter().map(ExpertGroup::experts).collect();
-        let reserve = reserve_bytes(dflash.is_some());
+        let reserve = reserve_bytes(dflash.is_some(), self.options.low_reserve);
         match placing_order(uses, &experts_in_layer) {
             Ok(order) => match self.upload_weights(weights, eight_bit, dflash) {
                 Ok(()) => match self.place_drafter(weights, drafter) {
@@ -3276,11 +3277,16 @@ impl Drop for Capture {
     }
 }
 
-fn reserve_bytes(dflash: bool) -> usize {
-    if dflash {
-        VRAM_RESERVE_BYTES + DFLASH_RESERVE_BYTES
+fn reserve_bytes(dflash: bool, low: bool) -> usize {
+    let base = if low {
+        VRAM_RESERVE_LOW_BYTES
     } else {
         VRAM_RESERVE_BYTES
+    };
+    if dflash {
+        base + DFLASH_RESERVE_BYTES
+    } else {
+        base
     }
 }
 
@@ -6198,10 +6204,19 @@ mod tests {
 
     #[test]
     fn dflash_open_keeps_the_reserve() {
-        assert_eq!(reserve_bytes(false), VRAM_RESERVE_BYTES);
+        assert_eq!(reserve_bytes(false, false), VRAM_RESERVE_BYTES);
         assert_eq!(
-            reserve_bytes(true),
+            reserve_bytes(true, false),
             VRAM_RESERVE_BYTES + DFLASH_RESERVE_BYTES
+        );
+    }
+
+    #[test]
+    fn the_low_reserve_keeps_600_mib() {
+        assert_eq!(reserve_bytes(false, true), 600 << 20);
+        assert_eq!(
+            reserve_bytes(true, true),
+            (600 << 20) + DFLASH_RESERVE_BYTES
         );
     }
 
