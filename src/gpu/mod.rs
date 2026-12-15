@@ -90,6 +90,9 @@ pub const PINNED_HOME: u32 = 1 << 31;
 pub const MTP_PREFIX: &str = "mtp.";
 pub const DFLASH_PREFIX: &str = "dflash.";
 const CONV_STAGES: usize = 2;
+const QUANT_BLOCK: usize = 32;
+const QUANT_LEVELS: f32 = 127.0;
+const DENSE_CHUNK: usize = 512;
 
 #[derive(Default)]
 pub struct Placement {
@@ -126,6 +129,7 @@ fn launch_blocks(blocks: usize, threads: usize) -> LaunchConfig {
 #[cuda_module]
 pub mod kernels {
     use super::*;
+    use cuda_device::dotprod::dp4a_s32;
 
     #[kernel]
     pub fn bf16_matvec(w: &[u8], x: &[f32], cols: u32, mut y: DisjointSlice<f32>) {
@@ -529,6 +533,253 @@ pub mod kernels {
                 } else {
                     unsafe { *y_a.as_mut_ptr().add(at) = value };
                 }
+            }
+        }
+    }
+
+    #[device]
+    fn put_word(q: &mut DisjointSlice<u32>, at: usize, word: u32) {
+        if at < q.len() {
+            unsafe { *q.as_mut_ptr().add(at) = word };
+        }
+    }
+
+    #[device]
+    fn code_byte(value: f32, scale: f32) -> u32 {
+        let level = if scale == 0.0 {
+            0.0
+        } else {
+            (value / scale).round_ties_even()
+        };
+        let code = level.clamp(-QUANT_LEVELS, QUANT_LEVELS) as i8;
+        code as u8 as u32
+    }
+
+    #[device]
+    fn pack_word(quad: [f32; FLOATS_PER_QUAD], scale: f32) -> u32 {
+        code_byte(quad[0], scale)
+            | (code_byte(quad[1], scale) << 8)
+            | (code_byte(quad[2], scale) << 16)
+            | (code_byte(quad[3], scale) << 24)
+    }
+
+    #[device]
+    fn quantize_block_amax(quad: [f32; FLOATS_PER_QUAD]) -> f32 {
+        let mut amax = quad[0]
+            .abs()
+            .max(quad[1].abs())
+            .max(quad[2].abs())
+            .max(quad[3].abs());
+        amax = amax.max(warp::shuffle_xor_f32(amax, 1));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 2));
+        amax.max(warp::shuffle_xor_f32(amax, 4))
+    }
+
+    #[kernel]
+    pub fn quantize_activation(x: &[f32], mut q: DisjointSlice<u32>) {
+        let word = thread::index_1d().get();
+        let quads = match as_vectors::<F32x4>(x) {
+            Some(quads) => quads,
+            None => return,
+        };
+        let quad = quads
+            .get(word)
+            .map_or([0.0; FLOATS_PER_QUAD], |quad| quad.0);
+        let scale = quantize_block_amax(quad) / QUANT_LEVELS;
+        if word < quads.len() {
+            put_word(&mut q, word, pack_word(quad, scale));
+            if word % (QUANT_BLOCK / FLOATS_PER_QUAD) == 0 {
+                put_word(
+                    &mut q,
+                    quads.len() + word / (QUANT_BLOCK / FLOATS_PER_QUAD),
+                    scale.to_bits(),
+                );
+            }
+        }
+    }
+
+    #[device]
+    fn dense_dot(weight: [u32; WORDS_PER_VECTOR], code: [u32; WORDS_PER_VECTOR]) -> i32 {
+        let dot = dp4a_s32(weight[0], code[0], 0);
+        let dot = dp4a_s32(weight[1], code[1], dot);
+        let dot = dp4a_s32(weight[2], code[2], dot);
+        dp4a_s32(weight[3], code[3], dot)
+    }
+
+    #[device]
+    fn dense_column_sums(
+        weights: &[U32x4],
+        codes: &[U32x4],
+        scales: &[u32],
+        cols: usize,
+        columns: usize,
+        lane: usize,
+    ) -> [f32; ROUND_WIDTH] {
+        let lanes = DENSE_CHUNK / VECTOR_BYTES;
+        let groups = cols / VECTOR_BYTES;
+        let mut sums = [0.0f32; ROUND_WIDTH];
+        let mut chunk = 0;
+        while chunk < cols / DENSE_CHUNK {
+            let weight = weights[chunk * lanes + lane].0;
+            let mut column = 0;
+            #[unroll]
+            while column < ROUND_WIDTH {
+                if column < columns {
+                    let code = codes[column * groups + chunk * lanes + lane].0;
+                    let lane_dot = dense_dot(weight, code);
+                    let block_dot = lane_dot + warp::shuffle_xor(lane_dot as u32, 1) as i32;
+                    let block = column * cols / QUANT_BLOCK
+                        + chunk * (DENSE_CHUNK / QUANT_BLOCK)
+                        + lane / 2;
+                    sums[column] += f32::from_bits(scales[block]) * block_dot as f32;
+                }
+                column += 1;
+            }
+            chunk += 1;
+        }
+        sums
+    }
+
+    #[device]
+    fn parity_sum(value: f32) -> f32 {
+        let mut sum = value;
+        sum += warp::shuffle_xor_f32(sum, 2);
+        sum += warp::shuffle_xor_f32(sum, 4);
+        sum += warp::shuffle_xor_f32(sum, 8);
+        sum += warp::shuffle_xor_f32(sum, 16);
+        sum
+    }
+
+    #[device]
+    fn dense_row_totals(
+        row_weights: &[U32x4],
+        codes: &[U32x4],
+        scales: &[u32],
+        cols: usize,
+        columns: usize,
+        lane: usize,
+    ) -> [f32; ROUND_WIDTH] {
+        let sums = dense_column_sums(row_weights, codes, scales, cols, columns, lane);
+        let mut totals = [0.0f32; ROUND_WIDTH];
+        let mut column = 0;
+        #[unroll]
+        while column < ROUND_WIDTH {
+            if column < columns {
+                totals[column] = parity_sum(sums[column]);
+            }
+            column += 1;
+        }
+        totals
+    }
+
+    #[device]
+    fn write_dense_totals(
+        totals: [f32; ROUND_WIDTH],
+        columns: usize,
+        row: usize,
+        rows: usize,
+        row_scale: f32,
+        y: &mut DisjointSlice<f32>,
+    ) {
+        let mut column = 0;
+        #[unroll]
+        while column < ROUND_WIDTH {
+            if column < columns {
+                let at = column * rows + row;
+                if at < y.len() {
+                    unsafe { *y.as_mut_ptr().add(at) = totals[column] * row_scale };
+                }
+            }
+            column += 1;
+        }
+    }
+
+    #[kernel]
+    pub fn dense_matmul(w: &[u32], row_scales: &[f32], q: &[u32], mut y: DisjointSlice<f32>) {
+        let row = thread::blockIdx_x() as usize * WARPS_PER_BLOCK
+            + thread::threadIdx_x() as usize / WARP_SIZE;
+        let rows = row_scales.len();
+        if row >= rows {
+            return;
+        }
+        let weights = match as_vectors::<U32x4>(w) {
+            Some(weights) => weights,
+            None => return,
+        };
+        let codes = match as_vectors::<U32x4>(q) {
+            Some(codes) => codes,
+            None => return,
+        };
+        let cols = WORD_BYTES * w.len() / rows;
+        let columns = y.len() / rows;
+        let groups = cols / VECTOR_BYTES;
+        let lane = warp::lane_id() as usize;
+        let totals = dense_row_totals(
+            &weights[row * groups..(row + 1) * groups],
+            codes,
+            &q[columns * cols / WORD_BYTES..],
+            cols,
+            columns,
+            lane,
+        );
+        if lane == 0 {
+            write_dense_totals(totals, columns, row, rows, row_scales[row], &mut y);
+        }
+    }
+
+    #[kernel]
+    pub fn dense_matmul_pair(
+        w_a: &[u32],
+        scales_a: &[f32],
+        w_b: &[u32],
+        scales_b: &[f32],
+        q: &[u32],
+        mut y_a: DisjointSlice<f32>,
+        mut y_b: DisjointSlice<f32>,
+    ) {
+        let warp_index = thread::blockIdx_x() as usize * WARPS_PER_BLOCK
+            + thread::threadIdx_x() as usize / WARP_SIZE;
+        let rows_a = scales_a.len();
+        let on_b = warp_index >= rows_a;
+        let row = if on_b {
+            warp_index - rows_a
+        } else {
+            warp_index
+        };
+        let (w, row_scales) = if on_b {
+            (w_b, scales_b)
+        } else {
+            (w_a, scales_a)
+        };
+        let rows = row_scales.len();
+        if row >= rows {
+            return;
+        }
+        let weights = match as_vectors::<U32x4>(w) {
+            Some(weights) => weights,
+            None => return,
+        };
+        let codes = match as_vectors::<U32x4>(q) {
+            Some(codes) => codes,
+            None => return,
+        };
+        let cols = WORD_BYTES * w_a.len() / rows_a;
+        let columns = y_a.len() / rows_a;
+        let groups = cols / VECTOR_BYTES;
+        let lane = warp::lane_id() as usize;
+        let totals = dense_row_totals(
+            &weights[row * groups..(row + 1) * groups],
+            codes,
+            &q[columns * cols / WORD_BYTES..],
+            cols,
+            columns,
+            lane,
+        );
+        if lane == 0 {
+            if on_b {
+                write_dense_totals(totals, columns, row, rows, row_scales[row], &mut y_b);
+            } else {
+                write_dense_totals(totals, columns, row, rows, row_scales[row], &mut y_a);
             }
         }
     }

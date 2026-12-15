@@ -1,3 +1,4 @@
+use super::dense::Quantized;
 use super::dflash::{Dflash, DflashConfig, DflashFiles, PREDECESSOR, SUCCESSOR};
 use super::expert_use::{ExpertUse, read_use};
 use super::selector;
@@ -22,6 +23,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 const NO_DILATION: u32 = 1;
+const DENSE_INPUT_VALUES: usize = 8192 * ROUND_WIDTH;
 const NGRAM_SHARD: &str = "ple_embedding.ngram_embedding.shard_";
 const MTP_LAYER: usize = usize::MAX;
 const DRAFTER_EXPERTS: &str = "mtp.layers.0.mlp.experts.gate_up_proj";
@@ -300,6 +302,7 @@ struct DeltaNetScratch {
     gate: DeviceBuffer<f32>,
     normed: DeviceBuffer<f32>,
     block: DeviceBuffer<f32>,
+    quantized: Quantized,
     saves: bool,
 }
 
@@ -317,6 +320,7 @@ struct AttentionScratch {
     core: DeviceBuffer<f32>,
     gated: DeviceBuffer<f32>,
     block: DeviceBuffer<f32>,
+    quantized: Quantized,
 }
 
 struct MoeScratch {
@@ -329,6 +333,7 @@ struct MoeScratch {
     shared_act: DeviceBuffer<f32>,
     shared_gate_logit: DeviceBuffer<f32>,
     block: DeviceBuffer<f32>,
+    quantized: Quantized,
 }
 
 impl GpuModel {
@@ -661,6 +666,18 @@ impl GpuModel {
         }
     }
 
+    fn quantized_input<'a>(
+        &self,
+        x: &DeviceBuffer<f32>,
+        quantized: &'a mut Quantized,
+    ) -> Option<&'a Quantized> {
+        if !self.steps.dense {
+            return None;
+        }
+        self.gpu.quantize(x, quantized);
+        Some(&*quantized)
+    }
+
     fn moe_scratch(&self, columns: usize) -> MoeScratch {
         let config = &self.config;
         let experts = self.experts_count();
@@ -677,6 +694,7 @@ impl GpuModel {
             shared_act: self.zeroed(shared * columns),
             shared_gate_logit: self.zeroed(columns),
             block: self.zeroed(config.hidden_size * columns),
+            quantized: self.gpu.quantized(DENSE_INPUT_VALUES),
         }
     }
 
@@ -771,6 +789,7 @@ impl GpuModel {
             gate: self.zeroed(values * columns),
             normed: self.zeroed(values * columns),
             block: self.zeroed(config.hidden_size * columns),
+            quantized: self.gpu.quantized(DENSE_INPUT_VALUES),
             saves,
         }
     }
@@ -844,6 +863,7 @@ impl GpuModel {
             core: self.zeroed(query),
             gated: self.zeroed(query),
             block: self.zeroed(self.config.hidden_size * columns),
+            quantized: self.gpu.quantized(DENSE_INPUT_VALUES),
         }
     }
 
@@ -1318,30 +1338,41 @@ impl GpuModel {
         columns: usize,
         x: &DeviceBuffer<f32>,
     ) {
-        self.gpu
-            .multiply(&delta_name(layer, "in_proj_qkv.weight"), x, &mut delta.qkv);
+        let quantized = self.quantized_input(x, &mut delta.quantized);
+        self.gpu.multiply_read(
+            &delta_name(layer, "in_proj_qkv.weight"),
+            x,
+            quantized,
+            &mut delta.qkv,
+        );
         self.gpu.mark(Part::DeltaProjection);
         self.delta_conv(layer, state, delta, columns);
-        self.gpu.multiply(
+        let quantized = self.quantized_input(x, &mut delta.quantized);
+        self.gpu.multiply_read_pair(
             &delta_name(layer, "in_proj_b.weight"),
-            x,
-            &mut delta.beta_logits,
-        );
-        self.gpu.multiply(
             &delta_name(layer, "in_proj_a.weight"),
             x,
+            quantized,
+            &mut delta.beta_logits,
             &mut delta.decay_logits,
         );
         self.gpu.mark(Part::DeltaProjection);
         self.delta_step(layer, state, delta, columns);
-        self.gpu
-            .multiply(&delta_name(layer, "in_proj_z.weight"), x, &mut delta.gate);
+        let quantized = self.quantized_input(x, &mut delta.quantized);
+        self.gpu.multiply_read(
+            &delta_name(layer, "in_proj_z.weight"),
+            x,
+            quantized,
+            &mut delta.gate,
+        );
         self.gpu.mark(Part::DeltaProjection);
         self.delta_gated_norm(layer, delta);
         self.gpu.mark(Part::DeltaConvStep);
-        self.gpu.multiply(
+        let quantized = self.quantized_input(&delta.normed, &mut delta.quantized);
+        self.gpu.multiply_read(
             &delta_name(layer, "out_proj.weight"),
             &delta.normed,
+            quantized,
             &mut delta.block,
         );
         self.gpu.mark(Part::DeltaProjection);
@@ -1357,33 +1388,50 @@ impl GpuModel {
         x: &DeviceBuffer<f32>,
     ) {
         let mut logs = self.delta_logs(pool, state.index, columns);
-        self.gpu
-            .multiply(&delta_name(layer, "in_proj_qkv.weight"), x, &mut logs.qkv);
+        let quantized = self.quantized_input(x, &mut delta.quantized);
+        self.gpu.multiply_read(
+            &delta_name(layer, "in_proj_qkv.weight"),
+            x,
+            quantized,
+            &mut logs.qkv,
+        );
         self.gpu.mark(Part::DeltaProjection);
         self.delta_conv_pooled(layer, state, &mut logs, delta, columns);
         let value_heads = self.config.linear_num_value_heads;
         let mut beta = self
             .gpu
             .view_of(&logs.heads, 2 * value_heads, columns * value_heads);
-        self.gpu
-            .multiply(&delta_name(layer, "in_proj_b.weight"), x, &mut beta);
         let mut decay = self.gpu.view_of(
             &logs.heads,
             2 * value_heads + ROUND_WIDTH * value_heads,
             columns * value_heads,
         );
-        self.gpu
-            .multiply(&delta_name(layer, "in_proj_a.weight"), x, &mut decay);
+        let quantized = self.quantized_input(x, &mut delta.quantized);
+        self.gpu.multiply_read_pair(
+            &delta_name(layer, "in_proj_b.weight"),
+            &delta_name(layer, "in_proj_a.weight"),
+            x,
+            quantized,
+            &mut beta,
+            &mut decay,
+        );
         self.gpu.mark(Part::DeltaProjection);
         self.delta_step_pooled(state, pool, &logs, delta, columns);
-        self.gpu
-            .multiply(&delta_name(layer, "in_proj_z.weight"), x, &mut delta.gate);
+        let quantized = self.quantized_input(x, &mut delta.quantized);
+        self.gpu.multiply_read(
+            &delta_name(layer, "in_proj_z.weight"),
+            x,
+            quantized,
+            &mut delta.gate,
+        );
         self.gpu.mark(Part::DeltaProjection);
         self.delta_gated_norm(layer, delta);
         self.gpu.mark(Part::DeltaConvStep);
-        self.gpu.multiply(
+        let quantized = self.quantized_input(&delta.normed, &mut delta.quantized);
+        self.gpu.multiply_read(
             &delta_name(layer, "out_proj.weight"),
             &delta.normed,
+            quantized,
             &mut delta.block,
         );
         self.gpu.mark(Part::DeltaProjection);
@@ -1592,9 +1640,11 @@ impl GpuModel {
         columns: usize,
         x: &DeviceBuffer<f32>,
     ) {
-        self.gpu.multiply(
+        let quantized = self.quantized_input(x, &mut scratch.quantized);
+        self.gpu.multiply_read(
             &attention_name(layer, "q_proj.weight"),
             x,
+            quantized,
             &mut scratch.query_gate,
         );
         self.split_query_gate(scratch);
@@ -1604,21 +1654,20 @@ impl GpuModel {
             self.config.head_dim,
             &mut scratch.query_normed,
         );
-        self.gpu.multiply(
+        let quantized = self.quantized_input(x, &mut scratch.quantized);
+        self.gpu.multiply_read_pair(
             &attention_name(layer, "k_proj.weight"),
+            &attention_name(layer, "v_proj.weight"),
             x,
+            quantized,
             &mut scratch.key_raw,
+            &mut scratch.value,
         );
         self.rms_norm(
             &scratch.key_raw,
             &attention_name(layer, "k_norm.weight"),
             self.config.head_dim,
             &mut scratch.key_normed,
-        );
-        self.gpu.multiply(
-            &attention_name(layer, "v_proj.weight"),
-            x,
-            &mut scratch.value,
         );
         self.gpu.mark(Part::AttentionProjection);
         if self.steps.attention && layer != MTP_LAYER {
@@ -1630,9 +1679,11 @@ impl GpuModel {
         }
         self.mul_sigmoid(scratch);
         self.gpu.mark(Part::AttentionAttend);
-        self.gpu.multiply(
+        let quantized = self.quantized_input(&scratch.gated, &mut scratch.quantized);
+        self.gpu.multiply_read(
             &attention_name(layer, "o_proj.weight"),
             &scratch.gated,
+            quantized,
             &mut scratch.block,
         );
         self.gpu.mark(Part::AttentionProjection);
@@ -1863,8 +1914,13 @@ impl GpuModel {
     }
 
     fn moe(&self, kept: &mut Kept, scratch: &mut MoeScratch, layer: usize, x: &DeviceBuffer<f32>) {
-        self.gpu
-            .multiply(&mlp_name(layer, "gate.weight"), x, &mut scratch.router);
+        let quantized = self.quantized_input(x, &mut scratch.quantized);
+        self.gpu.multiply_read(
+            &mlp_name(layer, "gate.weight"),
+            x,
+            quantized,
+            &mut scratch.router,
+        );
         match self.tensor(&mlp_name(layer, "experts.gate_up_proj")).dtype {
             Dtype::U8 => {
                 self.gpu.mark(Part::Router);
@@ -1963,14 +2019,13 @@ impl GpuModel {
     }
 
     fn shared_expert(&self, scratch: &mut MoeScratch, layer: usize, x: &DeviceBuffer<f32>) {
-        self.gpu.multiply(
+        let quantized = self.quantized_input(x, &mut scratch.quantized);
+        self.gpu.multiply_read_pair(
             &mlp_name(layer, "shared_expert.gate_proj.weight"),
-            x,
-            &mut scratch.shared_gate,
-        );
-        self.gpu.multiply(
             &mlp_name(layer, "shared_expert.up_proj.weight"),
             x,
+            quantized,
+            &mut scratch.shared_gate,
             &mut scratch.shared_up,
         );
         self.swiglu(
@@ -1979,14 +2034,18 @@ impl GpuModel {
             0,
             &mut scratch.shared_act,
         );
-        self.gpu.multiply(
+        let quantized = self.quantized_input(&scratch.shared_act, &mut scratch.quantized);
+        self.gpu.multiply_read(
             &mlp_name(layer, "shared_expert.down_proj.weight"),
             &scratch.shared_act,
+            quantized,
             &mut scratch.down,
         );
-        self.gpu.multiply(
+        let quantized = self.quantized_input(x, &mut scratch.quantized);
+        self.gpu.multiply_read(
             &mlp_name(layer, "shared_expert_gate.weight"),
             x,
+            quantized,
             &mut scratch.shared_gate_logit,
         );
     }
