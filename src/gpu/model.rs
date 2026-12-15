@@ -5,7 +5,8 @@ use super::timer::{Part, Timings};
 use super::{
     BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CONV_STAGES, DELTA_COMMIT, DELTA_SLICES, DELTA_STEP,
     DELTA_WINDOW, DFLASH_PREFIX, ExpertWork, F32_BYTES, Gpu, MAX_HEAD_DIM, MIB, PickHomes,
-    Placement, ROUND_WIDTH, STATE_SLICE, TokenGraph, launch_blocks,
+    Placement, PlacementOptions, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER, STATE_SLICE, TokenGraph,
+    launch_blocks,
 };
 use crate::cpu::check::top_index;
 use crate::cpu::config::{Config, LayerKind};
@@ -36,6 +37,11 @@ pub struct Steps {
     pub attention: bool,
     pub delta: bool,
     pub mix: bool,
+    pub dense: bool,
+    pub expert_tiles: bool,
+    pub swaps: bool,
+    pub cpu_experts: bool,
+    pub reserve: bool,
 }
 
 impl Steps {
@@ -45,6 +51,11 @@ impl Steps {
         attention: false,
         delta: false,
         mix: false,
+        dense: false,
+        expert_tiles: false,
+        swaps: false,
+        cpu_experts: false,
+        reserve: false,
     };
     pub const ALL: Steps = Steps {
         stage_rows: true,
@@ -52,6 +63,11 @@ impl Steps {
         attention: true,
         delta: true,
         mix: true,
+        dense: true,
+        expert_tiles: true,
+        swaps: true,
+        cpu_experts: true,
+        reserve: true,
     };
 
     pub fn from_names(text: &str) -> Result<Steps, String> {
@@ -71,6 +87,11 @@ impl Steps {
                 "attention" => steps.attention = true,
                 "delta" => steps.delta = true,
                 "mix" => steps.mix = true,
+                "dense" => steps.dense = true,
+                "expert_tiles" => steps.expert_tiles = true,
+                "swaps" => steps.swaps = true,
+                "cpu_experts" => steps.cpu_experts = true,
+                "reserve" => steps.reserve = true,
                 "none" | "all" => return Err(unknown_step(text)),
                 _ => return Err(unknown_step(name)),
             }
@@ -85,11 +106,15 @@ impl Steps {
             Err(std::env::VarError::NotUnicode(raw)) => Err(unknown_step(&raw.to_string_lossy())),
         }
     }
+
+    pub fn swaps_on(&self) -> bool {
+        self.swaps && !self.cpu_experts
+    }
 }
 
 fn unknown_step(bad: &str) -> String {
     format!(
-        "{STEPS_VARIABLE}: unknown step \"{bad}\", the steps are stage_rows, stage_overlap, attention, delta, mix, none, all"
+        "{STEPS_VARIABLE}: unknown step \"{bad}\", the steps are stage_rows, stage_overlap, attention, delta, mix, dense, expert_tiles, swaps, cpu_experts, reserve, none, all"
     )
 }
 
@@ -369,7 +394,21 @@ impl GpuModel {
             None => None,
         };
         let dflash_weights = dflash_files.as_ref().map(|files| &files.weights);
-        let gpu = match Gpu::open_with_dflash(&weights, budget, uses.as_ref(), dflash_weights) {
+        let options = PlacementOptions {
+            low_reserve: steps.reserve,
+            spare_slots: if steps.swaps_on() {
+                SPARE_SLOTS_PER_LAYER
+            } else {
+                0
+            },
+        };
+        let gpu = match Gpu::open_with_options(
+            &weights,
+            budget,
+            uses.as_ref(),
+            dflash_weights,
+            options,
+        ) {
             Ok(gpu) => gpu,
             Err(reason) => return Err(format!("{dir}: {reason}")),
         };
@@ -6338,10 +6377,53 @@ mod tests {
 
     #[test]
     fn steps_from_names_follow_the_rule() {
-        let list = "the steps are stage_rows, stage_overlap, attention, delta, mix, none, all";
+        let list = "the steps are stage_rows, stage_overlap, attention, delta, mix, dense, expert_tiles, swaps, cpu_experts, reserve, none, all";
         let cases = [
             ("none", Ok(Steps::NONE)),
             ("all", Ok(Steps::ALL)),
+            (
+                "dense",
+                Ok(Steps {
+                    dense: true,
+                    ..Steps::NONE
+                }),
+            ),
+            (
+                "expert_tiles",
+                Ok(Steps {
+                    expert_tiles: true,
+                    ..Steps::NONE
+                }),
+            ),
+            (
+                "swaps",
+                Ok(Steps {
+                    swaps: true,
+                    ..Steps::NONE
+                }),
+            ),
+            (
+                "cpu_experts",
+                Ok(Steps {
+                    cpu_experts: true,
+                    ..Steps::NONE
+                }),
+            ),
+            (
+                "reserve",
+                Ok(Steps {
+                    reserve: true,
+                    ..Steps::NONE
+                }),
+            ),
+            (
+                "swaps,cpu_experts",
+                Ok(Steps {
+                    swaps: true,
+                    cpu_experts: true,
+                    ..Steps::NONE
+                }),
+            ),
             (
                 "delta",
                 Ok(Steps {
@@ -6391,6 +6473,47 @@ mod tests {
         ];
         for (text, want) in cases {
             assert_eq!(Steps::from_names(text), want, "steps {text:?}");
+        }
+    }
+
+    #[test]
+    fn steps_swaps_stand_down_when_cpu_experts_is_on() {
+        let cases = [
+            (
+                Steps {
+                    swaps: false,
+                    cpu_experts: false,
+                    ..Steps::NONE
+                },
+                false,
+            ),
+            (
+                Steps {
+                    swaps: true,
+                    cpu_experts: false,
+                    ..Steps::NONE
+                },
+                true,
+            ),
+            (
+                Steps {
+                    swaps: true,
+                    cpu_experts: true,
+                    ..Steps::NONE
+                },
+                false,
+            ),
+            (
+                Steps {
+                    swaps: false,
+                    cpu_experts: true,
+                    ..Steps::NONE
+                },
+                false,
+            ),
+        ];
+        for (steps, want) in cases {
+            assert_eq!(steps.swaps_on(), want, "{steps:?}");
         }
     }
 
@@ -6532,7 +6655,15 @@ mod tests {
     fn steps_give_the_bits_of_no_steps() {
         let folder = four_bit_tiny_folder("local-llm-steps-model");
         let dflash = tiny_drafter_folder("local-llm-steps-dflash", Change::Nothing);
-        for text in ["stage_rows", "stage_overlap", "attention", "delta", "mix"] {
+        for text in [
+            "stage_rows",
+            "stage_overlap",
+            "attention",
+            "delta",
+            "mix",
+            "swaps",
+            "reserve",
+        ] {
             let steps = Steps::from_names(text).expect("a step of the table");
             let mut plain_none =
                 GpuModel::open_with_budget(&folder, Some(0)).expect("the 4-bit model opens");

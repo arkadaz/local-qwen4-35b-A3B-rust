@@ -3,6 +3,7 @@ pub mod check;
 pub mod config;
 pub mod deltanet;
 pub mod expert;
+pub mod expert_int8;
 pub mod hyper;
 pub mod math;
 pub mod model;

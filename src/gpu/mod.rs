@@ -1,7 +1,11 @@
+pub mod dense;
 pub mod dflash;
 pub mod expert_use;
+pub mod host_experts;
 pub mod model;
 mod selector;
+pub mod swaps;
+pub mod tiles;
 pub mod timer;
 
 use crate::cpu::model::CONTEXT_LIMIT;
@@ -51,6 +55,7 @@ const F32_BYTES: usize = 4;
 const MIB: usize = 1 << 20;
 const VRAM_RESERVE_BYTES: usize = 1 << 30;
 const DFLASH_RESERVE_BYTES: usize = 512 * MIB;
+const SPARE_SLOTS_PER_LAYER: usize = 10;
 const INJECT_MAX: f32 = 2.0;
 const L2_NORM_EPS: f32 = 1e-6;
 const SOFTPLUS_THRESHOLD: f32 = 20.0;
@@ -1981,12 +1986,19 @@ pub mod kernels {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlacementOptions {
+    pub low_reserve: bool,
+    pub spare_slots: usize,
+}
+
 pub struct Gpu {
     stream: Arc<Stream>,
     module: kernels::LoadedModule,
     matrices: HashMap<String, Matrix>,
     experts: HashMap<String, ExpertLayer>,
     placement: Placement,
+    options: PlacementOptions,
     stand_in: DeviceBuffer<u32>,
     timer: RefCell<Option<Timer>>,
 }
@@ -2266,9 +2278,14 @@ impl Gpu {
             matrices: HashMap::new(),
             experts: HashMap::new(),
             placement: Placement::default(),
+            options: PlacementOptions::default(),
             stand_in,
             timer: RefCell::new(None),
         })
+    }
+
+    pub fn options(&self) -> PlacementOptions {
+        self.options
     }
 
     pub fn open(weights: &WeightSet) -> Result<Gpu, String> {
@@ -2289,11 +2306,30 @@ impl Gpu {
         uses: Option<&ExpertUse>,
         dflash: Option<&WeightSet>,
     ) -> Result<Gpu, String> {
+        Gpu::open_with_options(
+            weights,
+            expert_vram_bytes,
+            uses,
+            dflash,
+            PlacementOptions::default(),
+        )
+    }
+
+    pub fn open_with_options(
+        weights: &WeightSet,
+        expert_vram_bytes: Option<usize>,
+        uses: Option<&ExpertUse>,
+        dflash: Option<&WeightSet>,
+        options: PlacementOptions,
+    ) -> Result<Gpu, String> {
         match Gpu::start() {
-            Ok(mut gpu) => match gpu.load_weights(weights, expert_vram_bytes, uses, dflash) {
-                Ok(()) => Ok(gpu),
-                Err(reason) => Err(reason),
-            },
+            Ok(mut gpu) => {
+                gpu.options = options;
+                match gpu.load_weights(weights, expert_vram_bytes, uses, dflash) {
+                    Ok(()) => Ok(gpu),
+                    Err(reason) => Err(reason),
+                }
+            }
             Err(reason) => Err(reason),
         }
     }
@@ -3498,15 +3534,15 @@ mod tests {
     use cuda_core::{DeviceBuffer, LaunchConfig};
     use std::path::PathBuf;
 
-    const EXPERTS: usize = 2;
-    const ALL_EXPERTS: usize = 16;
-    const INNER: usize = 32;
-    const HIDDEN: usize = 64;
+    pub(super) const EXPERTS: usize = 2;
+    pub(super) const ALL_EXPERTS: usize = 16;
+    pub(super) const INNER: usize = 32;
+    pub(super) const HIDDEN: usize = 64;
     const GROUP_BYTES: usize = EXPERTS * INNER * HIDDEN * 27 / 16;
-    const RECORD_BYTES: usize = GROUP_BYTES / EXPERTS;
-    const CHOSEN_NUMBERS: [usize; CHOSEN_EXPERTS] = [15, 3, 7, 0, 9, 12, 1, 5];
-    const REAL_INNER: usize = 512;
-    const REAL_HIDDEN: usize = 2048;
+    pub(super) const RECORD_BYTES: usize = GROUP_BYTES / EXPERTS;
+    pub(super) const CHOSEN_NUMBERS: [usize; CHOSEN_EXPERTS] = [15, 3, 7, 0, 9, 12, 1, 5];
+    pub(super) const REAL_INNER: usize = 512;
+    pub(super) const REAL_HIDDEN: usize = 2048;
     const SECOND_ROUND_INNER: usize = 576;
     const REAL_ORDERS: [[usize; CHOSEN_EXPERTS]; 3] = [
         [7, 6, 5, 4, 3, 2, 1, 0],
@@ -3514,11 +3550,11 @@ mod tests {
         [4, 0, 6, 2, 5, 1, 7, 3],
     ];
 
-    fn fraction(index: usize) -> f32 {
+    pub(super) fn fraction(index: usize) -> f32 {
         ((index * 7919 % 2001) as f32 - 1000.0) / 1000.0
     }
 
-    fn layer_group(layer: usize) -> String {
+    pub(super) fn layer_group(layer: usize) -> String {
         format!("model.language_model.layers.{layer}.mlp.experts")
     }
 
@@ -3539,7 +3575,12 @@ mod tests {
         (weights, dir)
     }
 
-    fn expert_values(tensor: usize, experts: usize, rows: usize, cols: usize) -> Vec<f32> {
+    pub(super) fn expert_values(
+        tensor: usize,
+        experts: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Vec<f32> {
         let per_expert = rows * cols;
         let scale = (tensor * 2 + 1) as f32 * 0.05;
         (0..experts * per_expert)
@@ -3573,14 +3614,18 @@ mod tests {
         quantized
     }
 
-    fn group_tensors(group: &str, inner: usize, hidden: usize) -> [(String, usize, usize); 2] {
+    pub(super) fn group_tensors(
+        group: &str,
+        inner: usize,
+        hidden: usize,
+    ) -> [(String, usize, usize); 2] {
         [
             (format!("{group}.gate_up_proj"), 2 * inner, hidden),
             (format!("{group}.down_proj"), hidden, inner),
         ]
     }
 
-    fn expert_folder(
+    pub(super) fn expert_folder(
         dir_name: &str,
         experts: usize,
         tensors: &[(String, usize, usize)],
@@ -3612,7 +3657,7 @@ mod tests {
         write_folder(dir_name, "{}", &named, data)
     }
 
-    fn matrix_times(matrix: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
+    pub(super) fn matrix_times(matrix: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
         matrix
             .chunks(cols)
             .map(|row| {
@@ -3624,7 +3669,7 @@ mod tests {
             .collect()
     }
 
-    fn wanted_experts(
+    pub(super) fn wanted_experts(
         gate_up: &[f32],
         down: &[f32],
         number: usize,
@@ -3642,7 +3687,7 @@ mod tests {
         (act, out)
     }
 
-    fn run_experts(
+    pub(super) fn run_experts(
         gpu: &Gpu,
         work: &mut ExpertWork,
         group: &str,
@@ -3689,7 +3734,7 @@ mod tests {
         write_folder(dir_name, "{}", &named, data)
     }
 
-    fn placed(layer: usize, in_vram: usize, in_pinned: usize) -> LayerPlacement {
+    pub(super) fn placed(layer: usize, in_vram: usize, in_pinned: usize) -> LayerPlacement {
         LayerPlacement {
             group: layer_group(layer),
             in_vram,
