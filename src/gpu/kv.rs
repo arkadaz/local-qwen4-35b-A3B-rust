@@ -1,6 +1,6 @@
 use crate::cpu::model::CONTEXT_LIMIT;
 use crate::formats::{from_f16, to_f16};
-use cuda_core::{CudaContext, DeviceBuffer, PinnedHostBuffer, Stream};
+use cuda_core::{CudaContext, DeviceBuffer, IntoResult, PinnedHostBuffer, Stream};
 use std::sync::Arc;
 
 pub const KV_PAGE_TOKENS: usize = 256;
@@ -10,10 +10,11 @@ pub const KV_PAGES: usize = CONTEXT_LIMIT / KV_PAGE_TOKENS;
 pub const DFLASH_WINDOW: usize = 2048;
 pub const DFLASH_RING_SLOTS: usize = 4096;
 
-/// Keep up to 128 pages (32,768 tokens = 640 MiB BF16 across 10 layers) in VRAM so
-/// interactive context decode stays fast while spilling larger contexts up to 1M tokens
-/// lazily into page-locked host RAM accessed over PCIe UVA.
-const VRAM_KV_PAGES_PER_LAYER: usize = 128;
+/// Keep KV pages in VRAM while there is free VRAM left, so long contexts do not
+/// spill into pinned host RAM and pay PCIe bandwidth on every attention read.
+/// Pages past the VRAM budget or the 1M context cap fall back to host memory.
+const VRAM_KV_PAGES_PER_LAYER: usize = 512;
+const VRAM_KV_MIN_FREE_BYTES: usize = 128 << 20;
 
 pub enum KvSlab {
     Vram(DeviceBuffer<u16>),
@@ -257,7 +258,10 @@ impl PagedAttentionLayer {
 
     fn allocate_page(&self, stream: &Stream, page_idx: usize) -> PagePair {
         let elems = KV_PAGE_TOKENS * self.width;
-        if page_idx < VRAM_KV_PAGES_PER_LAYER {
+        let page_bytes = 2 * elems * std::mem::size_of::<u16>();
+        if page_idx < VRAM_KV_PAGES_PER_LAYER
+            && free_vram_bytes().is_some_and(|free| free > page_bytes + VRAM_KV_MIN_FREE_BYTES)
+        {
             let vram_pair = (
                 DeviceBuffer::<u16>::zeroed(stream, elems),
                 DeviceBuffer::<u16>::zeroed(stream, elems),
@@ -307,6 +311,14 @@ impl PagedAttentionLayer {
             .expect("update value KV page pointer");
         }
     }
+}
+
+fn free_vram_bytes() -> Option<usize> {
+    let mut free: usize = 0;
+    let mut total: usize = 0;
+    let status = unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) };
+    status.result().ok()?;
+    Some(free)
 }
 
 fn write_slab_range(stream: &Stream, slab: &mut KvSlab, offset: usize, encoded: &[u16]) {
