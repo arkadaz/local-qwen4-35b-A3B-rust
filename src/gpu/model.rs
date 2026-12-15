@@ -3285,6 +3285,11 @@ impl GpuModel {
             };
             chunk.micro.push(self.new_chunk_micro(cols));
         }
+        let profile = std::env::var_os("LOCAL_LLM_PROFILE_CHUNK").is_some();
+        let mut dense_ms = 0.0f64;
+        let mut experts_ms = 0.0f64;
+        let mut post_ms = 0.0f64;
+        let chunk_started = std::time::Instant::now();
         let mut pos_cursor = state.kept.position;
         let mut tok_off = 0usize;
         for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
@@ -3319,6 +3324,7 @@ impl GpuModel {
         }
         for layer in 0..self.config.layer_kinds.len() {
             let mut tok_off = 0usize;
+            let dense_started = std::time::Instant::now();
             for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
                 let w_m = sub.len();
                 let r = if w_m == ROUND_WIDTH {
@@ -3402,6 +3408,11 @@ impl GpuModel {
                 self.copy_back(&r.moe.shared_gate_logit, &mut gate_view);
                 tok_off += w_m;
             }
+            if profile {
+                self.gpu.stream.synchronize().expect("profile sync");
+                dense_ms += dense_started.elapsed().as_secs_f64() * 1000.0;
+            }
+            let experts_started = std::time::Instant::now();
             let group = mlp_name(layer, "experts");
             let router_view = self.gpu.view_of(&chunk.router, 0, tokens.len() * experts);
             let mlp_in_view = self
@@ -3427,6 +3438,11 @@ impl GpuModel {
                 &gate_view,
                 &mut moe_out_view,
             );
+            if profile {
+                self.gpu.stream.synchronize().expect("profile sync");
+                experts_ms += experts_started.elapsed().as_secs_f64() * 1000.0;
+            }
+            let post_started = std::time::Instant::now();
             let next_read = self.next_read_norm(layer, None);
             let mut tok_off = 0usize;
             for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
@@ -3461,6 +3477,10 @@ impl GpuModel {
                 }
                 self.copy_back(&r.spare, &mut s_view);
                 tok_off += w_m;
+            }
+            if profile {
+                self.gpu.stream.synchronize().expect("profile sync");
+                post_ms += post_started.elapsed().as_secs_f64() * 1000.0;
             }
         }
         let last_view = self.gpu.view_of(
@@ -3498,6 +3518,18 @@ impl GpuModel {
             .stream
             .synchronize()
             .expect("wait for chunk prefill");
+        if profile {
+            let total_ms = chunk_started.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "chunk profile: tokens={} total={:.1}ms dense={:.1}ms experts={:.1}ms post={:.1}ms other={:.1}ms",
+                tokens.len(),
+                total_ms,
+                dense_ms,
+                experts_ms,
+                post_ms,
+                total_ms - dense_ms - experts_ms - post_ms
+            );
+        }
         state.kept.position += tokens.len();
         state.kept.fed_tokens.extend_from_slice(tokens);
         state.rounds.insert(ROUND_WIDTH, round_full);

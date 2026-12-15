@@ -84,7 +84,7 @@ pub const DELTA_STEP: u32 = 1;
 pub const DELTA_COMMIT: u32 = 2;
 pub const CHOSEN_EXPERTS: usize = 8;
 pub const ROUND_WIDTH: usize = 8;
-pub const PREFILL_CHUNK: usize = 1024;
+pub const PREFILL_CHUNK: usize = 1536;
 pub const CHUNK_BATCH: usize = 16;
 pub const CHUNK_SLOTS: usize = PREFILL_CHUNK * CHOSEN_EXPERTS;
 const MAX_CHUNK_EXPERTS: usize = 512;
@@ -2684,8 +2684,6 @@ pub mod kernels {
         mut token_slots: DisjointSlice<u32>,
         mut token_weights: DisjointSlice<f32>,
     ) {
-        static mut PICKS: SharedArray<u8, CHUNK_SLOTS> = SharedArray::UNINIT;
-        static mut WEIGHTS: SharedArray<f32, CHUNK_SLOTS> = SharedArray::UNINIT;
         let experts = gate_up_scales.len();
         let columns = columns as usize;
         let tid = thread::threadIdx_x() as usize;
@@ -2717,21 +2715,21 @@ pub mod kernels {
             }
             let largest = chosen_logits[0];
             let mut sum: f32 = 0.0;
+            let mut weights = [0.0f32; CHOSEN_EXPERTS];
             for rank in 0..CHOSEN_EXPERTS {
                 let w = (chosen_logits[rank] - largest).exp();
+                weights[rank] = w;
                 sum += w;
-                let idx = col * CHOSEN_EXPERTS + rank;
-                unsafe {
-                    (&raw mut PICKS[idx]).write(chosen[rank] as u8);
-                    (&raw mut WEIGHTS[idx]).write(w);
-                }
             }
             let inv_sum = 1.0 / sum;
             for rank in 0..CHOSEN_EXPERTS {
                 let idx = col * CHOSEN_EXPERTS + rank;
                 unsafe {
-                    let w = (&raw const WEIGHTS[idx]).read();
-                    (&raw mut WEIGHTS[idx]).write(w * inv_sum);
+                    token_slots.as_mut_ptr().add(idx).write(chosen[rank] as u32);
+                    token_weights
+                        .as_mut_ptr()
+                        .add(idx)
+                        .write(weights[rank] * inv_sum);
                 }
             }
             col += BLOCK_THREADS;
@@ -2743,7 +2741,7 @@ pub mod kernels {
             let mut written = [0u16; MAX_CHUNK_EXPERTS];
             let total_picks = columns * CHOSEN_EXPERTS;
             for i in 0..total_picks {
-                let e = unsafe { (&raw const PICKS[i]).read() } as usize;
+                let e = unsafe { token_slots.as_mut_ptr().add(i).read() } as usize;
                 counts[e] += 1;
             }
             let mut slot_cursor = 0usize;
@@ -2774,14 +2772,12 @@ pub mod kernels {
             for t in 0..columns {
                 for r in 0..CHOSEN_EXPERTS {
                     let idx = t * CHOSEN_EXPERTS + r;
-                    let e = unsafe { (&raw const PICKS[idx]).read() } as usize;
-                    let w = unsafe { (&raw const WEIGHTS[idx]).read() };
+                    let e = unsafe { token_slots.as_mut_ptr().add(idx).read() } as usize;
                     let pick_slot = bases[e] as usize + written[e] as usize;
                     written[e] += 1;
                     unsafe {
                         slot_tokens.as_mut_ptr().add(pick_slot).write(t as u32);
                         token_slots.as_mut_ptr().add(idx).write(pick_slot as u32);
-                        token_weights.as_mut_ptr().add(idx).write(w);
                     }
                 }
             }
