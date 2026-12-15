@@ -452,7 +452,17 @@ pub fn answer_with(
         max_tokens,
     };
     let mut rng_state = options.seed.unwrap_or_else(|| {
-        (ids.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517cc1b727220a95
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let seed =
+            (ids.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ nanos ^ 0x517c_c1b7_2722_0a95;
+        if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        }
     });
     let mut drafted = 0;
     let mut accepted = 0;
@@ -598,9 +608,11 @@ fn select_token(scores: &[f32], options: &SampleOptions, rng_state: &mut u64) ->
     for &s in scores {
         max_s = max_s.max(s);
     }
+    let cutoff = max_s - 20.0 * options.temperature;
     let mut probs: Vec<(usize, f32)> = scores
         .iter()
         .enumerate()
+        .filter(|&(_, &s)| s >= cutoff)
         .map(|(i, &s)| (i, ((s - max_s) * inv_t).exp()))
         .collect();
     let total: f32 = probs.iter().map(|(_, p)| *p).sum();

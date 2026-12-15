@@ -175,14 +175,14 @@ fn parsed_of(request: ChatRequest) -> Result<Parsed, String> {
             return Err(format!("temperature must be >= 0, got {t}"));
         }
         Some(t) => t as f32,
-        None => 0.0,
+        None => 1.0,
     };
     let top_p = match request.top_p {
         Some(p) if !p.is_finite() || p <= 0.0 || p > 1.0 => {
             return Err(format!("top_p must be in (0, 1], got {p}"));
         }
         Some(p) => p as f32,
-        None => 1.0,
+        None => 0.95,
     };
     let stop = match request.stop {
         Some(StopParam::One(s)) => vec![s],
