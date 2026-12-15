@@ -2,6 +2,7 @@ use super::dense::Quantized;
 use super::dflash::{Dflash, DflashConfig, DflashFiles, PREDECESSOR, SUCCESSOR};
 use super::expert_use::{ExpertUse, read_use};
 use super::selector;
+use super::tiles::tiles_fit;
 use super::timer::{Part, Timings};
 use super::{
     BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CONV_STAGES, DELTA_COMMIT, DELTA_SLICES, DELTA_STEP,
@@ -1989,7 +1990,14 @@ impl GpuModel {
         self.shared_expert(scratch, layer, x);
         self.gpu.mark(Part::SharedExpert);
         self.gpu.choose_experts(&group, &scratch.router, experts);
-        self.gpu.multiply_experts(&group, x, experts);
+        if self.steps.expert_tiles
+            && layer != MTP_LAYER
+            && tiles_fit(self.config.moe_intermediate_size, self.config.hidden_size)
+        {
+            self.gpu.multiply_expert_tiles(&group, x, experts);
+        } else {
+            self.gpu.multiply_experts(&group, x, experts);
+        }
         self.gpu.combine_experts(
             experts,
             &scratch.down,

@@ -4,11 +4,15 @@ use super::{
 };
 use cuda_core::DeviceBuffer;
 
+pub fn tiles_fit(inner: usize, hidden: usize) -> bool {
+    inner.is_multiple_of(TILE_VALUES) && hidden.is_multiple_of(TILE_VALUES)
+}
+
 impl Gpu {
     pub fn multiply_expert_tiles(&self, group: &str, x: &DeviceBuffer<f32>, work: &mut ExpertWork) {
         let inner = work.act.len() / MOST_DISTINCT;
         let hidden = work.out.len() / MOST_DISTINCT;
-        if !inner.is_multiple_of(TILE_VALUES) || !hidden.is_multiple_of(TILE_VALUES) {
+        if !tiles_fit(inner, hidden) {
             panic!(
                 "the expert tiles need inner and hidden to be multiples of {TILE_VALUES}, got {inner} and {hidden}"
             );
@@ -69,6 +73,7 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
+    use super::tiles_fit;
     use crate::cpu::math::silu;
     use crate::formats::{from_fp4, from_fp8};
     use crate::gpu::expert_use::ExpertUse;
@@ -194,6 +199,23 @@ mod tests {
             }
         }
         write_folder(dir_name, "{}", &named, data)
+    }
+
+    #[test]
+    fn tiles_fit_wants_inner_and_hidden_in_whole_groups_of_64() {
+        let cases = [
+            (512, 2048, true),
+            (64, 128, true),
+            (32, 2048, false),
+            (512, 2080, false),
+        ];
+        for (inner, hidden, fits) in cases {
+            assert_eq!(
+                tiles_fit(inner, hidden),
+                fits,
+                "inner {inner}, hidden {hidden}"
+            );
+        }
     }
 
     #[test]
