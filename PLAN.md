@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B in Rust: a learning plan
 
+> **Historical learning plan (2026-12-10).** For the single current reference — what the project is, how to run it, tuning, benchmarks, and docs — see [README.md](README.md). Latest work: [docs/human/v28.md](docs/human/v28.md).
+
 Written 2026-12-10.
 
 **Goal:** run [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on this PC with our own Rust code, using NVFP4 weights, and reach it from Windows apps at `http://localhost:8000/v1`.
