@@ -5,8 +5,14 @@ use crate::gpu::expert_use::ExpertUse;
 use crate::gpu::kv::DFLASH_WINDOW;
 use crate::gpu::model::{GpuModel, GpuState, PrefixCheckpoint};
 use crate::gpu::{PREFILL_CHUNK, PickHomes, ROUND_WIDTH};
+use std::collections::VecDeque;
 use std::path::Path;
 use tokenizers::Tokenizer;
+
+const CHECKPOINT_STRIDE: usize = 2048;
+const MAX_PREFIX_CHECKPOINTS: usize = 24;
+const MAX_KV_CHECKPOINT_TOKENS: usize = 65_536;
+const MIN_STATIC_PREFIX_TOKENS: usize = 256;
 
 pub const OURS_DIR: &str = "/home/user/models/qwen4-ours";
 pub const DFLASH_DIR: &str = "/home/user/models/qwen4-dflash2";
@@ -94,7 +100,8 @@ pub struct GpuEngine<'a> {
     state: GpuState,
     drafts: usize,
     static_ckpt: Option<PrefixCheckpoint>,
-    last_prompt_ckpt: Option<PrefixCheckpoint>,
+    session_kv_ckpt: Option<PrefixCheckpoint>,
+    ring_ckpts: VecDeque<PrefixCheckpoint>,
 }
 
 impl<'a> GpuEngine<'a> {
@@ -108,7 +115,8 @@ impl<'a> GpuEngine<'a> {
             state: model.new_state(),
             drafts,
             static_ckpt: None,
-            last_prompt_ckpt: None,
+            session_kv_ckpt: None,
+            ring_ckpts: VecDeque::new(),
         }
     }
 
@@ -124,6 +132,16 @@ impl<'a> GpuEngine<'a> {
         self.model.attention_read_bytes(&self.state)
     }
 
+    fn push_ring_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
+        if let Some(pos) = self.ring_ckpts.iter().position(|c| c.tokens == ckpt.tokens) {
+            self.ring_ckpts.remove(pos);
+        } else if self.ring_ckpts.len() >= MAX_PREFIX_CHECKPOINTS {
+            self.ring_ckpts.pop_front();
+        }
+        self.ring_ckpts.push_back(ckpt);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn feed_range_chunked(
         &mut self,
         ids: &[u32],
@@ -131,15 +149,28 @@ impl<'a> GpuEngine<'a> {
         end: usize,
         total: usize,
         need_final_logits: bool,
+        save_strided: bool,
         on: &mut dyn FnMut(Progress) -> bool,
     ) -> bool {
         if start >= end {
             return true;
         }
         let dflash_start = total.saturating_sub(DFLASH_WINDOW);
+        let pre_assistant = if end == total && total > start + 8 {
+            Some(total - 4)
+        } else {
+            None
+        };
+        let mut last_ckpt = start;
         let mut cursor = start;
         while cursor < end {
-            let chunk_end = (cursor + PREFILL_CHUNK).min(end);
+            let mut chunk_end = (cursor + PREFILL_CHUNK).min(end);
+            if let Some(pa) = pre_assistant
+                && cursor < pa
+                && chunk_end > pa
+            {
+                chunk_end = pa;
+            }
             let is_last = chunk_end == total && need_final_logits;
             let run_dflash = chunk_end > dflash_start;
             self.model.feed_chunk(
@@ -154,6 +185,13 @@ impl<'a> GpuEngine<'a> {
                 total,
             }) {
                 return false;
+            }
+            if save_strided && cursor < end {
+                let at_pre_assistant = pre_assistant == Some(cursor);
+                if at_pre_assistant || cursor >= last_ckpt + CHECKPOINT_STRIDE {
+                    self.push_ring_checkpoint(self.model.checkpoint(&self.state, false));
+                    last_ckpt = cursor;
+                }
             }
         }
         true
@@ -219,28 +257,15 @@ impl Engine for GpuEngine<'_> {
         let cached = if live_lcp == live.len() && live_lcp > 0 {
             live_lcp
         } else {
-            let best = pick_best_checkpoint(
-                self.static_ckpt.as_ref(),
-                self.last_prompt_ckpt.as_ref(),
-                ids,
-                live_lcp,
-            );
-            match best {
+            let candidates = [self.static_ckpt.as_ref(), self.session_kv_ckpt.as_ref()]
+                .into_iter()
+                .flatten()
+                .chain(self.ring_ckpts.iter());
+            match pick_best_checkpoint(candidates, ids, live_lcp) {
                 Some((ckpt, need_kv)) => {
                     let tokens_len = ckpt.tokens.len();
-                    let is_static = match self.static_ckpt.as_ref() {
-                        Some(s) => std::ptr::eq(s, ckpt),
-                        None => false,
-                    };
-                    if is_static {
-                        let c = self.static_ckpt.take().expect("static ckpt");
-                        self.model.restore_checkpoint(&mut self.state, &c, need_kv);
-                        self.static_ckpt = Some(c);
-                    } else {
-                        let c = self.last_prompt_ckpt.take().expect("last prompt ckpt");
-                        self.model.restore_checkpoint(&mut self.state, &c, need_kv);
-                        self.last_prompt_ckpt = Some(c);
-                    }
+                    self.model
+                        .restore_checkpoint(&mut self.state, ckpt, need_kv);
                     tokens_len
                 }
                 None => {
@@ -257,29 +282,35 @@ impl Engine for GpuEngine<'_> {
         }
         let total = ids.len();
         match static_prefix_len {
-            Some(sp) if sp > cached && sp < total && sp <= 65_536 => {
-                if !self.feed_range_chunked(ids, cached, sp, total, false, on) {
+            Some(sp) if sp > cached && sp < total && sp <= MAX_KV_CHECKPOINT_TOKENS => {
+                if !self.feed_range_chunked(ids, cached, sp, total, false, false, on) {
                     return None;
                 }
                 let save_kv = match self.static_ckpt.as_ref() {
-                    None => sp >= 256,
-                    Some(c) => c.tokens != ids[..sp] && sp >= 256,
+                    None => sp >= MIN_STATIC_PREFIX_TOKENS,
+                    Some(c) => c.tokens != ids[..sp] && sp >= MIN_STATIC_PREFIX_TOKENS,
                 };
                 if save_kv {
                     self.static_ckpt = Some(self.model.checkpoint(&self.state, true));
                 }
-                if !self.feed_range_chunked(ids, sp, total, total, true, on) {
+                if !self.feed_range_chunked(ids, sp, total, total, true, true, on) {
                     return None;
                 }
             }
             _ => {
-                if !self.feed_range_chunked(ids, cached, total, total, true, on) {
+                if !self.feed_range_chunked(ids, cached, total, total, true, true, on) {
                     return None;
                 }
             }
         }
         if total > 64 {
-            self.last_prompt_ckpt = Some(self.model.checkpoint(&self.state, false));
+            self.push_ring_checkpoint(self.model.checkpoint(&self.state, false));
+        }
+        if (MIN_STATIC_PREFIX_TOKENS..=MAX_KV_CHECKPOINT_TOKENS).contains(&total) {
+            let matches_static = self.static_ckpt.as_ref().is_some_and(|s| s.tokens == ids);
+            if !matches_static {
+                self.session_kv_ckpt = Some(self.model.checkpoint(&self.state, true));
+            }
         }
         Some(cached)
     }
@@ -290,13 +321,12 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 }
 
 fn pick_best_checkpoint<'a>(
-    a: Option<&'a PrefixCheckpoint>,
-    b: Option<&'a PrefixCheckpoint>,
+    candidates: impl IntoIterator<Item = &'a PrefixCheckpoint>,
     ids: &[u32],
     live_lcp: usize,
 ) -> Option<(&'a PrefixCheckpoint, bool)> {
     let mut best: Option<(&'a PrefixCheckpoint, bool)> = None;
-    for candidate in [a, b].into_iter().flatten() {
+    for candidate in candidates {
         let len = candidate.tokens.len();
         if len == 0 || len >= ids.len() || !ids.starts_with(&candidate.tokens) {
             continue;
@@ -306,7 +336,9 @@ fn pick_best_checkpoint<'a>(
             continue;
         }
         let better = match best {
-            Some((prev, _)) => len > prev.tokens.len(),
+            Some((prev, prev_need_kv)) => {
+                len > prev.tokens.len() || (len == prev.tokens.len() && !need_kv && prev_need_kv)
+            }
             None => true,
         };
         if better {
@@ -1861,5 +1893,29 @@ mod tests {
         );
         assert!(rows[1][1].is_infinite() && rows[1][1].is_sign_negative());
         assert_eq!(super::select_token(&rows[1], &options, &mut rng), 0);
+    }
+
+    #[test]
+    fn pick_best_checkpoint_handles_mid_session_rewrite_and_side_requests() {
+        let base: Vec<u32> = (1..=40).collect();
+        let static_ckpt = super::PrefixCheckpoint::dummy_for_test(base[..10].to_vec(), true);
+        let ring_20 = super::PrefixCheckpoint::dummy_for_test(base[..20].to_vec(), false);
+        let ring_30 = super::PrefixCheckpoint::dummy_for_test(base[..30].to_vec(), false);
+        let session_36 = super::PrefixCheckpoint::dummy_for_test(base[..36].to_vec(), true);
+
+        // Simulate SoL-Pi packing token 34..36 while live KV still matches 0..33.
+        let mut rewritten = base[..38].to_vec();
+        rewritten[33] = 999;
+        let candidates = [&static_ckpt, &session_36, &ring_20, &ring_30];
+        let (picked, need_kv) = super::pick_best_checkpoint(candidates, &rewritten, 33)
+            .expect("must pick ring_30 instead of dropping to static_10");
+        assert_eq!(picked.tokens.len(), 30);
+        assert!(!need_kv);
+
+        // Simulate another request wiping live state (live_lcp = 0) before returning to session.
+        let (picked_full, need_kv_full) =
+            super::pick_best_checkpoint(candidates, &base, 0).expect("must restore session KV");
+        assert_eq!(picked_full.tokens.len(), 36);
+        assert!(need_kv_full);
     }
 }

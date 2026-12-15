@@ -181,6 +181,18 @@ impl PrefixCheckpoint {
         self.kv_snapshot.is_some()
     }
 
+    #[cfg(test)]
+    pub fn dummy_for_test(tokens: Vec<u32>, with_kv: bool) -> Self {
+        Self {
+            tokens,
+            delta_mem: Vec::new(),
+            delta_hist: Vec::new(),
+            ple: Vec::new(),
+            dflash_kv: Vec::new(),
+            kv_snapshot: with_kv.then(Vec::new),
+        }
+    }
+
     pub fn save_to_path(&self, path: &std::path::Path, tag: &str) -> Result<(), String> {
         use std::io::Write;
         if let Some(parent) = path.parent() {
