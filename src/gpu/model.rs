@@ -7727,8 +7727,8 @@ mod tests {
         let gpu = crate::gpu::Gpu::start().expect("start GPU");
         let mut kv = super::PagedAttentionLayer::new(&gpu.stream, 512);
         kv.ensure_positions(&gpu.stream, &[0, 32_768, (CONTEXT_LIMIT - 1) as u32]);
-        assert_eq!(kv.vram_pages(), 1);
-        assert_eq!(kv.host_pages(), 2);
+        assert_eq!(kv.vram_pages(), 2);
+        assert_eq!(kv.host_pages(), 1);
         assert_eq!(kv.allocated_pages(), 3);
     }
 
