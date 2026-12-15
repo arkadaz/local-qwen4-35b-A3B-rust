@@ -261,10 +261,10 @@ impl Engine for GpuEngine<'_> {
                 if !self.feed_range_chunked(ids, cached, sp, total, false, on) {
                     return None;
                 }
-                let save_kv = self
-                    .static_ckpt
-                    .as_ref()
-                    .is_none_or(|c| c.tokens != ids[..sp]);
+                let save_kv = match self.static_ckpt.as_ref() {
+                    None => sp >= 256,
+                    Some(c) => c.tokens != ids[..sp] && sp >= 256,
+                };
                 if save_kv {
                     self.static_ckpt = Some(self.model.checkpoint(&self.state, true));
                 }
