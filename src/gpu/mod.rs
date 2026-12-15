@@ -9,7 +9,6 @@ pub mod tiles;
 pub mod timer;
 
 use crate::cpu::expert_int8::CHUNK_VALUES;
-use crate::cpu::model::CONTEXT_LIMIT;
 use crate::cpu::ngram::GATE_FLOOR;
 use crate::formats::{
     Int8Rows, bf16_bytes_to_f32, from_bf16, from_fp4, from_fp8, quantize_int8_rows,
@@ -57,7 +56,7 @@ const F32_BYTES: usize = 4;
 const MIB: usize = 1 << 20;
 const VRAM_RESERVE_BYTES: usize = 1 << 30;
 const VRAM_RESERVE_LOW_BYTES: usize = 600 << 20;
-const DFLASH_RESERVE_BYTES: usize = 512 * MIB;
+const DFLASH_RESERVE_BYTES: usize = 1536 * MIB;
 const SPARE_SLOTS_PER_LAYER: usize = 10;
 const INJECT_MAX: f32 = 2.0;
 const L2_NORM_EPS: f32 = 1e-6;
@@ -71,6 +70,7 @@ const BLOCK_ROW_LIMIT: usize = 512;
 const INT8_WIDE_ROWS: usize = 2;
 const ROWS_PER_CONVERT_JOB: usize = 256;
 const MAX_HEAD_DIM: usize = 256;
+const SCORE_TILE: usize = 2048;
 pub const DELTA_SLICES: usize = 4;
 const STATE_SLICE: usize = 4096;
 pub const DELTA_WINDOW: u32 = 0;
@@ -2493,6 +2493,93 @@ pub mod kernels {
         unsafe { *cache.as_mut_ptr().add(at) = src[i] };
     }
 
+    #[device]
+    fn fill_score_tile(
+        query_head: *const f32,
+        scores: *mut f32,
+        keys: &[f32],
+        layout: [usize; 4],
+        tile: [usize; 2],
+        scale: f32,
+    ) {
+        let [head_dim, kv_width, kv_first, within] = layout;
+        let [tile_start, tile_len] = tile;
+        let mut local = within;
+        while local < tile_len {
+            let key_first = (tile_start + local) * kv_width + kv_first;
+            let mut dot: f32 = 0.0;
+            for d in 0..head_dim {
+                dot += unsafe { *query_head.add(d) } * keys[key_first + d];
+            }
+            unsafe { *scores.add(local) = dot * scale };
+            local += head_dim;
+        }
+        thread::sync_threads();
+    }
+
+    #[device]
+    fn attend_over_cache(
+        query_head: *const f32,
+        scores: *mut f32,
+        keys: &[f32],
+        values: &[f32],
+        layout: [usize; 4],
+        positions: usize,
+    ) -> f32 {
+        let [head_dim, kv_width, kv_first, within] = layout;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut largest = f32::NEG_INFINITY;
+        let mut tile_start = 0;
+        while tile_start < positions {
+            let remaining = positions - tile_start;
+            let tile_len = if remaining < SCORE_TILE {
+                remaining
+            } else {
+                SCORE_TILE
+            };
+            fill_score_tile(
+                query_head,
+                scores,
+                keys,
+                layout,
+                [tile_start, tile_len],
+                scale,
+            );
+            for local in 0..tile_len {
+                largest = largest.max(unsafe { *scores.add(local) });
+            }
+            thread::sync_threads();
+            tile_start += SCORE_TILE;
+        }
+        let mut total: f32 = 0.0;
+        let mut acc: f32 = 0.0;
+        let mut tile_start = 0;
+        while tile_start < positions {
+            let remaining = positions - tile_start;
+            let tile_len = if remaining < SCORE_TILE {
+                remaining
+            } else {
+                SCORE_TILE
+            };
+            fill_score_tile(
+                query_head,
+                scores,
+                keys,
+                layout,
+                [tile_start, tile_len],
+                scale,
+            );
+            for local in 0..tile_len {
+                let weight = (unsafe { *scores.add(local) } - largest).exp();
+                total += weight;
+                acc += weight * values[(tile_start + local) * kv_width + kv_first + within];
+            }
+            thread::sync_threads();
+            tile_start += SCORE_TILE;
+        }
+        acc / total
+    }
+
     #[kernel]
     pub fn attend(
         query: &[f32],
@@ -2504,7 +2591,7 @@ pub mod kernels {
         mut out: DisjointSlice<f32>,
     ) {
         static mut QUERY_HEAD: SharedArray<f32, MAX_HEAD_DIM> = SharedArray::UNINIT;
-        static mut SCORES: SharedArray<f32, CONTEXT_LIMIT> = SharedArray::UNINIT;
+        static mut SCORES: SharedArray<f32, SCORE_TILE> = SharedArray::UNINIT;
         let head = thread::blockIdx_x() as usize;
         let within = thread::threadIdx_x() as usize;
         let head_dim = head_dim as usize;
@@ -2512,32 +2599,17 @@ pub mod kernels {
         let heads_per_kv = query.len() / kv_width;
         let kv_first = head / heads_per_kv * head_dim;
         let positions = position[0] as usize + 1;
-        let scale = 1.0 / (head_dim as f32).sqrt();
         unsafe { (&raw mut QUERY_HEAD[within]).write(query[head * head_dim + within]) };
         thread::sync_threads();
-        let mut scored_position = within;
-        while scored_position < positions {
-            let key_first = scored_position * kv_width + kv_first;
-            let mut dot: f32 = 0.0;
-            for d in 0..head_dim {
-                dot += unsafe { (&raw const QUERY_HEAD[d]).read() } * keys[key_first + d];
-            }
-            unsafe { (&raw mut SCORES[scored_position]).write(dot * scale) };
-            scored_position += head_dim;
-        }
-        thread::sync_threads();
-        let mut largest = f32::NEG_INFINITY;
-        for position in 0..positions {
-            largest = largest.max(unsafe { (&raw const SCORES[position]).read() });
-        }
-        let mut total: f32 = 0.0;
-        let mut acc: f32 = 0.0;
-        for position in 0..positions {
-            let weight = (unsafe { (&raw const SCORES[position]).read() } - largest).exp();
-            total += weight;
-            acc += weight * values[position * kv_width + kv_first + within];
-        }
-        unsafe { *out.as_mut_ptr().add(head * head_dim + within) = acc / total };
+        let value = attend_over_cache(
+            unsafe { &raw const QUERY_HEAD[0] },
+            unsafe { &raw mut SCORES[0] },
+            keys,
+            values,
+            [head_dim, kv_width, kv_first, within],
+            positions,
+        );
+        unsafe { *out.as_mut_ptr().add(head * head_dim + within) = value };
     }
 
     #[kernel]
@@ -2551,7 +2623,7 @@ pub mod kernels {
         mut out: DisjointSlice<f32>,
     ) {
         static mut QUERY_HEAD: SharedArray<f32, MAX_HEAD_DIM> = SharedArray::UNINIT;
-        static mut SCORES: SharedArray<f32, CONTEXT_LIMIT> = SharedArray::UNINIT;
+        static mut SCORES: SharedArray<f32, SCORE_TILE> = SharedArray::UNINIT;
         let block = thread::blockIdx_x() as usize;
         let within = thread::threadIdx_x() as usize;
         let head_dim = head_dim as usize;
@@ -2567,38 +2639,23 @@ pub mod kernels {
         let heads_per_kv = width / kv_width;
         let kv_first = head / heads_per_kv * head_dim;
         let count = positions[column] as usize + 1;
-        let scale = 1.0 / (head_dim as f32).sqrt();
         unsafe {
             (&raw mut QUERY_HEAD[within]).write(query[column * width + head * head_dim + within])
         };
         thread::sync_threads();
-        let mut scored_position = within;
-        while scored_position < count {
-            let key_first = scored_position * kv_width + kv_first;
-            let mut dot: f32 = 0.0;
-            for d in 0..head_dim {
-                dot += unsafe { (&raw const QUERY_HEAD[d]).read() } * keys[key_first + d];
-            }
-            unsafe { (&raw mut SCORES[scored_position]).write(dot * scale) };
-            scored_position += head_dim;
-        }
-        thread::sync_threads();
-        let mut largest = f32::NEG_INFINITY;
-        for position in 0..count {
-            largest = largest.max(unsafe { (&raw const SCORES[position]).read() });
-        }
-        let mut total: f32 = 0.0;
-        let mut acc: f32 = 0.0;
-        for position in 0..count {
-            let weight = (unsafe { (&raw const SCORES[position]).read() } - largest).exp();
-            total += weight;
-            acc += weight * values[position * kv_width + kv_first + within];
-        }
+        let value = attend_over_cache(
+            unsafe { &raw const QUERY_HEAD[0] },
+            unsafe { &raw mut SCORES[0] },
+            keys,
+            values,
+            [head_dim, kv_width, kv_first, within],
+            count,
+        );
         let at = block * head_dim + within;
         if at >= out.len() {
             return;
         }
-        unsafe { *out.as_mut_ptr().add(at) = acc / total };
+        unsafe { *out.as_mut_ptr().add(at) = value };
     }
 
     #[kernel]

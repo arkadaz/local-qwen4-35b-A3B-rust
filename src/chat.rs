@@ -239,18 +239,16 @@ mod tests {
 
     #[test]
     fn a_question_or_conversation_of_2048_ids_or_more_is_too_long() {
+        use crate::cpu::model::CONTEXT_LIMIT;
+        let over = CONTEXT_LIMIT + 1000;
+        let at_limit =
+            format!("the question is {CONTEXT_LIMIT} tokens, the limit is {CONTEXT_LIMIT}");
+        let above_limit =
+            format!("the conversation is {over} tokens, the limit is {CONTEXT_LIMIT}");
         let rows = [
-            ("question", 2047, None),
-            (
-                "question",
-                2048,
-                Some("the question is 2048 tokens, the limit is 2048"),
-            ),
-            (
-                "conversation",
-                3000,
-                Some("the conversation is 3000 tokens, the limit is 2048"),
-            ),
+            ("question", CONTEXT_LIMIT - 1, None),
+            ("question", CONTEXT_LIMIT, Some(at_limit.as_str())),
+            ("conversation", over, Some(above_limit.as_str())),
         ];
         for (what, count, want) in rows {
             assert_eq!(too_long(what, count), want.map(str::to_string));

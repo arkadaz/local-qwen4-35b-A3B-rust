@@ -3999,7 +3999,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "the context holds 2048 tokens")]
+    #[should_panic(expected = "the context holds 24576 tokens")]
     fn the_2049th_token_stops_the_model_on_the_gpu() {
         let model = open_tiny();
         let mut state = model.new_state();

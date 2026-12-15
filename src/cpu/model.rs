@@ -8,7 +8,7 @@ use crate::cpu::ngram::{PleState, ple};
 use crate::formats::bf16_bytes_to_f32;
 use crate::weights::WeightSet;
 
-pub const CONTEXT_LIMIT: usize = 2048;
+pub const CONTEXT_LIMIT: usize = 24576;
 pub const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
 pub const LM_HEAD: &str = "lm_head.weight";
 const BF16_BYTES: usize = 2;
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "the context holds 2048 tokens")]
+    #[should_panic(expected = "the context holds 24576 tokens")]
     fn the_2049th_token_stops_the_model() {
         let model = Model::open(&format!("{TINY_KEY_DIR}/model")).expect("the tiny model opens");
         let mut state = State::new(&model);

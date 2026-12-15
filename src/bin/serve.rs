@@ -70,8 +70,14 @@ struct Reply {
 struct ChatRequest {
     messages: Vec<RequestMessage>,
     stream: Option<bool>,
+    stream_options: Option<StreamOptions>,
     max_tokens: Option<Number>,
     max_completion_tokens: Option<Number>,
+}
+
+#[derive(Deserialize)]
+struct StreamOptions {
+    include_usage: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +103,7 @@ struct Part {
 struct Parsed {
     messages: Vec<Message>,
     stream: bool,
+    include_usage: bool,
     max_tokens: Option<usize>,
 }
 
@@ -111,11 +118,16 @@ fn parsed_of(request: ChatRequest) -> Result<Parsed, String> {
     if request.messages.is_empty() {
         return Err("messages is empty".to_string());
     }
+    let include_usage = match request.stream_options {
+        Some(options) => options.include_usage == Some(true),
+        None => false,
+    };
     match messages_of(request.messages) {
         Ok(messages) => match limit_of(request.max_completion_tokens, request.max_tokens) {
             Ok(max_tokens) => Ok(Parsed {
                 messages,
                 stream: request.stream == Some(true),
+                include_usage,
                 max_tokens,
             }),
             Err(reason) => Err(reason),
@@ -277,7 +289,7 @@ async fn queue_and_answer(app: &App, id: u64, request: Parsed, ids: Vec<u32>) ->
     match app.queue.send(job) {
         Err(_) => model_stopped(),
         Ok(()) => match request.stream {
-            true => streamed_answer(reply, received),
+            true => streamed_answer(reply, prompt_tokens, request.include_usage, received),
             false => whole_answer(reply, prompt_tokens, received).await,
         },
     }
@@ -300,13 +312,19 @@ async fn whole_answer(
     }
 }
 
-fn streamed_answer(reply: Reply, received: UnboundedReceiver<Event>) -> Response {
+fn streamed_answer(
+    reply: Reply,
+    prompt_tokens: usize,
+    include_usage: bool,
+    received: UnboundedReceiver<Event>,
+) -> Response {
     let role_chunk = once(sse_data(chunk_json(
         reply,
         json!({"role": "assistant", "content": ""}),
         None,
     )));
-    let chunks = UnboundedReceiverStream::new(received).map(move |event| chunk_event(reply, event));
+    let chunks = UnboundedReceiverStream::new(received)
+        .map(move |event| chunk_event(reply, prompt_tokens, include_usage, event));
     let done = once(SseEvent::default().data("[DONE]"));
     let events = role_chunk
         .chain(chunks)
@@ -317,14 +335,16 @@ fn streamed_answer(reply: Reply, received: UnboundedReceiver<Event>) -> Response
         .into_response()
 }
 
-fn chunk_event(reply: Reply, event: Event) -> SseEvent {
+fn chunk_event(reply: Reply, prompt_tokens: usize, include_usage: bool, event: Event) -> SseEvent {
     match event {
         Event::Piece(piece) => sse_data(chunk_json(reply, json!({"content": piece}), None)),
-        Event::Done(answer) => sse_data(chunk_json(
-            reply,
-            json!({}),
-            Some(finish_name(&answer.finish)),
-        )),
+        Event::Done(answer) => {
+            let mut chunk = chunk_json(reply, json!({}), Some(finish_name(&answer.finish)));
+            if include_usage {
+                chunk["usage"] = usage_json(prompt_tokens, answer.new_tokens);
+            }
+            sse_data(chunk)
+        }
     }
 }
 
@@ -338,6 +358,14 @@ impl Reply {
     }
 }
 
+fn usage_json(prompt_tokens: usize, completion_tokens: usize) -> Value {
+    json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens
+    })
+}
+
 fn completion_json(reply: Reply, prompt_tokens: usize, text: &str, answer: &Answer) -> Value {
     json!({
         "id": reply.chat_id(),
@@ -349,11 +377,7 @@ fn completion_json(reply: Reply, prompt_tokens: usize, text: &str, answer: &Answ
             "message": {"role": "assistant", "content": text},
             "finish_reason": finish_name(&answer.finish)
         }],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": answer.new_tokens,
-            "total_tokens": prompt_tokens + answer.new_tokens
-        }
+        "usage": usage_json(prompt_tokens, answer.new_tokens)
     })
 }
 
@@ -669,17 +693,42 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_answer_with_include_usage_reports_usage_on_the_final_chunk() {
+        let (queue, jobs) = mpsc::channel();
+        fake_model(jobs, &["Pa", "ris"], Finish::Stop, 2);
+        let body = r#"{"messages":[{"role":"user","content":"Capital of France?"}],"stream":true,"stream_options":{"include_usage":true}}"#;
+        let (status, _, text) = run(send(router(app(queue)), chat_request(body)));
+        assert_eq!(status, StatusCode::OK);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
+        assert_eq!(lines.last(), Some(&"[DONE]"));
+        let last_chunk: Value =
+            serde_json::from_str(lines[lines.len() - 2]).expect("final chunk is JSON");
+        assert_eq!(last_chunk["choices"][0]["finish_reason"], "stop");
+        assert_eq!(last_chunk["usage"]["completion_tokens"], 2);
+        assert!(
+            last_chunk["usage"]["prompt_tokens"]
+                .as_u64()
+                .expect("prompt_tokens")
+                > 0
+        );
+    }
+
+    #[test]
     fn a_refused_request_gets_the_error_body_and_never_reaches_the_model() {
         let (queue, jobs) = mpsc::channel();
         let server = router(app(queue));
+        let limit_text = format!("the limit is {}", local_llm::cpu::model::CONTEXT_LIMIT);
         let rows = [
             (
                 json!({"messages": [{"role": "tool", "content": "x"}]}),
-                "role tool is not supported",
+                "role tool is not supported".to_string(),
             ),
             (
-                json!({"messages": [{"role": "user", "content": "word ".repeat(4000)}]}),
-                "the limit is 2048",
+                json!({"messages": [{"role": "user", "content": "word ".repeat(local_llm::cpu::model::CONTEXT_LIMIT + 1000)}]}),
+                limit_text,
             ),
         ];
         for (body, want) in rows {
@@ -688,7 +737,7 @@ mod tests {
             let error: Value = serde_json::from_str(&text).expect("the error is JSON");
             assert_eq!(error["error"]["type"], "invalid_request_error");
             let message = error["error"]["message"].as_str().expect("a message");
-            assert!(message.contains(want), "{message}");
+            assert!(message.contains(&want), "{message}");
             assert!(jobs.try_recv().is_err(), "the model got a job for {body}");
         }
     }
