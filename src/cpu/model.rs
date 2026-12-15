@@ -8,7 +8,7 @@ use crate::cpu::ngram::{PleState, ple};
 use crate::formats::bf16_bytes_to_f32;
 use crate::weights::WeightSet;
 
-pub const CONTEXT_LIMIT: usize = 24576;
+pub const CONTEXT_LIMIT: usize = 1_048_576;
 pub const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
 pub const LM_HEAD: &str = "lm_head.weight";
 const BF16_BYTES: usize = 2;

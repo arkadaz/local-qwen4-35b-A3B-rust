@@ -1,14 +1,15 @@
 use super::dense::Quantized;
 use super::dflash::{Dflash, DflashConfig, DflashFiles, PREDECESSOR, SUCCESSOR};
 use super::expert_use::{ExpertUse, read_use};
+use super::kv::{DflashCache, PagedAttentionLayer};
 use super::selector;
 use super::tiles::tiles_fit;
 use super::timer::{Part, Timings};
 use super::{
     BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CONV_STAGES, DELTA_COMMIT, DELTA_SLICES, DELTA_STEP,
-    DELTA_WINDOW, DFLASH_PREFIX, ExpertWork, F32_BYTES, Gpu, MAX_HEAD_DIM, MIB, MTP_PREFIX,
-    PickHomes, Placement, PlacementOptions, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER, STATE_SLICE,
-    TokenGraph, launch_blocks,
+    DELTA_WINDOW, DFLASH_PREFIX, ExpertChunkWork, ExpertWork, F32_BYTES, Gpu, MAX_HEAD_DIM, MIB,
+    MTP_PREFIX, PREFILL_CHUNK, PickHomes, Placement, PlacementOptions, ROUND_WIDTH,
+    SPARE_SLOTS_PER_LAYER, STATE_SLICE, TokenGraph, launch_blocks,
 };
 use crate::cpu::check::top_index;
 use crate::cpu::config::{Config, LayerKind};
@@ -142,6 +143,42 @@ pub struct GpuState {
     pending: Option<Pending>,
     logits: DeviceBuffer<f32>,
     block: Option<Block>,
+    chunk: Option<ChunkScratch>,
+}
+
+struct ChunkMicro {
+    positions: DeviceBuffer<u32>,
+    ple_rows: HashMap<usize, DeviceBuffer<f32>>,
+    inject_logits: DeviceBuffer<f32>,
+    dflash_taps: Option<DeviceBuffer<f32>>,
+}
+
+struct ChunkScratch {
+    streams: DeviceBuffer<f32>,
+    mlp_inputs: DeviceBuffer<f32>,
+    router: DeviceBuffer<f32>,
+    shared_out: DeviceBuffer<f32>,
+    shared_gate_logit: DeviceBuffer<f32>,
+    moe_out: DeviceBuffer<f32>,
+    work: ExpertChunkWork,
+    micro: Vec<ChunkMicro>,
+}
+
+type LayerKvPages = (usize, Vec<(Vec<u16>, Vec<u16>)>);
+
+pub struct PrefixCheckpoint {
+    pub tokens: Vec<u32>,
+    delta_mem: Vec<(usize, Vec<f32>)>,
+    delta_hist: Vec<(usize, Vec<f32>)>,
+    ple: Vec<(usize, Vec<u32>, Vec<f32>)>,
+    dflash_kv: Vec<(Vec<f32>, Vec<f32>)>,
+    kv_snapshot: Option<Vec<LayerKvPages>>,
+}
+
+impl PrefixCheckpoint {
+    pub fn has_kv(&self) -> bool {
+        self.kv_snapshot.is_some()
+    }
 }
 
 struct Pending {
@@ -151,13 +188,14 @@ struct Pending {
 
 struct Kept {
     position: usize,
+    fed_tokens: Vec<u32>,
     router_host: PinnedHostBuffer<f32>,
     experts: ExpertWork,
     ple: HashMap<usize, PleState>,
     delta_pool: DeltaPool,
     delta: HashMap<usize, DeltaNetLayer>,
-    attention: HashMap<usize, AttentionLayer>,
-    dflash: Vec<AttentionLayer>,
+    attention: HashMap<usize, PagedAttentionLayer>,
+    dflash: Vec<DflashCache>,
 }
 
 struct Block {
@@ -214,11 +252,6 @@ struct DeltaLogs {
     qkv: DeviceBuffer<f32>,
     conv: DeviceBuffer<f32>,
     heads: DeviceBuffer<f32>,
-}
-
-struct AttentionLayer {
-    keys: DeviceBuffer<f32>,
-    values: DeviceBuffer<f32>,
 }
 
 struct Round {
@@ -466,6 +499,176 @@ impl GpuModel {
             pending: None,
             logits: self.zeroed(self.config.vocab_size),
             block: None,
+            chunk: None,
+        }
+    }
+
+    pub fn fed_tokens<'a>(&self, state: &'a GpuState) -> &'a [u32] {
+        &state.kept.fed_tokens
+    }
+
+    pub fn reset_state(&self, state: &mut GpuState) {
+        self.gpu
+            .stream
+            .synchronize()
+            .expect("sync before reset_state");
+        state.kept.position = 0;
+        state.kept.fed_tokens.clear();
+        state.pending = None;
+        for ple_state in state.kept.ple.values_mut() {
+            ple_state.recent_ids = new_recent_ids(&self.config);
+            let zeros = vec![0.0f32; ple_state.history.len()];
+            ple_state
+                .history
+                .copy_from_host(&self.gpu.stream, &zeros)
+                .expect("zero PLE history");
+        }
+        for delta_layer in state.kept.delta.values_mut() {
+            let zeros_mem = vec![0.0f32; delta_layer.memory.len()];
+            delta_layer
+                .memory
+                .copy_from_host(&self.gpu.stream, &zeros_mem)
+                .expect("zero DeltaNet memory");
+            let zeros_hist = vec![0.0f32; delta_layer.history.len()];
+            delta_layer
+                .history
+                .copy_from_host(&self.gpu.stream, &zeros_hist)
+                .expect("zero DeltaNet history");
+        }
+        for cache in &mut state.kept.dflash {
+            let zeros_k = vec![0.0f32; cache.keys.len()];
+            let zeros_v = vec![0.0f32; cache.values.len()];
+            cache
+                .keys
+                .copy_from_host(&self.gpu.stream, &zeros_k)
+                .expect("zero DFlash keys");
+            cache
+                .values
+                .copy_from_host(&self.gpu.stream, &zeros_v)
+                .expect("zero DFlash values");
+        }
+    }
+
+    pub fn checkpoint(&self, state: &GpuState, save_kv: bool) -> PrefixCheckpoint {
+        self.gpu
+            .stream
+            .synchronize()
+            .expect("sync before saving prefix checkpoint");
+        let token_count = state.kept.fed_tokens.len();
+        let mut delta_mem = Vec::with_capacity(state.kept.delta.len());
+        let mut delta_hist = Vec::with_capacity(state.kept.delta.len());
+        for (&layer, dl) in &state.kept.delta {
+            delta_mem.push((
+                layer,
+                dl.memory
+                    .to_host_vec(&self.gpu.stream)
+                    .expect("copy DeltaNet memory"),
+            ));
+            delta_hist.push((
+                layer,
+                dl.history
+                    .to_host_vec(&self.gpu.stream)
+                    .expect("copy DeltaNet history"),
+            ));
+        }
+        let mut ple = Vec::with_capacity(state.kept.ple.len());
+        for (&layer, ps) in &state.kept.ple {
+            ple.push((
+                layer,
+                ps.recent_ids.clone(),
+                ps.history
+                    .to_host_vec(&self.gpu.stream)
+                    .expect("copy PLE history"),
+            ));
+        }
+        let mut dflash_kv = Vec::with_capacity(state.kept.dflash.len());
+        for cache in &state.kept.dflash {
+            dflash_kv.push((
+                cache
+                    .keys
+                    .to_host_vec(&self.gpu.stream)
+                    .expect("copy DFlash keys"),
+                cache
+                    .values
+                    .to_host_vec(&self.gpu.stream)
+                    .expect("copy DFlash values"),
+            ));
+        }
+        let kv_snapshot = if save_kv && token_count > 0 {
+            let mut layers = Vec::with_capacity(state.kept.attention.len());
+            for (&layer, cache) in &state.kept.attention {
+                layers.push((layer, cache.snapshot_up_to(&self.gpu.stream, token_count)));
+            }
+            Some(layers)
+        } else {
+            None
+        };
+        PrefixCheckpoint {
+            tokens: state.kept.fed_tokens.clone(),
+            delta_mem,
+            delta_hist,
+            ple,
+            dflash_kv,
+            kv_snapshot,
+        }
+    }
+
+    pub fn restore_checkpoint(
+        &self,
+        state: &mut GpuState,
+        ckpt: &PrefixCheckpoint,
+        restore_kv: bool,
+    ) {
+        self.gpu
+            .stream
+            .synchronize()
+            .expect("sync before restoring prefix checkpoint");
+        state.pending = None;
+        state.kept.position = ckpt.tokens.len();
+        state.kept.fed_tokens = ckpt.tokens.clone();
+        for (layer, mem) in &ckpt.delta_mem {
+            if let Some(dl) = state.kept.delta.get_mut(layer) {
+                dl.memory
+                    .copy_from_host(&self.gpu.stream, mem)
+                    .expect("restore DeltaNet memory");
+            }
+        }
+        for (layer, hist) in &ckpt.delta_hist {
+            if let Some(dl) = state.kept.delta.get_mut(layer) {
+                dl.history
+                    .copy_from_host(&self.gpu.stream, hist)
+                    .expect("restore DeltaNet history");
+            }
+        }
+        for (layer, recent_ids, hist) in &ckpt.ple {
+            if let Some(ps) = state.kept.ple.get_mut(layer) {
+                ps.recent_ids = recent_ids.clone();
+                ps.history
+                    .copy_from_host(&self.gpu.stream, hist)
+                    .expect("restore PLE history");
+            }
+        }
+        for (cache, (keys, values)) in state.kept.dflash.iter_mut().zip(&ckpt.dflash_kv) {
+            cache
+                .keys
+                .copy_from_host(&self.gpu.stream, keys)
+                .expect("restore DFlash keys");
+            cache
+                .values
+                .copy_from_host(&self.gpu.stream, values)
+                .expect("restore DFlash values");
+        }
+        if restore_kv {
+            match &ckpt.kv_snapshot {
+                Some(layers) => {
+                    for (layer, saved) in layers {
+                        if let Some(cache) = state.kept.attention.get_mut(layer) {
+                            cache.restore_pages(&self.gpu.stream, saved);
+                        }
+                    }
+                }
+                None => panic!("requested KV restore for checkpoint without KV snapshot"),
+            }
         }
     }
 
@@ -485,7 +688,7 @@ impl GpuModel {
             .filter(|kind| **kind == LayerKind::Attention)
             .count();
         let width = key_value_width(&self.config);
-        (layers * state.kept.position * width * KEYS_AND_VALUES * F32_BYTES) as u64
+        (layers * state.kept.position * width * KEYS_AND_VALUES * BF16_BYTES) as u64
     }
 
     pub fn start_timer(&self) {
@@ -546,6 +749,7 @@ impl GpuModel {
         let delta_pool = self.delta_pool();
         Kept {
             position: 0,
+            fed_tokens: Vec::new(),
             router_host: PinnedHostBuffer::zeroed(context, self.experts_count())
                 .expect("pin the router's scores"),
             experts: self
@@ -808,7 +1012,7 @@ impl GpuModel {
         2 * key_size + value_size
     }
 
-    fn attention_layers(&self) -> HashMap<usize, AttentionLayer> {
+    fn attention_layers(&self) -> HashMap<usize, PagedAttentionLayer> {
         let width = key_value_width(&self.config);
         let mut layers = HashMap::new();
         for (layer, kind) in self.config.layer_kinds.iter().enumerate() {
@@ -816,7 +1020,7 @@ impl GpuModel {
                 LayerKind::Attention => {
                     layers.insert(layer, self.attention_layer(width));
                 }
-                LayerKind::DeltaNet => {}
+                LayerKind::DeltaNet => (),
             }
         }
         if self.drafter {
@@ -825,7 +1029,7 @@ impl GpuModel {
         layers
     }
 
-    fn dflash_layers(&self) -> Vec<AttentionLayer> {
+    fn dflash_layers(&self) -> Vec<DflashCache> {
         let config = match self.dflash.as_ref() {
             Some(drafter) => &drafter.config,
             None => return Vec::new(),
@@ -833,7 +1037,7 @@ impl GpuModel {
         let width = dflash_key_value_width(config);
         let mut layers = Vec::new();
         for _ in 0..config.layers {
-            layers.push(self.attention_layer(width));
+            layers.push(DflashCache::new(&self.gpu.stream, width));
         }
         layers
     }
@@ -845,11 +1049,18 @@ impl GpuModel {
         }
     }
 
-    fn attention_layer(&self, width: usize) -> AttentionLayer {
-        let len = CONTEXT_LIMIT * width;
-        AttentionLayer {
-            keys: self.zeroed(len),
-            values: self.zeroed(len),
+    fn attention_layer(&self, width: usize) -> PagedAttentionLayer {
+        PagedAttentionLayer::new(&self.gpu.stream, width)
+    }
+
+    fn ensure_kv_pages(&self, kept: &mut Kept, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let first_pos = kept.position;
+        let positions: Vec<u32> = (first_pos..first_pos + count).map(|p| p as u32).collect();
+        for cache in kept.attention.values_mut() {
+            cache.ensure_positions(&self.gpu.stream, &positions);
         }
     }
 
@@ -1663,7 +1874,7 @@ impl GpuModel {
     fn attention(
         &self,
         layer: usize,
-        cache: &mut AttentionLayer,
+        cache: &mut PagedAttentionLayer,
         scratch: &mut AttentionScratch,
         columns: usize,
         x: &DeviceBuffer<f32>,
@@ -1719,7 +1930,7 @@ impl GpuModel {
 
     fn attention_column(
         &self,
-        cache: &mut AttentionLayer,
+        cache: &mut PagedAttentionLayer,
         scratch: &mut AttentionScratch,
         index: usize,
         columns: usize,
@@ -1732,13 +1943,13 @@ impl GpuModel {
         let mut key = self.column(&scratch.key, index, columns);
         self.rotary(&key_normed, &position, &mut key);
         let value = self.column(&scratch.value, index, columns);
-        self.kv_append(&key, &position, &mut cache.keys);
-        self.kv_append(&value, &position, &mut cache.values);
+        self.kv_append_paged(&key, &position, &cache.keys_ptrs);
+        self.kv_append_paged(&value, &position, &cache.values_ptrs);
         let mut core = self.column(&scratch.core, index, columns);
-        self.attend(&query, cache, &position, &mut core);
+        self.attend_paged(&query, cache, &position, &mut core);
     }
 
-    fn attention_columns(&self, cache: &mut AttentionLayer, scratch: &mut AttentionScratch) {
+    fn attention_columns(&self, cache: &mut PagedAttentionLayer, scratch: &mut AttentionScratch) {
         let head_dim = self.config.head_dim;
         self.rotary_columns(
             &scratch.query_normed,
@@ -1754,9 +1965,9 @@ impl GpuModel {
             &scratch.positions,
             &mut scratch.key,
         );
-        self.kv_append_columns(&scratch.key, &scratch.positions, &mut cache.keys);
-        self.kv_append_columns(&scratch.value, &scratch.positions, &mut cache.values);
-        self.attend_columns(&scratch.query, cache, &scratch.positions, &mut scratch.core);
+        self.kv_append_paged_columns(&scratch.key, &scratch.positions, &cache.keys_ptrs);
+        self.kv_append_paged_columns(&scratch.value, &scratch.positions, &cache.values_ptrs);
+        self.attend_paged_columns(&scratch.query, cache, &scratch.positions, &mut scratch.core);
     }
 
     fn split_query_gate(&self, scratch: &mut AttentionScratch) {
@@ -1804,14 +2015,98 @@ impl GpuModel {
         .expect("launch rotary");
     }
 
-    fn kv_append(
+    fn kv_append_paged(
+        &self,
+        src: &DeviceBuffer<f32>,
+        position: &DeviceBuffer<u32>,
+        ptrs: &DeviceBuffer<u64>,
+    ) {
+        unsafe {
+            self.gpu.module.kv_append_paged(
+                &self.gpu.stream,
+                LaunchConfig::for_num_elems(src.len() as u32),
+                src,
+                position,
+                ptrs,
+            )
+        }
+        .expect("launch kv_append_paged");
+    }
+
+    fn kv_append_paged_columns(
+        &self,
+        src: &DeviceBuffer<f32>,
+        positions: &DeviceBuffer<u32>,
+        ptrs: &DeviceBuffer<u64>,
+    ) {
+        unsafe {
+            self.gpu.module.kv_append_paged_columns(
+                &self.gpu.stream,
+                LaunchConfig::for_num_elems(src.len() as u32),
+                src,
+                positions,
+                ptrs,
+            )
+        }
+        .expect("launch kv_append_paged_columns");
+    }
+
+    fn attend_paged(
+        &self,
+        query: &DeviceBuffer<f32>,
+        cache: &PagedAttentionLayer,
+        position: &DeviceBuffer<u32>,
+        core: &mut DeviceBuffer<f32>,
+    ) {
+        let head_dim = self.config.head_dim;
+        unsafe {
+            self.gpu.module.attend_paged(
+                &self.gpu.stream,
+                launch_blocks(core.len() / head_dim, head_dim),
+                query,
+                &cache.keys_ptrs,
+                &cache.values_ptrs,
+                head_dim as u32,
+                key_value_width(&self.config) as u32,
+                position,
+                core,
+            )
+        }
+        .expect("launch attend_paged");
+    }
+
+    fn attend_paged_columns(
+        &self,
+        query: &DeviceBuffer<f32>,
+        cache: &PagedAttentionLayer,
+        positions: &DeviceBuffer<u32>,
+        core: &mut DeviceBuffer<f32>,
+    ) {
+        let head_dim = self.config.head_dim;
+        unsafe {
+            self.gpu.module.attend_paged_columns(
+                &self.gpu.stream,
+                launch_blocks(core.len() / head_dim, head_dim),
+                query,
+                &cache.keys_ptrs,
+                &cache.values_ptrs,
+                head_dim as u32,
+                key_value_width(&self.config) as u32,
+                positions,
+                core,
+            )
+        }
+        .expect("launch attend_paged_columns");
+    }
+
+    fn kv_append_ring(
         &self,
         src: &DeviceBuffer<f32>,
         position: &DeviceBuffer<u32>,
         cache: &mut DeviceBuffer<f32>,
     ) {
         unsafe {
-            self.gpu.module.kv_append(
+            self.gpu.module.kv_append_ring(
                 &self.gpu.stream,
                 LaunchConfig::for_num_elems(src.len() as u32),
                 src,
@@ -1819,37 +2114,20 @@ impl GpuModel {
                 cache,
             )
         }
-        .expect("launch kv_append");
+        .expect("launch kv_append_ring");
     }
 
-    fn attend(
+    fn attend_ring_with(
         &self,
         query: &DeviceBuffer<f32>,
-        cache: &AttentionLayer,
-        position: &DeviceBuffer<u32>,
-        core: &mut DeviceBuffer<f32>,
-    ) {
-        self.attend_with(
-            query,
-            cache,
-            self.config.head_dim,
-            key_value_width(&self.config),
-            position,
-            core,
-        );
-    }
-
-    fn attend_with(
-        &self,
-        query: &DeviceBuffer<f32>,
-        cache: &AttentionLayer,
+        cache: &DflashCache,
         head_dim: usize,
         kv_width: usize,
         position: &DeviceBuffer<u32>,
         core: &mut DeviceBuffer<f32>,
     ) {
         unsafe {
-            self.gpu.module.attend(
+            self.gpu.module.attend_ring(
                 &self.gpu.stream,
                 launch_blocks(core.len() / head_dim, head_dim),
                 query,
@@ -1861,7 +2139,7 @@ impl GpuModel {
                 core,
             )
         }
-        .expect("launch attend");
+        .expect("launch attend_ring");
     }
 
     fn rotary_columns(
@@ -1886,14 +2164,14 @@ impl GpuModel {
         .expect("launch rotary_columns");
     }
 
-    fn kv_append_columns(
+    fn kv_append_ring_columns(
         &self,
         src: &DeviceBuffer<f32>,
         positions: &DeviceBuffer<u32>,
         cache: &mut DeviceBuffer<f32>,
     ) {
         unsafe {
-            self.gpu.module.kv_append_columns(
+            self.gpu.module.kv_append_ring_columns(
                 &self.gpu.stream,
                 LaunchConfig::for_num_elems(src.len() as u32),
                 src,
@@ -1901,31 +2179,7 @@ impl GpuModel {
                 cache,
             )
         }
-        .expect("launch kv_append_columns");
-    }
-
-    fn attend_columns(
-        &self,
-        query: &DeviceBuffer<f32>,
-        cache: &AttentionLayer,
-        positions: &DeviceBuffer<u32>,
-        core: &mut DeviceBuffer<f32>,
-    ) {
-        let head_dim = self.config.head_dim;
-        unsafe {
-            self.gpu.module.attend_columns(
-                &self.gpu.stream,
-                launch_blocks(core.len() / head_dim, head_dim),
-                query,
-                &cache.keys,
-                &cache.values,
-                head_dim as u32,
-                key_value_width(&self.config) as u32,
-                positions,
-                core,
-            )
-        }
-        .expect("launch attend_columns");
+        .expect("launch kv_append_ring_columns");
     }
 
     fn mul_sigmoid(&self, scratch: &mut AttentionScratch) {
@@ -2378,8 +2632,8 @@ impl GpuModel {
                     positions,
                     &mut fill.key,
                 );
-                self.kv_append_columns(&fill.key, positions, &mut cache.keys);
-                self.kv_append_columns(&fill.value, positions, &mut cache.values);
+                self.kv_append_ring_columns(&fill.key, positions, &mut cache.keys);
+                self.kv_append_ring_columns(&fill.value, positions, &mut cache.values);
             } else {
                 for index in 0..columns {
                     let position = self.column(positions, index, columns);
@@ -2392,9 +2646,9 @@ impl GpuModel {
                         &position,
                         &mut key,
                     );
-                    self.kv_append(&key, &position, &mut cache.keys);
+                    self.kv_append_ring(&key, &position, &mut cache.keys);
                     let value = self.column(&fill.value, index, columns);
-                    self.kv_append(&value, &position, &mut cache.values);
+                    self.kv_append_ring(&value, &position, &mut cache.values);
                 }
             }
         }
@@ -2637,6 +2891,8 @@ impl GpuModel {
         );
         check_round_limit(state.kept.position, tokens.len());
         self.settle(state);
+        self.ensure_kv_pages(&mut state.kept, tokens.len());
+        state.kept.fed_tokens.extend_from_slice(tokens);
         if self.captures {
             self.feed_in_round(state, tokens, capture);
         } else {
@@ -2652,6 +2908,326 @@ impl GpuModel {
 
     pub fn feed_round(&self, state: &mut GpuState, tokens: &[u32]) {
         self.feed_round_with(state, tokens, self.captures);
+    }
+
+    pub fn feed_chunk(
+        &self,
+        state: &mut GpuState,
+        tokens: &[u32],
+        need_logits: bool,
+        run_dflash: bool,
+    ) {
+        if tokens.is_empty() {
+            return;
+        }
+        assert!(
+            tokens.len() <= PREFILL_CHUNK,
+            "a chunk holds 1 to {PREFILL_CHUNK} tokens, got {}",
+            tokens.len()
+        );
+        if tokens.len() <= ROUND_WIDTH
+            || !self.captures
+            || self.drafter
+            || self.steps.mix
+            || self.steps.cpu_experts
+            || self.steps.swaps_on()
+        {
+            for sub in tokens.chunks(ROUND_WIDTH) {
+                self.feed_round_with(state, sub, self.captures);
+            }
+            return;
+        }
+        check_round_limit(state.kept.position, tokens.len());
+        self.settle(state);
+        self.ensure_kv_pages(&mut state.kept, tokens.len());
+        let mut chunk = match state.chunk.take() {
+            Some(c) => c,
+            None => self.new_chunk_scratch(),
+        };
+        let mut round_full = state
+            .rounds
+            .remove(&ROUND_WIDTH)
+            .unwrap_or_else(|| self.new_round(ROUND_WIDTH, false));
+        let rem = tokens.len() % ROUND_WIDTH;
+        let mut round_tail = if rem != 0 {
+            Some(
+                state
+                    .rounds
+                    .remove(&rem)
+                    .unwrap_or_else(|| self.new_round(rem, false)),
+            )
+        } else {
+            None
+        };
+        let streams_len = self.streams_len();
+        let hidden = self.config.hidden_size;
+        let experts = self.experts_count();
+        let batch_count = tokens.len().div_ceil(ROUND_WIDTH);
+        while chunk.micro.len() < batch_count {
+            let idx = chunk.micro.len();
+            let cols = if (idx + 1) * ROUND_WIDTH <= tokens.len() {
+                ROUND_WIDTH
+            } else {
+                tokens.len() - idx * ROUND_WIDTH
+            };
+            chunk.micro.push(self.new_chunk_micro(cols));
+        }
+        let mut pos_cursor = state.kept.position;
+        let mut tok_off = 0usize;
+        for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
+            let w_m = sub.len();
+            if chunk.micro[m].positions.len() != w_m {
+                chunk.micro[m] = self.new_chunk_micro(w_m);
+            }
+            let r = if w_m == ROUND_WIDTH {
+                &mut round_full
+            } else {
+                match round_tail.as_mut() {
+                    Some(tail) => tail,
+                    None => unreachable!(),
+                }
+            };
+            self.stage_head(pos_cursor, &mut r.inputs, sub);
+            self.stage_ple_rows(&mut state.kept, &mut r.inputs, sub);
+            self.upload(&r.inputs.position, &mut chunk.micro[m].positions);
+            let mut s_view =
+                self.gpu
+                    .view_of(&chunk.streams, tok_off * streams_len, w_m * streams_len);
+            self.upload(&r.inputs.embedding, &mut s_view);
+            for (&layer, rows) in &r.inputs.ple_rows {
+                let dst = match chunk.micro[m].ple_rows.get_mut(&layer) {
+                    Some(dst) => dst,
+                    None => panic!("chunk micro missing PLE buffer for layer {layer}"),
+                };
+                self.upload(rows, dst);
+            }
+            pos_cursor += w_m;
+            tok_off += w_m;
+        }
+        for layer in 0..self.config.layer_kinds.len() {
+            let mut tok_off = 0usize;
+            for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
+                let w_m = sub.len();
+                let r = if w_m == ROUND_WIDTH {
+                    &mut round_full
+                } else {
+                    match round_tail.as_mut() {
+                        Some(tail) => tail,
+                        None => unreachable!(),
+                    }
+                };
+                let mut s_view =
+                    self.gpu
+                        .view_of(&chunk.streams, tok_off * streams_len, w_m * streams_len);
+                if self.config.ple_layers.contains(&layer) {
+                    let ple_state = state
+                        .kept
+                        .ple
+                        .get_mut(&layer)
+                        .expect("a PLE layer has a PLE state");
+                    let scratch = r.ple.get_mut(&layer).expect("a PLE layer has PLE scratch");
+                    let src_ple = &chunk.micro[m].ple_rows[&layer];
+                    self.copy_back(src_ple, &mut scratch.embeddings);
+                    self.ple(layer, ple_state, scratch, w_m, &s_view, &mut r.spare);
+                    self.copy_back(&r.spare, &mut s_view);
+                }
+                self.hyper_mix(&mut r.mix, w_m, layer, "attn_hyper_connection", &s_view);
+                if run_dflash
+                    && let (Some(df), Some(saved_taps)) =
+                        (r.dflash.as_mut(), chunk.micro[m].dflash_taps.as_mut())
+                {
+                    std::mem::swap(&mut df.taps, saved_taps);
+                    self.save_tap(&mut r.dflash, layer, w_m, &r.mix.mixed);
+                    let df2 = match r.dflash.as_mut() {
+                        Some(df2) => df2,
+                        None => unreachable!(),
+                    };
+                    std::mem::swap(&mut df2.taps, saved_taps);
+                }
+                self.copy_back(&chunk.micro[m].positions, &mut r.attention.positions);
+                let block = self.block_output(
+                    layer,
+                    &mut state.kept,
+                    &mut r.delta,
+                    &mut r.attention,
+                    w_m,
+                    &r.mix.mixed,
+                );
+                if self.steps.mix {
+                    let mlp_read = format!(
+                        "{}.mlp_hyper_connection.hc_norm.weight",
+                        layer_prefix(layer)
+                    );
+                    self.inject_norm(&mut r.mix, &s_view, block, &mut r.spare, &mlp_read);
+                } else {
+                    self.inject(&s_view, block, &r.mix.inject_logits, w_m, &mut r.spare);
+                }
+                self.hyper_mix(&mut r.mix, w_m, layer, "mlp_hyper_connection", &r.spare);
+                self.copy_back(&r.spare, &mut s_view);
+                self.copy_back(&r.mix.inject_logits, &mut chunk.micro[m].inject_logits);
+                let mut mlp_view =
+                    self.gpu
+                        .view_of(&chunk.mlp_inputs, tok_off * hidden, w_m * hidden);
+                self.copy_back(&r.mix.mixed, &mut mlp_view);
+                let quantized = self.quantized_input(&r.mix.mixed, &mut r.moe.quantized);
+                self.gpu.multiply_read(
+                    &mlp_name(layer, "gate.weight"),
+                    &r.mix.mixed,
+                    quantized,
+                    &mut r.moe.router,
+                );
+                let mut router_view =
+                    self.gpu
+                        .view_of(&chunk.router, tok_off * experts, w_m * experts);
+                self.copy_back(&r.moe.router, &mut router_view);
+                self.shared_expert(&mut r.moe, layer, &r.mix.mixed);
+                let mut shared_view =
+                    self.gpu
+                        .view_of(&chunk.shared_out, tok_off * hidden, w_m * hidden);
+                self.copy_back(&r.moe.down, &mut shared_view);
+                let mut gate_view = self.gpu.view_of(&chunk.shared_gate_logit, tok_off, w_m);
+                self.copy_back(&r.moe.shared_gate_logit, &mut gate_view);
+                tok_off += w_m;
+            }
+            let group = mlp_name(layer, "experts");
+            let router_view = self.gpu.view_of(&chunk.router, 0, tokens.len() * experts);
+            let mlp_in_view = self
+                .gpu
+                .view_of(&chunk.mlp_inputs, 0, tokens.len() * hidden);
+            let shared_view = self
+                .gpu
+                .view_of(&chunk.shared_out, 0, tokens.len() * hidden);
+            let gate_view = self.gpu.view_of(&chunk.shared_gate_logit, 0, tokens.len());
+            let mut moe_out_view = self.gpu.view_of(&chunk.moe_out, 0, tokens.len() * hidden);
+            self.gpu
+                .choose_experts_chunk(&group, &router_view, tokens.len(), &mut chunk.work);
+            self.gpu
+                .multiply_experts_chunk(&group, &mlp_in_view, &mut chunk.work);
+            self.gpu.combine_experts_chunk(
+                &chunk.work,
+                &shared_view,
+                &gate_view,
+                &mut moe_out_view,
+            );
+            let next_read = self.next_read_norm(layer, None);
+            let mut tok_off = 0usize;
+            for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
+                let w_m = sub.len();
+                let r = if w_m == ROUND_WIDTH {
+                    &mut round_full
+                } else {
+                    match round_tail.as_mut() {
+                        Some(tail) => tail,
+                        None => unreachable!(),
+                    }
+                };
+                let mut s_view =
+                    self.gpu
+                        .view_of(&chunk.streams, tok_off * streams_len, w_m * streams_len);
+                let moe_view = self
+                    .gpu
+                    .view_of(&chunk.moe_out, tok_off * hidden, w_m * hidden);
+                match &next_read {
+                    Some(norm) if self.steps.mix => {
+                        self.inject_norm(&mut r.mix, &s_view, &moe_view, &mut r.spare, norm);
+                    }
+                    _ => {
+                        self.inject(
+                            &s_view,
+                            &moe_view,
+                            &chunk.micro[m].inject_logits,
+                            w_m,
+                            &mut r.spare,
+                        );
+                    }
+                }
+                self.copy_back(&r.spare, &mut s_view);
+                tok_off += w_m;
+            }
+        }
+        let last_view = self.gpu.view_of(
+            &chunk.streams,
+            (tokens.len() - 1) * streams_len,
+            streams_len,
+        );
+        self.copy_back(&last_view, &mut state.streams);
+        if run_dflash && self.has_dflash() {
+            for (m, sub) in tokens.chunks(ROUND_WIDTH).enumerate() {
+                let w_m = sub.len();
+                let r = if w_m == ROUND_WIDTH {
+                    &mut round_full
+                } else {
+                    match round_tail.as_mut() {
+                        Some(tail) => tail,
+                        None => unreachable!(),
+                    }
+                };
+                self.copy_back(&chunk.micro[m].positions, &mut r.attention.positions);
+                if let (Some(df), Some(saved_taps)) =
+                    (r.dflash.as_mut(), chunk.micro[m].dflash_taps.as_mut())
+                {
+                    std::mem::swap(&mut df.taps, saved_taps);
+                    self.run_dflash_fill(&mut state.kept, r);
+                    let df2 = match r.dflash.as_mut() {
+                        Some(df2) => df2,
+                        None => unreachable!(),
+                    };
+                    std::mem::swap(&mut df2.taps, saved_taps);
+                }
+            }
+        }
+        self.gpu
+            .stream
+            .synchronize()
+            .expect("wait for chunk prefill");
+        state.kept.position += tokens.len();
+        state.kept.fed_tokens.extend_from_slice(tokens);
+        state.rounds.insert(ROUND_WIDTH, round_full);
+        if let Some(tail) = round_tail {
+            state.rounds.insert(rem, tail);
+        }
+        state.chunk = Some(chunk);
+        if need_logits {
+            self.final_mix(state);
+        }
+    }
+
+    fn new_chunk_scratch(&self) -> ChunkScratch {
+        let streams_len = self.streams_len();
+        let hidden = self.config.hidden_size;
+        let experts = self.experts_count();
+        let work = self
+            .gpu
+            .expert_chunk_work(self.config.moe_intermediate_size, hidden)
+            .expect("allocate chunk expert work");
+        ChunkScratch {
+            streams: self.zeroed(PREFILL_CHUNK * streams_len),
+            mlp_inputs: self.zeroed(PREFILL_CHUNK * hidden),
+            router: self.zeroed(PREFILL_CHUNK * experts),
+            shared_out: self.zeroed(PREFILL_CHUNK * hidden),
+            shared_gate_logit: self.zeroed(PREFILL_CHUNK),
+            moe_out: self.zeroed(PREFILL_CHUNK * hidden),
+            work,
+            micro: Vec::new(),
+        }
+    }
+
+    fn new_chunk_micro(&self, columns: usize) -> ChunkMicro {
+        let mut ple_rows = HashMap::new();
+        for &layer in &self.config.ple_layers {
+            let key_proj = self.tensor(&ple_name(layer, "key_proj.weight"));
+            ple_rows.insert(layer, self.zeroed(key_proj.shape[1] * columns));
+        }
+        let dflash_taps = self.dflash.as_ref().map(|drafter| {
+            self.zeroed(columns * drafter.config.tap_layers.len() * drafter.config.hidden)
+        });
+        ChunkMicro {
+            positions: DeviceBuffer::<u32>::zeroed(&self.gpu.stream, columns)
+                .expect("allocate chunk micro positions"),
+            ple_rows,
+            inject_logits: self.zeroed(self.config.hc_count * columns),
+            dflash_taps,
+        }
     }
 
     #[cfg(test)]
@@ -2677,6 +3253,7 @@ impl GpuModel {
         );
         check_round_limit(state.kept.position, tokens.len());
         self.settle(state);
+        self.ensure_kv_pages(&mut state.kept, tokens.len());
         let columns = tokens.len();
         let mut round = state
             .checks
@@ -2721,10 +3298,12 @@ impl GpuModel {
     }
 
     fn settle(&self, state: &mut GpuState) {
-        let checked = match state.pending.take() {
-            Some(pending) => pending.tokens.len(),
+        let pending = match state.pending.take() {
+            Some(pending) => pending,
             None => return,
         };
+        let checked = pending.tokens.len();
+        state.kept.fed_tokens.extend_from_slice(&pending.tokens);
         if self.steps.delta {
             self.commit_delta(&mut state.kept, checked);
         }
@@ -2781,6 +3360,10 @@ impl GpuModel {
             .pending
             .take()
             .expect("the check's pending state is there");
+        state
+            .kept
+            .fed_tokens
+            .extend_from_slice(&pending.tokens[..count]);
         if self.steps.delta {
             self.gpu
                 .host_time(Part::Commit, || self.commit_delta(&mut state.kept, count));
@@ -2871,6 +3454,7 @@ impl GpuModel {
 
     fn draft_with(&self, state: &mut GpuState, token: u32, capture: bool) -> u32 {
         assert!(self.has_drafter(), "the model has no drafter");
+        self.ensure_kv_pages(&mut state.kept, 1);
         let GpuState {
             kept,
             streams,
@@ -2998,7 +3582,7 @@ impl GpuModel {
     fn block_column(
         &self,
         drafter: &Dflash,
-        cache: &mut AttentionLayer,
+        cache: &mut DflashCache,
         block: &mut Block,
         index: usize,
     ) {
@@ -3023,10 +3607,10 @@ impl GpuModel {
             &mut key,
         );
         let value = self.column(&block.value, index, ROUND_WIDTH);
-        self.kv_append(&key, &position, &mut cache.keys);
-        self.kv_append(&value, &position, &mut cache.values);
+        self.kv_append_ring(&key, &position, &mut cache.keys);
+        self.kv_append_ring(&value, &position, &mut cache.values);
         let mut core = self.column(&block.core, index, ROUND_WIDTH);
-        self.attend_with(
+        self.attend_ring_with(
             &query,
             cache,
             config.head_dim,
@@ -3040,7 +3624,7 @@ impl GpuModel {
         &self,
         drafter: &Dflash,
         layer: usize,
-        cache: &mut AttentionLayer,
+        cache: &mut DflashCache,
         block: &mut Block,
     ) {
         let config = &drafter.config;
@@ -3505,8 +4089,8 @@ mod tests {
     use super::{
         BLOCK_THREADS, CHOSEN_EXPERTS, CONTEXT_LIMIT, GpuModel, GpuState, MAX_HEAD_DIM, MTP_LAYER,
         ROUND_WIDTH, Round, Steps, attention_name, check_expert_limits, check_kernel_limits,
-        dflash_key_value_width, inverse_frequencies, is_random_read, is_warm_table,
-        key_value_width, layer_prefix, mlp_name,
+        dflash_key_value_width, inverse_frequencies, is_random_read, is_warm_table, layer_prefix,
+        mlp_name,
     };
     use crate::cpu::check::{TINY_KEY_DIR, check, golden, token_ids};
     use crate::cpu::config::{Config, LayerKind};
@@ -3821,17 +4405,13 @@ mod tests {
         for (position, (x, want)) in inputs.chunks(hidden).zip(blocks.chunks(hidden)).enumerate() {
             set_position(&model, &mut state, position);
             let x_dev = on_card(&model, x);
-            model.attention(
-                1,
-                state
-                    .kept
-                    .attention
-                    .get_mut(&1)
-                    .expect("layer 1 has a cache"),
-                &mut state.round.attention,
-                1,
-                &x_dev,
-            );
+            let layer_cache = state
+                .kept
+                .attention
+                .get_mut(&1)
+                .expect("layer 1 has a cache");
+            layer_cache.ensure_positions(&model.gpu.stream, &[position as u32]);
+            model.attention(1, layer_cache, &mut state.round.attention, 1, &x_dev);
             let got = state
                 .round
                 .attention
@@ -3852,25 +4432,23 @@ mod tests {
         let inputs = golden(&steps, "L1.attn_hc.mixed");
         let x_dev = on_card(&model, &inputs[..hidden]);
         set_position(&model, &mut state, CONTEXT_LIMIT - 1);
-        model.attention(
+        let layer_cache = state
+            .kept
+            .attention
+            .get_mut(&1)
+            .expect("layer 1 has a cache");
+        layer_cache.ensure_positions(&model.gpu.stream, &[(CONTEXT_LIMIT - 1) as u32]);
+        model.attention(1, layer_cache, &mut state.round.attention, 1, &x_dev);
+        let last = state.kept.attention[&1].read_keys_at(&model.gpu.stream, CONTEXT_LIMIT - 1);
+        assert_eq!(
+            state.kept.attention[&1].allocated_pages(),
             1,
-            state
-                .kept
-                .attention
-                .get_mut(&1)
-                .expect("layer 1 has a cache"),
-            &mut state.round.attention,
-            1,
-            &x_dev,
+            "only the page containing the last position should be allocated"
         );
-        let keys = state.kept.attention[&1]
-            .keys
-            .to_host_vec(&model.gpu.stream)
-            .expect("copy the keys back");
-        let width = keys.len() / CONTEXT_LIMIT;
-        let (earlier, last) = keys.split_at((CONTEXT_LIMIT - 1) * width);
+        let zero_before =
+            state.kept.attention[&1].read_keys_at(&model.gpu.stream, CONTEXT_LIMIT - 2);
         assert!(
-            earlier.iter().all(|value| *value == 0.0),
+            zero_before.iter().all(|value| *value == 0.0),
             "a key before the last position was written"
         );
         assert!(
@@ -4763,18 +5341,8 @@ mod tests {
 
     fn mtp_slot(model: &GpuModel, state: &GpuState, slot: usize) -> Vec<f32> {
         let cache = &state.kept.attention[&MTP_LAYER];
-        let width = key_value_width(&model.config);
-        let span = slot * width..(slot + 1) * width;
-        let keys = cache
-            .keys
-            .to_host_vec(&model.gpu.stream)
-            .expect("copy the MTP keys back");
-        let values = cache
-            .values
-            .to_host_vec(&model.gpu.stream)
-            .expect("copy the MTP values back");
-        let mut pair = keys[span.clone()].to_vec();
-        pair.extend_from_slice(&values[span]);
+        let mut pair = cache.read_keys_at(&model.gpu.stream, slot);
+        pair.extend(cache.read_values_at(&model.gpu.stream, slot));
         pair
     }
 
@@ -6837,6 +7405,54 @@ mod tests {
                 "{text}: the 4-bit model with DFlash"
             );
         }
+        std::fs::remove_dir_all(&folder).expect("remove the test folder");
+        std::fs::remove_dir_all(&dflash).expect("remove the test folder");
+    }
+
+    #[test]
+    fn paged_kv_allocates_host_spill_past_vram_page_cap() {
+        let gpu = crate::gpu::Gpu::start().expect("start GPU");
+        let mut kv = super::PagedAttentionLayer::new(&gpu.stream, 512);
+        kv.ensure_positions(&gpu.stream, &[0, 32_768, (CONTEXT_LIMIT - 1) as u32]);
+        assert_eq!(kv.vram_pages(), 1);
+        assert_eq!(kv.host_pages(), 2);
+        assert_eq!(kv.allocated_pages(), 3);
+    }
+
+    #[test]
+    fn feed_chunk_and_prefix_checkpoint_match_cold_round_prefill() {
+        let dflash = tiny_drafter_folder("local-llm-chunk-prefix-dflash", Change::Nothing);
+        let folder = four_bit_tiny_folder("local-llm-chunk-prefix-model");
+        let mut model = GpuModel::open_with_dflash(&folder, Some(0), Some(&dflash))
+            .expect("the 4-bit model with DFlash opens");
+        model.steps = Steps::from_names("stage_rows,attention,delta,dense").expect("valid steps");
+        let tokens: Vec<u32> = (0..19).map(|i| (i % 7) as u32 + 1).collect();
+
+        let mut ref_state = model.new_state();
+        for chunk in tokens.chunks(ROUND_WIDTH) {
+            model.feed_round(&mut ref_state, chunk);
+        }
+        let ref_scores = model.scores(&mut ref_state);
+
+        let mut chunk_state = model.new_state();
+        model.feed_chunk(&mut chunk_state, &tokens[..13], false, true);
+        let ckpt = model.checkpoint(&chunk_state, true);
+        model.feed_chunk(&mut chunk_state, &tokens[13..19], true, true);
+        let chunk_scores = model.scores(&mut chunk_state);
+        assert_close(&chunk_scores, &ref_scores, "feed_chunk vs feed_round");
+
+        // Overwrite state with an unrelated prompt, then restore checkpoint + suffix.
+        model.reset_state(&mut chunk_state);
+        model.feed_round(&mut chunk_state, &[5, 6, 7]);
+        model.restore_checkpoint(&mut chunk_state, &ckpt, true);
+        model.feed_chunk(&mut chunk_state, &tokens[13..19], true, true);
+        let restored_scores = model.scores(&mut chunk_state);
+        assert_close(
+            &restored_scores,
+            &ref_scores,
+            "restored checkpoint vs reference",
+        );
+
         std::fs::remove_dir_all(&folder).expect("remove the test folder");
         std::fs::remove_dir_all(&dflash).expect("remove the test folder");
     }

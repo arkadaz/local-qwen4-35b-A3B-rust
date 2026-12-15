@@ -54,6 +54,62 @@ pub fn from_bf16(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << BF16_DROPPED_BITS)
 }
 
+pub fn to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7FFF_FFFF;
+    if abs > 0x7F80_0000 {
+        return sign | 0x7E00;
+    }
+    let exp = ((bits >> 23) & 0xFF) as i32 - 112;
+    let frac = bits & 0x007F_FFFF;
+    if exp >= 31 {
+        return sign | 0x7BFF;
+    }
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let shift = (14 - exp) as u32;
+        let mant = frac | 0x0080_0000;
+        let half = 1u32 << (shift - 1);
+        let round = half - 1 + ((mant >> shift) & 1);
+        return sign | ((mant + round) >> shift) as u16;
+    }
+    let rounded = frac + 0x0FFF + ((frac >> 13) & 1);
+    let mut h_exp = exp as u32;
+    let mut h_frac = rounded >> 13;
+    if h_frac >= 0x0400 {
+        h_frac = 0;
+        h_exp += 1;
+    }
+    if h_exp >= 31 {
+        return sign | 0x7BFF;
+    }
+    sign | ((h_exp as u16) << 10) | (h_frac as u16)
+}
+
+pub fn from_f16(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mut frac = u32::from(bits & 0x03FF);
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut e = 113u32;
+        while (frac & 0x0400) == 0 {
+            frac <<= 1;
+            e -= 1;
+        }
+        return f32::from_bits(sign | (e << 23) | ((frac & 0x03FF) << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (frac << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
+}
+
 pub fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
     let (pairs, _) = bytes.as_chunks::<BF16_BYTES>();
     let mut values = Vec::with_capacity(pairs.len());

@@ -2,8 +2,9 @@ use crate::chat::{END_OF_TEXT, IM_END};
 use crate::cpu::check::top_index;
 use crate::cpu::model::CONTEXT_LIMIT;
 use crate::gpu::expert_use::ExpertUse;
-use crate::gpu::model::{GpuModel, GpuState};
-use crate::gpu::{PickHomes, ROUND_WIDTH};
+use crate::gpu::kv::DFLASH_WINDOW;
+use crate::gpu::model::{GpuModel, GpuState, PrefixCheckpoint};
+use crate::gpu::{PREFILL_CHUNK, PickHomes, ROUND_WIDTH};
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -66,12 +67,34 @@ pub trait Engine {
     fn draft(&mut self, id: u32) -> Vec<u32>;
     fn check(&mut self, ids: &[u32]) -> Vec<Vec<f32>>;
     fn keep(&mut self, count: usize);
+
+    fn prefill_cached(
+        &mut self,
+        ids: &[u32],
+        _static_prefix_len: Option<usize>,
+        on: &mut dyn FnMut(Progress) -> bool,
+    ) -> Option<usize> {
+        let mut done = 0;
+        for round in ids.chunks(ROUND_WIDTH) {
+            self.feed_round(round);
+            done += round.len();
+            if !on(Progress::Read {
+                done,
+                total: ids.len(),
+            }) {
+                return None;
+            }
+        }
+        Some(0)
+    }
 }
 
 pub struct GpuEngine<'a> {
     model: &'a GpuModel,
     state: GpuState,
     drafts: usize,
+    static_ckpt: Option<PrefixCheckpoint>,
+    last_prompt_ckpt: Option<PrefixCheckpoint>,
 }
 
 impl<'a> GpuEngine<'a> {
@@ -84,6 +107,8 @@ impl<'a> GpuEngine<'a> {
             model,
             state: model.new_state(),
             drafts,
+            static_ckpt: None,
+            last_prompt_ckpt: None,
         }
     }
 
@@ -97,6 +122,41 @@ impl<'a> GpuEngine<'a> {
 
     pub fn attention_read_bytes(&self) -> u64 {
         self.model.attention_read_bytes(&self.state)
+    }
+
+    fn feed_range_chunked(
+        &mut self,
+        ids: &[u32],
+        start: usize,
+        end: usize,
+        total: usize,
+        need_final_logits: bool,
+        on: &mut dyn FnMut(Progress) -> bool,
+    ) -> bool {
+        if start >= end {
+            return true;
+        }
+        let dflash_start = total.saturating_sub(DFLASH_WINDOW);
+        let mut cursor = start;
+        while cursor < end {
+            let chunk_end = (cursor + PREFILL_CHUNK).min(end);
+            let is_last = chunk_end == total && need_final_logits;
+            let run_dflash = chunk_end > dflash_start;
+            self.model.feed_chunk(
+                &mut self.state,
+                &ids[cursor..chunk_end],
+                is_last,
+                run_dflash,
+            );
+            cursor = chunk_end;
+            if !on(Progress::Read {
+                done: cursor,
+                total,
+            }) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -135,6 +195,135 @@ impl Engine for GpuEngine<'_> {
 
     fn keep(&mut self, count: usize) {
         self.model.keep(&mut self.state, count);
+    }
+
+    fn prefill_cached(
+        &mut self,
+        ids: &[u32],
+        static_prefix_len: Option<usize>,
+        on: &mut dyn FnMut(Progress) -> bool,
+    ) -> Option<usize> {
+        if ids.is_empty() {
+            return Some(0);
+        }
+        let live = self.model.fed_tokens(&self.state);
+        let live_lcp = common_prefix_len(live, ids).min(ids.len() - 1);
+        let cached = if live_lcp == live.len() && live_lcp > 0 {
+            live_lcp
+        } else {
+            let best = pick_best_checkpoint(
+                self.static_ckpt.as_ref(),
+                self.last_prompt_ckpt.as_ref(),
+                ids,
+                live_lcp,
+            );
+            match best {
+                Some((ckpt, need_kv)) => {
+                    let tokens_len = ckpt.tokens.len();
+                    let is_static = match self.static_ckpt.as_ref() {
+                        Some(s) => std::ptr::eq(s, ckpt),
+                        None => false,
+                    };
+                    if is_static {
+                        let c = self.static_ckpt.take().expect("static ckpt");
+                        self.model.restore_checkpoint(&mut self.state, &c, need_kv);
+                        self.static_ckpt = Some(c);
+                    } else {
+                        let c = self.last_prompt_ckpt.take().expect("last prompt ckpt");
+                        self.model.restore_checkpoint(&mut self.state, &c, need_kv);
+                        self.last_prompt_ckpt = Some(c);
+                    }
+                    tokens_len
+                }
+                None => {
+                    self.model.reset_state(&mut self.state);
+                    0
+                }
+            }
+        };
+        if !on(Progress::Read {
+            done: cached,
+            total: ids.len(),
+        }) {
+            return None;
+        }
+        let total = ids.len();
+        match static_prefix_len {
+            Some(sp) if sp > cached && sp < total && sp <= 32_768 => {
+                if !self.feed_range_chunked(ids, cached, sp, total, false, on) {
+                    return None;
+                }
+                let save_kv = self
+                    .static_ckpt
+                    .as_ref()
+                    .is_none_or(|c| c.tokens != ids[..sp]);
+                if save_kv {
+                    self.static_ckpt = Some(self.model.checkpoint(&self.state, true));
+                }
+                if !self.feed_range_chunked(ids, sp, total, total, true, on) {
+                    return None;
+                }
+            }
+            _ => {
+                if !self.feed_range_chunked(ids, cached, total, total, true, on) {
+                    return None;
+                }
+            }
+        }
+        if total > 64 {
+            self.last_prompt_ckpt = Some(self.model.checkpoint(&self.state, false));
+        }
+        Some(cached)
+    }
+}
+
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn pick_best_checkpoint<'a>(
+    a: Option<&'a PrefixCheckpoint>,
+    b: Option<&'a PrefixCheckpoint>,
+    ids: &[u32],
+    live_lcp: usize,
+) -> Option<(&'a PrefixCheckpoint, bool)> {
+    let mut best: Option<(&'a PrefixCheckpoint, bool)> = None;
+    for candidate in [a, b].into_iter().flatten() {
+        let len = candidate.tokens.len();
+        if len == 0 || len >= ids.len() || !ids.starts_with(&candidate.tokens) {
+            continue;
+        }
+        let need_kv = live_lcp < len;
+        if need_kv && !candidate.has_kv() {
+            continue;
+        }
+        let better = match best {
+            Some((prev, _)) => len > prev.tokens.len(),
+            None => true,
+        };
+        if better {
+            best = Some((candidate, need_kv));
+        }
+    }
+    best
+}
+
+#[derive(Clone, Debug)]
+pub struct SampleOptions {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: Option<u64>,
+    pub stop: Vec<String>,
+}
+
+impl Default for SampleOptions {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: None,
+            stop: Vec::new(),
+        }
     }
 }
 
@@ -228,67 +417,231 @@ pub fn answer(
     engine: &mut impl Engine,
     on: &mut dyn FnMut(Progress) -> bool,
 ) -> Option<Answer> {
-    let mut done = 0;
-    for round in ids.chunks(ROUND_WIDTH) {
-        engine.feed_round(round);
-        done += round.len();
-        if !on(Progress::Read {
-            done,
-            total: ids.len(),
-        }) {
-            return None;
-        }
-    }
+    answer_with(
+        full,
+        ids,
+        max_tokens,
+        None,
+        &SampleOptions::default(),
+        engine,
+        on,
+    )
+    .map(|(ans, _)| ans)
+}
+
+pub fn answer_with(
+    full: &Tokenizer,
+    ids: &[u32],
+    max_tokens: Option<usize>,
+    static_prefix_len: Option<usize>,
+    options: &SampleOptions,
+    engine: &mut impl Engine,
+    on: &mut dyn FnMut(Progress) -> bool,
+) -> Option<(Answer, usize)> {
+    let cached_tokens = engine.prefill_cached(ids, static_prefix_len, on)?;
     let mut scores = engine.scores();
     let mut fed = ids.len();
+    let mut stop_hold = String::new();
+    let max_stop = options.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut stop_hit = false;
+    let mut aborted = false;
     let mut run = Run {
         chosen: 0,
         held: Vec::new(),
         printed: 0,
         max_tokens,
     };
+    let mut rng_state = options.seed.unwrap_or_else(|| {
+        (ids.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517cc1b727220a95
+    });
     let mut drafted = 0;
     let mut accepted = 0;
-    let finish = loop {
-        let token = argmax(&scores);
-        match run.choose(full, on, token, fed) {
-            Step::Go => {}
-            Step::Done(finish) => break finish,
-            Step::Refused => return None,
+    let finish = {
+        let mut emit = |progress: Progress| -> bool {
+            match progress {
+                Progress::Piece(piece) => {
+                    if max_stop == 0 {
+                        if !on(Progress::Piece(piece)) {
+                            aborted = true;
+                            return false;
+                        }
+                        return true;
+                    }
+                    stop_hold.push_str(piece);
+                    if let Some(cut) = earliest_stop_index(&stop_hold, &options.stop) {
+                        let safe = &stop_hold[..cut];
+                        if !safe.is_empty() && !on(Progress::Piece(safe)) {
+                            aborted = true;
+                            return false;
+                        }
+                        stop_hold.clear();
+                        stop_hit = true;
+                        return false;
+                    }
+                    let safe_end = stop_hold.len().saturating_sub(max_stop);
+                    let mut boundary = safe_end;
+                    while boundary > 0 && !stop_hold.is_char_boundary(boundary) {
+                        boundary -= 1;
+                    }
+                    if boundary > 0 {
+                        let front: String = stop_hold.drain(..boundary).collect();
+                        if !on(Progress::Piece(&front)) {
+                            aborted = true;
+                            return false;
+                        }
+                    }
+                    true
+                }
+                other => {
+                    if !on(other) {
+                        aborted = true;
+                        return false;
+                    }
+                    true
+                }
+            }
+        };
+        loop {
+            let token = select_token(&scores, options, &mut rng_state);
+            match run.choose(full, &mut emit, token, fed) {
+                Step::Go => {}
+                Step::Done(finish) => break finish,
+                Step::Refused => {
+                    if stop_hit {
+                        break Finish::Stop;
+                    }
+                    return None;
+                }
+            }
+            let width = if options.temperature > 0.0 {
+                0
+            } else {
+                engine.draft_width()
+            };
+            if width == 0 || fed + 1 + width > CONTEXT_LIMIT {
+                engine.feed(token);
+                scores = engine.scores();
+                fed += 1;
+                continue;
+            }
+            let drafts = engine.draft(token);
+            let mut checked = vec![token];
+            checked.extend_from_slice(&drafts);
+            let mut rows = engine.check(&checked);
+            drafted += drafts.len();
+            let kept = leading_matches(&drafts, &rows);
+            engine.keep(kept + 1);
+            accepted += kept;
+            match run.choose_drafts(full, &mut emit, &drafts[..kept], fed) {
+                Step::Go => {}
+                Step::Done(finish) => break finish,
+                Step::Refused => {
+                    if stop_hit {
+                        break Finish::Stop;
+                    }
+                    return None;
+                }
+            }
+            fed += kept + 1;
+            scores = rows.remove(kept);
         }
-        let width = engine.draft_width();
-        if width == 0 || fed + 1 + width > CONTEXT_LIMIT {
-            engine.feed(token);
-            scores = engine.scores();
-            fed += 1;
-            continue;
-        }
-        let drafts = engine.draft(token);
-        let mut checked = vec![token];
-        checked.extend_from_slice(&drafts);
-        let mut rows = engine.check(&checked);
-        drafted += drafts.len();
-        let kept = leading_matches(&drafts, &rows);
-        engine.keep(kept + 1);
-        accepted += kept;
-        match run.choose_drafts(full, on, &drafts[..kept], fed) {
-            Step::Go => {}
-            Step::Done(finish) => break finish,
-            Step::Refused => return None,
-        }
-        fed += kept + 1;
-        scores = rows.remove(kept);
     };
-    let decoded = decode(full, &run.held);
-    if !send_piece(on, &decoded[run.printed..]) {
+    if aborted {
         return None;
     }
-    Some(Answer {
-        finish,
-        new_tokens: run.chosen,
-        drafted,
-        accepted,
-    })
+    if !stop_hit {
+        let decoded = decode(full, &run.held);
+        let tail = &decoded[run.printed..];
+        if !stop_hold.is_empty() || !tail.is_empty() {
+            stop_hold.push_str(tail);
+            if let Some(cut) = earliest_stop_index(&stop_hold, &options.stop) {
+                stop_hold.truncate(cut);
+            }
+            if !send_piece(on, &stop_hold) {
+                return None;
+            }
+        }
+    }
+    Some((
+        Answer {
+            finish,
+            new_tokens: run.chosen,
+            drafted,
+            accepted,
+        },
+        cached_tokens,
+    ))
+}
+
+fn earliest_stop_index(haystack: &str, stops: &[String]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for s in stops {
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(idx) = haystack.find(s.as_str()) {
+            best = Some(match best {
+                Some(prev) => prev.min(idx),
+                None => idx,
+            });
+        }
+    }
+    best
+}
+
+fn select_token(scores: &[f32], options: &SampleOptions, rng_state: &mut u64) -> u32 {
+    if options.temperature <= 0.0 {
+        return argmax(scores);
+    }
+    let inv_t = 1.0 / options.temperature;
+    let mut max_s = f32::NEG_INFINITY;
+    for &s in scores {
+        max_s = max_s.max(s);
+    }
+    let mut probs: Vec<(usize, f32)> = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (i, ((s - max_s) * inv_t).exp()))
+        .collect();
+    let total: f32 = probs.iter().map(|(_, p)| *p).sum();
+    if total <= 0.0 || !total.is_finite() {
+        return argmax(scores);
+    }
+    for (_, p) in &mut probs {
+        *p /= total;
+    }
+    if options.top_p > 0.0 && options.top_p < 1.0 {
+        probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for (_, p) in &probs {
+            cum += *p;
+            keep += 1;
+            if cum >= options.top_p {
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+        let sub_total: f32 = probs.iter().map(|(_, p)| *p).sum();
+        for (_, p) in &mut probs {
+            *p /= sub_total;
+        }
+    }
+    *rng_state ^= *rng_state << 13;
+    *rng_state ^= *rng_state >> 7;
+    *rng_state ^= *rng_state << 17;
+    if *rng_state == 0 {
+        *rng_state = 0x9E37_79B9_7F4A_7C15;
+    }
+    let u = ((*rng_state >> 11) as f64 / ((1u64 << 53) as f64)) as f32;
+    let mut acc = 0.0f32;
+    for (idx, p) in &probs {
+        acc += *p;
+        if u <= acc {
+            return *idx as u32;
+        }
+    }
+    probs[0].0 as u32
 }
 
 fn send_piece(on: &mut dyn FnMut(Progress) -> bool, piece: &str) -> bool {
@@ -316,7 +669,7 @@ fn printable_text(decoded: &str, printed: usize) -> &str {
 }
 
 fn decode(full: &Tokenizer, ids: &[u32]) -> String {
-    match full.decode(ids, true) {
+    match full.decode(ids, false) {
         Ok(text) => text,
         Err(reason) => panic!("the tokenizer cannot decode the answer: {reason}"),
     }

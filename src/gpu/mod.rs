@@ -2,6 +2,7 @@ pub mod dense;
 pub mod dflash;
 pub mod expert_use;
 pub mod host_experts;
+pub mod kv;
 pub mod model;
 mod selector;
 pub mod swaps;
@@ -11,7 +12,8 @@ pub mod timer;
 use crate::cpu::expert_int8::CHUNK_VALUES;
 use crate::cpu::ngram::GATE_FLOOR;
 use crate::formats::{
-    Int8Rows, bf16_bytes_to_f32, from_bf16, from_fp4, from_fp8, quantize_int8_rows,
+    Int8Rows, bf16_bytes_to_f32, from_bf16, from_f16, from_fp4, from_fp8, quantize_int8_rows,
+    to_f16,
 };
 use crate::weights::{Dtype, Tensor, WeightSet};
 use cuda_core::{
@@ -25,6 +27,7 @@ use cuda_device::{
 use dflash::{PREDECESSOR, SUCCESSOR};
 use expert_use::{ExpertUse, placing_order};
 use host_experts::HostExperts;
+use kv::{DFLASH_WINDOW, KV_PAGE_MASK, KV_PAGE_SHIFT};
 use rayon::prelude::*;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -56,7 +59,7 @@ const F32_BYTES: usize = 4;
 const MIB: usize = 1 << 20;
 const VRAM_RESERVE_BYTES: usize = 1 << 30;
 const VRAM_RESERVE_LOW_BYTES: usize = 600 << 20;
-const DFLASH_RESERVE_BYTES: usize = 1536 * MIB;
+const DFLASH_RESERVE_BYTES: usize = 256 * MIB;
 const SPARE_SLOTS_PER_LAYER: usize = 10;
 const INJECT_MAX: f32 = 2.0;
 const L2_NORM_EPS: f32 = 1e-6;
@@ -78,6 +81,11 @@ pub const DELTA_STEP: u32 = 1;
 pub const DELTA_COMMIT: u32 = 2;
 pub const CHOSEN_EXPERTS: usize = 8;
 pub const ROUND_WIDTH: usize = 8;
+pub const PREFILL_CHUNK: usize = 128;
+pub const CHUNK_SLOTS: usize = PREFILL_CHUNK * CHOSEN_EXPERTS;
+const MAX_CHUNK_EXPERTS: usize = 512;
+pub const MAX_CHUNK_BATCHES: usize = MAX_CHUNK_EXPERTS + CHUNK_SLOTS / ROUND_WIDTH;
+pub const CHUNK_BATCH_WORDS: usize = 5;
 const MOST_DISTINCT: usize = ROUND_WIDTH * CHOSEN_EXPERTS;
 const FACTOR_DOWN: usize = MOST_DISTINCT;
 const FACTOR_WEIGHT: usize = 2 * MOST_DISTINCT;
@@ -2658,6 +2666,762 @@ pub mod kernels {
         unsafe { *out.as_mut_ptr().add(at) = value };
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn pick_experts_chunk(
+        router: &[f32],
+        gate_up_scales: &[f32],
+        down_scales: &[f32],
+        homes: &[u32],
+        columns: u32,
+        mut header: DisjointSlice<u32>,
+        mut batch_tasks: DisjointSlice<u32>,
+        mut slot_tokens: DisjointSlice<u32>,
+        mut token_slots: DisjointSlice<u32>,
+        mut token_weights: DisjointSlice<f32>,
+    ) {
+        static mut PICKS: SharedArray<u16, CHUNK_SLOTS> = SharedArray::UNINIT;
+        static mut WEIGHTS: SharedArray<f32, CHUNK_SLOTS> = SharedArray::UNINIT;
+        let experts = gate_up_scales.len();
+        let columns = columns as usize;
+        let tid = thread::threadIdx_x() as usize;
+        if tid < columns {
+            let row_start = tid * experts;
+            let mut chosen = [0usize; CHOSEN_EXPERTS];
+            let mut chosen_logits = [f32::NEG_INFINITY; CHOSEN_EXPERTS];
+            for rank in 0..CHOSEN_EXPERTS {
+                let mut best_expert = 0usize;
+                let mut best_logit = f32::NEG_INFINITY;
+                for expert in 0..experts {
+                    let mut already = false;
+                    for &prev in &chosen[..rank] {
+                        if prev == expert {
+                            already = true;
+                        }
+                    }
+                    if !already {
+                        let logit = router[row_start + expert];
+                        if logit > best_logit {
+                            best_logit = logit;
+                            best_expert = expert;
+                        }
+                    }
+                }
+                chosen[rank] = best_expert;
+                chosen_logits[rank] = best_logit;
+            }
+            let largest = chosen_logits[0];
+            let mut sum: f32 = 0.0;
+            for rank in 0..CHOSEN_EXPERTS {
+                let w = (chosen_logits[rank] - largest).exp();
+                sum += w;
+                let idx = tid * CHOSEN_EXPERTS + rank;
+                unsafe {
+                    (&raw mut PICKS[idx]).write(chosen[rank] as u16);
+                    (&raw mut WEIGHTS[idx]).write(w);
+                }
+            }
+            let inv_sum = 1.0 / sum;
+            for rank in 0..CHOSEN_EXPERTS {
+                let idx = tid * CHOSEN_EXPERTS + rank;
+                unsafe {
+                    let w = (&raw const WEIGHTS[idx]).read();
+                    (&raw mut WEIGHTS[idx]).write(w * inv_sum);
+                }
+            }
+        }
+        thread::sync_threads();
+        if tid == 0 {
+            let mut counts = [0u16; MAX_CHUNK_EXPERTS];
+            let mut bases = [0u16; MAX_CHUNK_EXPERTS];
+            let mut written = [0u16; MAX_CHUNK_EXPERTS];
+            let total_picks = columns * CHOSEN_EXPERTS;
+            for i in 0..total_picks {
+                let e = unsafe { (&raw const PICKS[i]).read() } as usize;
+                counts[e] += 1;
+            }
+            let mut slot_cursor = 0usize;
+            let mut batch_cursor = 0usize;
+            for e in 0..experts {
+                let count = counts[e] as usize;
+                if count == 0 {
+                    continue;
+                }
+                bases[e] = slot_cursor as u16;
+                let gu_bits = gate_up_scales[e].to_bits();
+                let down_bits = down_scales[e].to_bits();
+                let home = homes[e];
+                let mut offset = 0usize;
+                while offset < count {
+                    let rem = count - offset;
+                    let take = if rem < ROUND_WIDTH { rem } else { ROUND_WIDTH };
+                    let b_at = batch_cursor * CHUNK_BATCH_WORDS;
+                    unsafe {
+                        batch_tasks.as_mut_ptr().add(b_at).write(home);
+                        batch_tasks
+                            .as_mut_ptr()
+                            .add(b_at + 1)
+                            .write((slot_cursor + offset) as u32);
+                        batch_tasks.as_mut_ptr().add(b_at + 2).write(take as u32);
+                        batch_tasks.as_mut_ptr().add(b_at + 3).write(gu_bits);
+                        batch_tasks.as_mut_ptr().add(b_at + 4).write(down_bits);
+                    }
+                    batch_cursor += 1;
+                    offset += ROUND_WIDTH;
+                }
+                slot_cursor += count;
+            }
+            for t in 0..columns {
+                for r in 0..CHOSEN_EXPERTS {
+                    let idx = t * CHOSEN_EXPERTS + r;
+                    let e = unsafe { (&raw const PICKS[idx]).read() } as usize;
+                    let w = unsafe { (&raw const WEIGHTS[idx]).read() };
+                    let pick_slot = bases[e] as usize + written[e] as usize;
+                    written[e] += 1;
+                    unsafe {
+                        slot_tokens.as_mut_ptr().add(pick_slot).write(t as u32);
+                        token_slots.as_mut_ptr().add(idx).write(pick_slot as u32);
+                        token_weights.as_mut_ptr().add(idx).write(w);
+                    }
+                }
+            }
+            unsafe {
+                header.as_mut_ptr().write(batch_cursor as u32);
+                header.as_mut_ptr().add(1).write(columns as u32);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn experts_gate_up_chunk(
+        vram_records: &[u32],
+        pinned_records: &[u32],
+        x: &[f32],
+        header: &[u32],
+        batch_tasks: &[u32],
+        slot_tokens: &[u32],
+        record_bytes: u32,
+        inner: u32,
+        hidden: u32,
+        mut act: DisjointSlice<f32>,
+    ) {
+        static mut FP4: SharedArray<f32, FP4_CODES> = SharedArray::UNINIT;
+        static mut FP8: SharedArray<f32, FP8_CODES> = SharedArray::UNINIT;
+        let batches = header[0] as usize;
+        let inner = inner as usize;
+        let hidden = hidden as usize;
+        let fp4 = unsafe { &raw mut FP4[0] };
+        let fp8 = unsafe { &raw mut FP8[0] };
+        fill_tables(fp4, fp8);
+        thread::sync_threads();
+        let quads = match as_vectors::<F32x4>(x) {
+            Some(quads) => quads,
+            None => return,
+        };
+        let quads_per_column = hidden / FLOATS_PER_QUAD;
+        let lane = warp::lane_id() as usize;
+        let warps = batches * inner;
+        let mut warp_number = thread::index_1d().get() / WARP_SIZE;
+        while warp_number < warps {
+            let batch_idx = warp_number / inner;
+            let row = warp_number % inner;
+            let b_at = batch_idx * CHUNK_BATCH_WORDS;
+            let home = batch_tasks[b_at];
+            let slot_start = batch_tasks[b_at + 1] as usize;
+            let count = batch_tasks[b_at + 2] as usize;
+            let tensor_scale = f32::from_bits(batch_tasks[b_at + 3]);
+            let records = expert_records(home, vram_records, pinned_records);
+            let codes = match as_vectors::<U32x4>(records) {
+                Some(codes) => codes,
+                None => return,
+            };
+            let record = expert_slot(home) * record_bytes as usize;
+            let row_bytes = hidden / CODES_PER_BYTE;
+            let row_blocks = hidden / NVFP4_BLOCK;
+            let scales_at = record + inner * hidden;
+            let gate_vectors = (record + row * row_bytes) / VECTOR_BYTES;
+            let up_vectors = (record + (inner + row) * row_bytes) / VECTOR_BYTES;
+            let gate_scales = scales_at + row * row_blocks;
+            let up_scales = scales_at + (inner + row) * row_blocks;
+            let vectors = row_bytes / VECTOR_BYTES;
+            let mut batch_tokens = [0usize; ROUND_WIDTH];
+            for k in 0..count {
+                batch_tokens[k] = slot_tokens[slot_start + k] as usize;
+            }
+            let mut gate = [0.0f32; ROUND_WIDTH];
+            let mut up = [0.0f32; ROUND_WIDTH];
+            let mut vector = lane;
+            while vector < vectors {
+                let first_quad = vector * QUADS_PER_VECTOR;
+                let gate_block = gate_scales + vector * BLOCKS_PER_VECTOR;
+                let up_block = up_scales + vector * BLOCKS_PER_VECTOR;
+                for k in 0..count {
+                    let column_quad = batch_tokens[k] * quads_per_column + first_quad;
+                    gate[k] += vector_dot(
+                        codes[gate_vectors + vector],
+                        quads,
+                        column_quad,
+                        fp4,
+                        block_scales(fp8, records, gate_block),
+                    );
+                    up[k] += vector_dot(
+                        codes[up_vectors + vector],
+                        quads,
+                        column_quad,
+                        fp4,
+                        block_scales(fp8, records, up_block),
+                    );
+                }
+                vector += WARP_SIZE;
+            }
+            let gate_totals = reduce_columns(gate, count);
+            let up_totals = reduce_columns(up, count);
+            if lane == 0 {
+                for k in 0..count {
+                    let gate_total = gate_totals[k] * tensor_scale;
+                    let up_total = up_totals[k] * tensor_scale;
+                    let value = silu(gate_total) * up_total;
+                    let slot = slot_start + k;
+                    unsafe { act.as_mut_ptr().add(slot * inner + row).write(value) };
+                }
+            }
+            warp_number += thread::gridDim_x() as usize * WARPS_PER_BLOCK;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn experts_down_chunk(
+        vram_records: &[u32],
+        pinned_records: &[u32],
+        act: &[f32],
+        header: &[u32],
+        batch_tasks: &[u32],
+        record_bytes: u32,
+        inner: u32,
+        hidden: u32,
+        mut out: DisjointSlice<f32>,
+    ) {
+        static mut FP4: SharedArray<f32, FP4_CODES> = SharedArray::UNINIT;
+        static mut FP8: SharedArray<f32, FP8_CODES> = SharedArray::UNINIT;
+        let batches = header[0] as usize;
+        let inner = inner as usize;
+        let hidden = hidden as usize;
+        let warps_per_expert = hidden / ROWS_PER_WARP;
+        let fp4 = unsafe { &raw mut FP4[0] };
+        let fp8 = unsafe { &raw mut FP8[0] };
+        fill_tables(fp4, fp8);
+        thread::sync_threads();
+        let quads = match as_vectors::<F32x4>(act) {
+            Some(quads) => quads,
+            None => return,
+        };
+        let lane = warp::lane_id() as usize;
+        let lane_in_half = lane % HALF_WARP;
+        let warps = batches * warps_per_expert;
+        let mut warp_number = thread::index_1d().get() / WARP_SIZE;
+        while warp_number < warps {
+            let batch_idx = warp_number / warps_per_expert;
+            let row = (warp_number % warps_per_expert) * ROWS_PER_WARP + lane / HALF_WARP;
+            let b_at = batch_idx * CHUNK_BATCH_WORDS;
+            let home = batch_tasks[b_at];
+            let slot_start = batch_tasks[b_at + 1] as usize;
+            let count = batch_tasks[b_at + 2] as usize;
+            let tensor_scale = f32::from_bits(batch_tasks[b_at + 4]);
+            let records = expert_records(home, vram_records, pinned_records);
+            let codes = match as_vectors::<U32x4>(records) {
+                Some(codes) => codes,
+                None => return,
+            };
+            let record = expert_slot(home) * record_bytes as usize;
+            let gate_up_codes = inner * hidden;
+            let gate_up_scales = 2 * inner * hidden / NVFP4_BLOCK;
+            let down_codes_at = record + gate_up_codes + gate_up_scales;
+            let down_scales_at = down_codes_at + hidden * inner / CODES_PER_BYTE;
+            let row_bytes = inner / CODES_PER_BYTE;
+            let row_blocks = inner / NVFP4_BLOCK;
+            let code_vectors = (down_codes_at + row * row_bytes) / VECTOR_BYTES;
+            let scales_at = down_scales_at + row * row_blocks;
+            let quads_per_slot = inner / FLOATS_PER_QUAD;
+            let vectors = row_bytes / VECTOR_BYTES;
+            let mut sums = [0.0f32; ROUND_WIDTH];
+            let mut vector = lane_in_half;
+            while vector < vectors {
+                let block = scales_at + vector * BLOCKS_PER_VECTOR;
+                for (k, sum) in sums.iter_mut().take(count).enumerate() {
+                    let slot = slot_start + k;
+                    let first_quad = slot * quads_per_slot + vector * QUADS_PER_VECTOR;
+                    *sum += vector_dot(
+                        codes[code_vectors + vector],
+                        quads,
+                        first_quad,
+                        fp4,
+                        block_scales(fp8, records, block),
+                    );
+                }
+                vector += HALF_WARP;
+            }
+            let totals = reduce_half_columns(sums, count);
+            if lane_in_half == 0 {
+                for (k, total) in totals.iter().take(count).enumerate() {
+                    let slot = slot_start + k;
+                    let value = *total * tensor_scale;
+                    unsafe { out.as_mut_ptr().add(slot * hidden + row).write(value) };
+                }
+            }
+            warp_number += thread::gridDim_x() as usize * WARPS_PER_BLOCK;
+        }
+    }
+
+    #[kernel]
+    pub fn moe_combine_chunk(
+        expert_out: &[f32],
+        token_slots: &[u32],
+        token_weights: &[f32],
+        shared: &[f32],
+        gate_logit: &[f32],
+        mut block: DisjointSlice<f32>,
+    ) {
+        let i = thread::index_1d().get();
+        if i >= block.len() {
+            return;
+        }
+        let hidden = block.len() / gate_logit.len();
+        let token = i / hidden;
+        let dim = i - token * hidden;
+        let mut sum: f32 = 0.0;
+        for r in 0..CHOSEN_EXPERTS {
+            let pick_idx = token * CHOSEN_EXPERTS + r;
+            let slot = token_slots[pick_idx] as usize;
+            let weight = token_weights[pick_idx];
+            sum += weight * expert_out[slot * hidden + dim];
+        }
+        sum += shared[i] * sigmoid(gate_logit[token]);
+        unsafe { *block.as_mut_ptr().add(i) = sum };
+    }
+
+    #[kernel]
+    pub fn kv_append_paged(src: &[f32], position: &[u32], ptrs: &[u64]) {
+        let i = thread::index_1d().get();
+        if i >= src.len() {
+            return;
+        }
+        let pos = position[0] as usize;
+        let base = ptrs[pos >> KV_PAGE_SHIFT];
+        if base == 0 {
+            return;
+        }
+        let at = (pos & KV_PAGE_MASK) * src.len() + i;
+        unsafe { (base as *mut u16).add(at).write(to_f16(src[i])) };
+    }
+
+    #[kernel]
+    pub fn kv_append_paged_columns(src: &[f32], positions: &[u32], ptrs: &[u64]) {
+        let i = thread::index_1d().get();
+        if i >= src.len() {
+            return;
+        }
+        let width = src.len() / positions.len();
+        let column = i / width;
+        if column >= positions.len() {
+            return;
+        }
+        let pos = positions[column] as usize;
+        let base = ptrs[pos >> KV_PAGE_SHIFT];
+        if base == 0 {
+            return;
+        }
+        let local = i - column * width;
+        let at = (pos & KV_PAGE_MASK) * width + local;
+        unsafe { (base as *mut u16).add(at).write(to_f16(src[i])) };
+    }
+
+    #[device]
+    fn fill_score_tile_paged(
+        query_head: *const f32,
+        scores: *mut f32,
+        key_ptrs: &[u64],
+        layout: [usize; 4],
+        tile: [usize; 2],
+        scale: f32,
+    ) {
+        let [head_dim, kv_width, kv_first, within] = layout;
+        let [tile_start, tile_len] = tile;
+        let mut local = within;
+        while local < tile_len {
+            let pos = tile_start + local;
+            let page_base = key_ptrs[pos >> KV_PAGE_SHIFT];
+            let mut score = 0.0f32;
+            if page_base != 0 {
+                let page_ptr = page_base as *const u16;
+                let key_first = (pos & KV_PAGE_MASK) * kv_width + kv_first;
+                let mut dot: f32 = 0.0;
+                for d in 0..head_dim {
+                    let k_val = from_f16(unsafe { *page_ptr.add(key_first + d) });
+                    dot += unsafe { *query_head.add(d) } * k_val;
+                }
+                score = dot * scale;
+            }
+            unsafe { *scores.add(local) = score };
+            local += head_dim;
+        }
+        thread::sync_threads();
+    }
+
+    #[device]
+    fn attend_over_paged_cache(
+        query_head: *const f32,
+        scores: *mut f32,
+        key_ptrs: &[u64],
+        value_ptrs: &[u64],
+        layout: [usize; 4],
+        positions: usize,
+    ) -> f32 {
+        let [head_dim, kv_width, kv_first, within] = layout;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut largest = f32::NEG_INFINITY;
+        let mut tile_start = 0;
+        while tile_start < positions {
+            let remaining = positions - tile_start;
+            let tile_len = if remaining < SCORE_TILE {
+                remaining
+            } else {
+                SCORE_TILE
+            };
+            fill_score_tile_paged(
+                query_head,
+                scores,
+                key_ptrs,
+                layout,
+                [tile_start, tile_len],
+                scale,
+            );
+            for local in 0..tile_len {
+                largest = largest.max(unsafe { *scores.add(local) });
+            }
+            thread::sync_threads();
+            tile_start += SCORE_TILE;
+        }
+        let mut total: f32 = 0.0;
+        let mut acc: f32 = 0.0;
+        let mut tile_start = 0;
+        while tile_start < positions {
+            let remaining = positions - tile_start;
+            let tile_len = if remaining < SCORE_TILE {
+                remaining
+            } else {
+                SCORE_TILE
+            };
+            fill_score_tile_paged(
+                query_head,
+                scores,
+                key_ptrs,
+                layout,
+                [tile_start, tile_len],
+                scale,
+            );
+            for local in 0..tile_len {
+                let pos = tile_start + local;
+                let weight = (unsafe { *scores.add(local) } - largest).exp();
+                total += weight;
+                let v_base = value_ptrs[pos >> KV_PAGE_SHIFT];
+                if v_base != 0 {
+                    let v_ptr = v_base as *const u16;
+                    let v_val = from_f16(unsafe {
+                        *v_ptr.add((pos & KV_PAGE_MASK) * kv_width + kv_first + within)
+                    });
+                    acc += weight * v_val;
+                }
+            }
+            thread::sync_threads();
+            tile_start += SCORE_TILE;
+        }
+        acc / total
+    }
+
+    #[kernel]
+    pub fn attend_paged(
+        query: &[f32],
+        key_ptrs: &[u64],
+        value_ptrs: &[u64],
+        head_dim: u32,
+        kv_width: u32,
+        position: &[u32],
+        mut out: DisjointSlice<f32>,
+    ) {
+        static mut QUERY_HEAD: SharedArray<f32, MAX_HEAD_DIM> = SharedArray::UNINIT;
+        static mut SCORES: SharedArray<f32, SCORE_TILE> = SharedArray::UNINIT;
+        let head = thread::blockIdx_x() as usize;
+        let within = thread::threadIdx_x() as usize;
+        let head_dim = head_dim as usize;
+        let kv_width = kv_width as usize;
+        let heads_per_kv = query.len() / kv_width;
+        let kv_first = head / heads_per_kv * head_dim;
+        let positions = position[0] as usize + 1;
+        unsafe { (&raw mut QUERY_HEAD[within]).write(query[head * head_dim + within]) };
+        thread::sync_threads();
+        let value = attend_over_paged_cache(
+            unsafe { &raw const QUERY_HEAD[0] },
+            unsafe { &raw mut SCORES[0] },
+            key_ptrs,
+            value_ptrs,
+            [head_dim, kv_width, kv_first, within],
+            positions,
+        );
+        unsafe { *out.as_mut_ptr().add(head * head_dim + within) = value };
+    }
+
+    #[kernel]
+    pub fn attend_paged_columns(
+        query: &[f32],
+        key_ptrs: &[u64],
+        value_ptrs: &[u64],
+        head_dim: u32,
+        kv_width: u32,
+        positions: &[u32],
+        mut out: DisjointSlice<f32>,
+    ) {
+        static mut QUERY_HEAD: SharedArray<f32, MAX_HEAD_DIM> = SharedArray::UNINIT;
+        static mut SCORES: SharedArray<f32, SCORE_TILE> = SharedArray::UNINIT;
+        let block = thread::blockIdx_x() as usize;
+        let within = thread::threadIdx_x() as usize;
+        let head_dim = head_dim as usize;
+        let kv_width = kv_width as usize;
+        let columns = positions.len();
+        let width = query.len() / columns;
+        let heads = width / head_dim;
+        let column = block / heads;
+        let head = block % heads;
+        if column >= columns {
+            return;
+        }
+        let heads_per_kv = width / kv_width;
+        let kv_first = head / heads_per_kv * head_dim;
+        let count = positions[column] as usize + 1;
+        unsafe {
+            (&raw mut QUERY_HEAD[within]).write(query[column * width + head * head_dim + within])
+        };
+        thread::sync_threads();
+        let value = attend_over_paged_cache(
+            unsafe { &raw const QUERY_HEAD[0] },
+            unsafe { &raw mut SCORES[0] },
+            key_ptrs,
+            value_ptrs,
+            [head_dim, kv_width, kv_first, within],
+            count,
+        );
+        let at = block * head_dim + within;
+        if at >= out.len() {
+            return;
+        }
+        unsafe { *out.as_mut_ptr().add(at) = value };
+    }
+
+    #[kernel]
+    pub fn kv_append_ring(src: &[f32], position: &[u32], mut cache: DisjointSlice<f32>) {
+        let i = thread::index_1d().get();
+        if i >= src.len() {
+            return;
+        }
+        let ring_slots = cache.len() / src.len();
+        let slot = (position[0] as usize) % ring_slots;
+        let at = slot * src.len() + i;
+        unsafe { *cache.as_mut_ptr().add(at) = src[i] };
+    }
+
+    #[kernel]
+    pub fn kv_append_ring_columns(src: &[f32], positions: &[u32], mut cache: DisjointSlice<f32>) {
+        let i = thread::index_1d().get();
+        if i >= src.len() {
+            return;
+        }
+        let width = src.len() / positions.len();
+        let column = i / width;
+        if column >= positions.len() {
+            return;
+        }
+        let ring_slots = cache.len() / width;
+        let slot = (positions[column] as usize) % ring_slots;
+        let local = i - column * width;
+        let at = slot * width + local;
+        unsafe { *cache.as_mut_ptr().add(at) = src[i] };
+    }
+
+    #[device]
+    fn fill_score_tile_ring(
+        query_head: *const f32,
+        scores: *mut f32,
+        keys: &[f32],
+        layout: [usize; 4],
+        tile: [usize; 3],
+        scale: f32,
+    ) {
+        let [head_dim, kv_width, kv_first, within] = layout;
+        let [tile_start, tile_len, ring_slots] = tile;
+        let mut local = within;
+        while local < tile_len {
+            let slot = (tile_start + local) % ring_slots;
+            let key_first = slot * kv_width + kv_first;
+            let mut dot: f32 = 0.0;
+            for d in 0..head_dim {
+                dot += unsafe { *query_head.add(d) } * keys[key_first + d];
+            }
+            unsafe { *scores.add(local) = dot * scale };
+            local += head_dim;
+        }
+        thread::sync_threads();
+    }
+
+    #[device]
+    fn attend_over_ring(
+        query_head: *const f32,
+        scores: *mut f32,
+        keys: &[f32],
+        values: &[f32],
+        layout: [usize; 4],
+        ring: [usize; 3],
+    ) -> f32 {
+        let [head_dim, kv_width, kv_first, within] = layout;
+        let [first_pos, positions, ring_slots] = ring;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut largest = f32::NEG_INFINITY;
+        let mut offset = 0;
+        while offset < positions {
+            let remaining = positions - offset;
+            let tile_len = if remaining < SCORE_TILE {
+                remaining
+            } else {
+                SCORE_TILE
+            };
+            fill_score_tile_ring(
+                query_head,
+                scores,
+                keys,
+                layout,
+                [first_pos + offset, tile_len, ring_slots],
+                scale,
+            );
+            for local in 0..tile_len {
+                largest = largest.max(unsafe { *scores.add(local) });
+            }
+            thread::sync_threads();
+            offset += SCORE_TILE;
+        }
+        let mut total: f32 = 0.0;
+        let mut acc: f32 = 0.0;
+        let mut offset = 0;
+        while offset < positions {
+            let remaining = positions - offset;
+            let tile_len = if remaining < SCORE_TILE {
+                remaining
+            } else {
+                SCORE_TILE
+            };
+            fill_score_tile_ring(
+                query_head,
+                scores,
+                keys,
+                layout,
+                [first_pos + offset, tile_len, ring_slots],
+                scale,
+            );
+            for local in 0..tile_len {
+                let slot = (first_pos + offset + local) % ring_slots;
+                let weight = (unsafe { *scores.add(local) } - largest).exp();
+                total += weight;
+                acc += weight * values[slot * kv_width + kv_first + within];
+            }
+            thread::sync_threads();
+            offset += SCORE_TILE;
+        }
+        acc / total
+    }
+
+    #[kernel]
+    pub fn attend_ring(
+        query: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        head_dim: u32,
+        kv_width: u32,
+        position: &[u32],
+        mut out: DisjointSlice<f32>,
+    ) {
+        static mut QUERY_HEAD: SharedArray<f32, MAX_HEAD_DIM> = SharedArray::UNINIT;
+        static mut SCORES: SharedArray<f32, SCORE_TILE> = SharedArray::UNINIT;
+        let head = thread::blockIdx_x() as usize;
+        let within = thread::threadIdx_x() as usize;
+        let head_dim = head_dim as usize;
+        let kv_width = kv_width as usize;
+        let heads_per_kv = query.len() / kv_width;
+        let kv_first = head / heads_per_kv * head_dim;
+        let total_pos = position[0] as usize + 1;
+        let first_pos = total_pos.saturating_sub(DFLASH_WINDOW);
+        let positions = total_pos - first_pos;
+        let ring_slots = keys.len() / kv_width;
+        unsafe { (&raw mut QUERY_HEAD[within]).write(query[head * head_dim + within]) };
+        thread::sync_threads();
+        let value = attend_over_ring(
+            unsafe { &raw const QUERY_HEAD[0] },
+            unsafe { &raw mut SCORES[0] },
+            keys,
+            values,
+            [head_dim, kv_width, kv_first, within],
+            [first_pos, positions, ring_slots],
+        );
+        unsafe { *out.as_mut_ptr().add(head * head_dim + within) = value };
+    }
+
+    #[kernel]
+    pub fn attend_ring_columns(
+        query: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        head_dim: u32,
+        kv_width: u32,
+        positions: &[u32],
+        mut out: DisjointSlice<f32>,
+    ) {
+        static mut QUERY_HEAD: SharedArray<f32, MAX_HEAD_DIM> = SharedArray::UNINIT;
+        static mut SCORES: SharedArray<f32, SCORE_TILE> = SharedArray::UNINIT;
+        let block = thread::blockIdx_x() as usize;
+        let within = thread::threadIdx_x() as usize;
+        let head_dim = head_dim as usize;
+        let kv_width = kv_width as usize;
+        let columns = positions.len();
+        let width = query.len() / columns;
+        let heads = width / head_dim;
+        let column = block / heads;
+        let head = block % heads;
+        if column >= columns {
+            return;
+        }
+        let heads_per_kv = width / kv_width;
+        let kv_first = head / heads_per_kv * head_dim;
+        let total_pos = positions[column] as usize + 1;
+        let first_pos = total_pos.saturating_sub(DFLASH_WINDOW);
+        let count = total_pos - first_pos;
+        let ring_slots = keys.len() / kv_width;
+        unsafe {
+            (&raw mut QUERY_HEAD[within]).write(query[column * width + head * head_dim + within])
+        };
+        thread::sync_threads();
+        let value = attend_over_ring(
+            unsafe { &raw const QUERY_HEAD[0] },
+            unsafe { &raw mut SCORES[0] },
+            keys,
+            values,
+            [head_dim, kv_width, kv_first, within],
+            [first_pos, count, ring_slots],
+        );
+        let at = block * head_dim + within;
+        if at >= out.len() {
+            return;
+        }
+        unsafe { *out.as_mut_ptr().add(at) = value };
+    }
+
     #[kernel]
     pub fn mul_sigmoid(core: &[f32], gate: &[f32], mut out: DisjointSlice<f32>) {
         let index = thread::index_1d();
@@ -2874,6 +3638,18 @@ pub struct ExpertWork {
     act: DeviceBuffer<f32>,
     out: DeviceBuffer<f32>,
     counts: HashMap<String, DeviceBuffer<u32>>,
+}
+
+pub struct ExpertChunkWork {
+    header: DeviceBuffer<u32>,
+    batch_tasks: DeviceBuffer<u32>,
+    slot_tokens: DeviceBuffer<u32>,
+    token_slots: DeviceBuffer<u32>,
+    token_weights: DeviceBuffer<f32>,
+    act: DeviceBuffer<f32>,
+    out: DeviceBuffer<f32>,
+    inner: usize,
+    hidden: usize,
 }
 
 #[derive(Default)]
@@ -4024,6 +4800,152 @@ impl Gpu {
             )
         }
         .expect("launch moe_combine");
+    }
+
+    pub fn expert_chunk_work(
+        &self,
+        inner: usize,
+        hidden: usize,
+    ) -> Result<ExpertChunkWork, String> {
+        let header = match DeviceBuffer::<u32>::zeroed(&self.stream, 2) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("allocate chunk header: {e:?}")),
+        };
+        let batch_tasks = match DeviceBuffer::<u32>::zeroed(
+            &self.stream,
+            MAX_CHUNK_BATCHES * CHUNK_BATCH_WORDS,
+        ) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("allocate chunk batch tasks: {e:?}")),
+        };
+        let slot_tokens = match DeviceBuffer::<u32>::zeroed(&self.stream, CHUNK_SLOTS) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("allocate chunk slot tokens: {e:?}")),
+        };
+        let token_slots = match DeviceBuffer::<u32>::zeroed(&self.stream, CHUNK_SLOTS) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("allocate chunk token slots: {e:?}")),
+        };
+        let token_weights = match DeviceBuffer::<f32>::zeroed(&self.stream, CHUNK_SLOTS) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("allocate chunk token weights: {e:?}")),
+        };
+        let act = match DeviceBuffer::<f32>::zeroed(&self.stream, CHUNK_SLOTS * inner) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("allocate chunk expert act: {e:?}")),
+        };
+        let out = match DeviceBuffer::<f32>::zeroed(&self.stream, CHUNK_SLOTS * hidden) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("allocate chunk expert out: {e:?}")),
+        };
+        Ok(ExpertChunkWork {
+            header,
+            batch_tasks,
+            slot_tokens,
+            token_slots,
+            token_weights,
+            act,
+            out,
+            inner,
+            hidden,
+        })
+    }
+
+    pub fn choose_experts_chunk(
+        &self,
+        group: &str,
+        router: &DeviceBuffer<f32>,
+        columns: usize,
+        work: &mut ExpertChunkWork,
+    ) {
+        let layer = self.expert_layer(group);
+        unsafe {
+            self.module.pick_experts_chunk(
+                &self.stream,
+                launch_blocks(1, BLOCK_THREADS),
+                router,
+                &layer.gate_up_scales,
+                &layer.down_scales,
+                &layer.homes,
+                columns as u32,
+                &mut work.header,
+                &mut work.batch_tasks,
+                &mut work.slot_tokens,
+                &mut work.token_slots,
+                &mut work.token_weights,
+            )
+        }
+        .expect("launch pick_experts_chunk");
+    }
+
+    pub fn multiply_experts_chunk(
+        &self,
+        group: &str,
+        x: &DeviceBuffer<f32>,
+        work: &mut ExpertChunkWork,
+    ) {
+        let layer = self.expert_layer(group);
+        let pinned = layer
+            .pinned
+            .as_ref()
+            .map(|records| self.pinned_view(records));
+        let pinned_records = pinned.as_ref().unwrap_or(&self.stand_in);
+        let vram_records = layer.vram.as_ref().unwrap_or(&self.stand_in);
+        unsafe {
+            self.module.experts_gate_up_chunk(
+                &self.stream,
+                launch_blocks(EXPERT_BLOCKS, BLOCK_THREADS),
+                vram_records,
+                pinned_records,
+                x,
+                &work.header,
+                &work.batch_tasks,
+                &work.slot_tokens,
+                layer.record_bytes as u32,
+                work.inner as u32,
+                work.hidden as u32,
+                &mut work.act,
+            )
+        }
+        .expect("launch experts_gate_up_chunk");
+        unsafe {
+            self.module.experts_down_chunk(
+                &self.stream,
+                launch_blocks(EXPERT_BLOCKS, BLOCK_THREADS),
+                vram_records,
+                pinned_records,
+                &work.act,
+                &work.header,
+                &work.batch_tasks,
+                layer.record_bytes as u32,
+                work.inner as u32,
+                work.hidden as u32,
+                &mut work.out,
+            )
+        }
+        .expect("launch experts_down_chunk");
+    }
+
+    pub fn combine_experts_chunk(
+        &self,
+        work: &ExpertChunkWork,
+        shared: &DeviceBuffer<f32>,
+        gate_logit: &DeviceBuffer<f32>,
+        block: &mut DeviceBuffer<f32>,
+    ) {
+        unsafe {
+            self.module.moe_combine_chunk(
+                &self.stream,
+                LaunchConfig::for_num_elems(block.len() as u32),
+                &work.out,
+                &work.token_slots,
+                &work.token_weights,
+                shared,
+                gate_logit,
+                block,
+            )
+        }
+        .expect("launch moe_combine_chunk");
     }
 
     pub fn begin_capture(&self) -> Capture {

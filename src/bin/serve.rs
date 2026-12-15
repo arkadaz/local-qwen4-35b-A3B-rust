@@ -5,9 +5,14 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use local_llm::answer::{Answer, Finish, GpuEngine, Progress, answer, command_of, open_model};
-use local_llm::chat::{Message, Role, Tokenizers, chat_ids, load_tokenizers, too_long};
-use local_llm::gpu::model::GpuModel;
+use local_llm::answer::{
+    Answer, Finish, GpuEngine, Progress, SampleOptions, answer_with, command_of, open_model,
+};
+use local_llm::chat::{Tokenizers, load_tokenizers, too_long};
+use local_llm::tool_calls::{
+    ChatTurn, Qwen4StreamParser, StreamEvent, ToolCall, ToolCallFunction, ToolDef,
+    encode_openai_prompt, normalize_reasoning_effort, parse_full_response,
+};
 use serde::Deserialize;
 use serde_json::{Number, Value, json};
 use std::convert::Infallible;
@@ -20,13 +25,12 @@ use tokenizers::Tokenizer;
 use tokio::runtime::Builder;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tokio_stream::{StreamExt, once};
 
 const ADDRESS: [u8; 4] = [127, 0, 0, 1];
 const PORT: u16 = 8000;
 const MODEL_NAME: &str = "qwen4-35b-a3b-ours";
 const USAGE: &str = "usage: serve [--draft N]";
-const BODY_LIMIT_BYTES: usize = 1_048_576;
+const BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const SAFETY_HEADERS: [(&str, &str); 6] = [
     (
         "content-security-policy",
@@ -51,11 +55,14 @@ struct App {
 struct Job {
     id: u64,
     ids: Vec<u32>,
+    static_prefix_len: Option<usize>,
     max_tokens: Option<usize>,
+    sample: SampleOptions,
     events: UnboundedSender<Event>,
 }
 
 enum Event {
+    Cached(usize),
     Piece(String),
     Done(Answer),
 }
@@ -69,10 +76,25 @@ struct Reply {
 #[derive(Deserialize)]
 struct ChatRequest {
     messages: Vec<RequestMessage>,
+    tools: Option<Vec<Value>>,
+    tool_choice: Option<Value>,
+    reasoning_effort: Option<String>,
+    enable_thinking: Option<bool>,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    seed: Option<u64>,
+    stop: Option<StopParam>,
     stream: Option<bool>,
     stream_options: Option<StreamOptions>,
     max_tokens: Option<Number>,
     max_completion_tokens: Option<Number>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StopParam {
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(Deserialize)]
@@ -84,6 +106,25 @@ struct StreamOptions {
 struct RequestMessage {
     role: String,
     content: Option<Content>,
+    reasoning_content: Option<String>,
+    tool_calls: Option<Vec<RequestToolCall>>,
+    tool_call_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RequestToolCall {
+    #[serde(default)]
+    id: Option<String>,
+    function: Option<RequestToolFunction>,
+    name: Option<String>,
+    arguments: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct RequestToolFunction {
+    name: String,
+    #[serde(default)]
+    arguments: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -101,7 +142,10 @@ struct Part {
 }
 
 struct Parsed {
-    messages: Vec<Message>,
+    turns: Vec<ChatTurn>,
+    tools: Vec<ToolDef>,
+    effort: &'static str,
+    sample: SampleOptions,
     stream: bool,
     include_usage: bool,
     max_tokens: Option<usize>,
@@ -118,53 +162,120 @@ fn parsed_of(request: ChatRequest) -> Result<Parsed, String> {
     if request.messages.is_empty() {
         return Err("messages is empty".to_string());
     }
+    let effort =
+        normalize_reasoning_effort(request.enable_thinking, request.reasoning_effort.as_deref())?;
+    let tool_none = matches!(&request.tool_choice, Some(Value::String(s)) if s == "none");
+    let tools = if tool_none {
+        Vec::new()
+    } else {
+        parse_tools(request.tools)?
+    };
+    let temperature = match request.temperature {
+        Some(t) if !t.is_finite() || t < 0.0 => {
+            return Err(format!("temperature must be >= 0, got {t}"));
+        }
+        Some(t) => t as f32,
+        None => 0.0,
+    };
+    let top_p = match request.top_p {
+        Some(p) if !p.is_finite() || p <= 0.0 || p > 1.0 => {
+            return Err(format!("top_p must be in (0, 1], got {p}"));
+        }
+        Some(p) => p as f32,
+        None => 1.0,
+    };
+    let stop = match request.stop {
+        Some(StopParam::One(s)) => vec![s],
+        Some(StopParam::Many(v)) => v,
+        None => Vec::new(),
+    };
     let include_usage = match request.stream_options {
         Some(options) => options.include_usage == Some(true),
         None => false,
     };
-    match messages_of(request.messages) {
-        Ok(messages) => match limit_of(request.max_completion_tokens, request.max_tokens) {
-            Ok(max_tokens) => Ok(Parsed {
-                messages,
-                stream: request.stream == Some(true),
-                include_usage,
-                max_tokens,
-            }),
-            Err(reason) => Err(reason),
+    let turns = messages_of(request.messages)?;
+    let max_tokens = limit_of(request.max_completion_tokens, request.max_tokens)?;
+    Ok(Parsed {
+        turns,
+        tools,
+        effort,
+        sample: SampleOptions {
+            temperature,
+            top_p,
+            seed: request.seed,
+            stop,
         },
-        Err(reason) => Err(reason),
-    }
+        stream: request.stream == Some(true),
+        include_usage,
+        max_tokens,
+    })
 }
 
-fn messages_of(requests: Vec<RequestMessage>) -> Result<Vec<Message>, String> {
-    let mut messages = Vec::new();
-    let mut failure = None;
-    for request in requests {
-        match message_of(request) {
-            Ok(message) => messages.push(message),
-            Err(reason) => {
-                failure = Some(reason);
-                break;
-            }
+fn parse_tools(raw: Option<Vec<Value>>) -> Result<Vec<ToolDef>, String> {
+    let items = match raw {
+        Some(items) => items,
+        None => return Ok(Vec::new()),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let wrapped = match item.get("function") {
+            Some(_) => item,
+            None => json!({"type": "function", "function": item}),
+        };
+        match serde_json::from_value::<ToolDef>(wrapped) {
+            Ok(tool) => out.push(tool),
+            Err(err) => return Err(format!("invalid tool definition: {err}")),
         }
     }
-    match failure {
-        Some(reason) => Err(reason),
-        None => Ok(messages),
-    }
+    Ok(out)
 }
 
-fn message_of(message: RequestMessage) -> Result<Message, String> {
+fn messages_of(requests: Vec<RequestMessage>) -> Result<Vec<ChatTurn>, String> {
+    let mut turns = Vec::with_capacity(requests.len());
+    for request in requests {
+        turns.push(message_of(request)?);
+    }
+    Ok(turns)
+}
+
+fn message_of(message: RequestMessage) -> Result<ChatTurn, String> {
     let role = match message.role.as_str() {
-        "system" | "developer" => Role::System,
-        "user" => Role::User,
-        "assistant" => Role::Assistant,
+        "system" | "developer" => "system".to_owned(),
+        "user" => "user".to_owned(),
+        "assistant" => "assistant".to_owned(),
+        "tool" => "tool".to_owned(),
         other => return Err(format!("role {other} is not supported")),
     };
-    match parts_of(message.content) {
-        Ok(parts) => Ok(Message { role, parts }),
-        Err(reason) => Err(reason),
+    let parts = parts_of(message.content)?;
+    let content = parts.concat();
+    let reasoning_content = message.reasoning_content.unwrap_or_default();
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = message.tool_calls {
+        for call in calls {
+            let id = call.id.unwrap_or_default();
+            let (name, args_val) = match call.function {
+                Some(fn_obj) => (fn_obj.name, fn_obj.arguments),
+                None => (call.name.unwrap_or_default(), call.arguments),
+            };
+            let arguments = match args_val {
+                Some(Value::String(s)) => s,
+                Some(other) => other.to_string(),
+                None => "{}".to_owned(),
+            };
+            tool_calls.push(ToolCall {
+                id,
+                kind: "function".to_owned(),
+                function: ToolCallFunction { name, arguments },
+            });
+        }
     }
+    Ok(ChatTurn {
+        role,
+        content,
+        reasoning_content,
+        tool_calls,
+        tool_call_id: message.tool_call_id,
+    })
 }
 
 fn parts_of(content: Option<Content>) -> Result<Vec<String>, String> {
@@ -229,12 +340,20 @@ fn whole_limit(name: &str, number: Number) -> Result<Option<usize>, String> {
 fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
+        .route("/models", get(models))
+        .route("/health", get(health))
+        .route("/health/liveliness", get(health))
+        .route("/health/readiness", get(health))
         .route(
             "/v1/chat/completions",
             post(completions).layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES)),
         )
         .layer(axum::middleware::map_response(with_safety_headers))
         .with_state(app)
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"status": "healthy", "model": MODEL_NAME}))
 }
 
 async fn with_safety_headers(mut response: Response) -> Response {
@@ -266,20 +385,47 @@ async fn completions(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Re
         Ok(request) => request,
         Err(message) => return refuse(id, message),
     };
-    let ids = chat_ids(&app.plain, &request.messages);
-    match too_long("conversation", ids.len()) {
+    let encoded =
+        match encode_openai_prompt(&app.plain, &request.turns, &request.tools, request.effort) {
+            Ok(encoded) => encoded,
+            Err(message) => return refuse(id, message),
+        };
+    match too_long("conversation", encoded.ids.len()) {
         Some(message) => refuse(id, message),
-        None => queue_and_answer(&app, id, request, ids).await,
+        None => {
+            queue_and_answer(
+                &app,
+                id,
+                request,
+                encoded.ids,
+                encoded.static_prefix_len,
+                encoded.starts_in_think,
+            )
+            .await
+        }
     }
 }
 
-async fn queue_and_answer(app: &App, id: u64, request: Parsed, ids: Vec<u32>) -> Response {
+async fn queue_and_answer(
+    app: &App,
+    id: u64,
+    request: Parsed,
+    ids: Vec<u32>,
+    static_prefix_len: usize,
+    starts_in_think: bool,
+) -> Response {
     let prompt_tokens = ids.len();
     let (events, received) = tokio::sync::mpsc::unbounded_channel();
     let job = Job {
         id,
         ids,
+        static_prefix_len: if static_prefix_len > 0 {
+            Some(static_prefix_len)
+        } else {
+            None
+        },
         max_tokens: request.max_tokens,
+        sample: request.sample,
         events,
     };
     let reply = Reply {
@@ -289,8 +435,24 @@ async fn queue_and_answer(app: &App, id: u64, request: Parsed, ids: Vec<u32>) ->
     match app.queue.send(job) {
         Err(_) => model_stopped(),
         Ok(()) => match request.stream {
-            true => streamed_answer(reply, prompt_tokens, request.include_usage, received),
-            false => whole_answer(reply, prompt_tokens, received).await,
+            true => streamed_answer(
+                reply,
+                prompt_tokens,
+                request.include_usage,
+                starts_in_think,
+                request.tools,
+                received,
+            ),
+            false => {
+                whole_answer(
+                    reply,
+                    prompt_tokens,
+                    starts_in_think,
+                    request.tools,
+                    received,
+                )
+                .await
+            }
         },
     }
 }
@@ -298,58 +460,149 @@ async fn queue_and_answer(app: &App, id: u64, request: Parsed, ids: Vec<u32>) ->
 async fn whole_answer(
     reply: Reply,
     prompt_tokens: usize,
+    starts_in_think: bool,
+    tools: Vec<ToolDef>,
     mut received: UnboundedReceiver<Event>,
 ) -> Response {
     let mut text = String::new();
+    let mut cached_tokens = 0usize;
     loop {
         match received.recv().await {
+            Some(Event::Cached(cached)) => cached_tokens = cached,
             Some(Event::Piece(piece)) => text.push_str(&piece),
             Some(Event::Done(answer)) => {
-                return Json(completion_json(reply, prompt_tokens, &text, &answer)).into_response();
+                return Json(completion_json(
+                    reply,
+                    prompt_tokens,
+                    cached_tokens,
+                    &text,
+                    starts_in_think,
+                    &tools,
+                    &answer,
+                ))
+                .into_response();
             }
             None => return model_stopped(),
         }
     }
 }
 
+struct SseState {
+    parser: Qwen4StreamParser,
+    cached_tokens: usize,
+    saw_tool_calls: bool,
+}
+
 fn streamed_answer(
     reply: Reply,
     prompt_tokens: usize,
     include_usage: bool,
-    received: UnboundedReceiver<Event>,
+    starts_in_think: bool,
+    tools: Vec<ToolDef>,
+    mut received: UnboundedReceiver<Event>,
 ) -> Response {
-    let role_chunk = once(sse_data(chunk_json(
-        reply,
-        json!({"role": "assistant", "content": ""}),
-        None,
-    )));
-    let chunks = UnboundedReceiverStream::new(received)
-        .map(move |event| chunk_event(reply, prompt_tokens, include_usage, event));
-    let done = once(SseEvent::default().data("[DONE]"));
-    let events = role_chunk
-        .chain(chunks)
-        .chain(done)
-        .map(Ok::<SseEvent, Infallible>);
-    Sse::new(events)
+    let call_prefix = format!("call_{}", reply.id);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
+    tokio::spawn(async move {
+        let mut state = SseState {
+            parser: Qwen4StreamParser::new(starts_in_think, tools, call_prefix),
+            cached_tokens: 0,
+            saw_tool_calls: false,
+        };
+        if tx
+            .send(Ok(sse_data(chunk_json(
+                reply,
+                json!({"role": "assistant", "content": ""}),
+                None,
+            ))))
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            match received.recv().await {
+                Some(Event::Cached(cached)) => state.cached_tokens = cached,
+                Some(Event::Piece(piece)) => {
+                    for ev in state.parser.push(&piece) {
+                        if matches!(ev, StreamEvent::ToolCallStart { .. }) {
+                            state.saw_tool_calls = true;
+                        }
+                        if tx
+                            .send(Ok(sse_data(chunk_json(
+                                reply,
+                                stream_event_delta(ev),
+                                None,
+                            ))))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Some(Event::Done(answer)) => {
+                    for ev in state.parser.finish() {
+                        if matches!(ev, StreamEvent::ToolCallStart { .. }) {
+                            state.saw_tool_calls = true;
+                        }
+                        if tx
+                            .send(Ok(sse_data(chunk_json(
+                                reply,
+                                stream_event_delta(ev),
+                                None,
+                            ))))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let reason = if state.saw_tool_calls && answer.finish == Finish::Stop {
+                        "tool_calls"
+                    } else {
+                        finish_name(&answer.finish)
+                    };
+                    let mut chunk = chunk_json(reply, json!({}), Some(reason));
+                    if include_usage {
+                        chunk["usage"] =
+                            usage_json(prompt_tokens, answer.new_tokens, state.cached_tokens);
+                    }
+                    if tx.send(Ok(sse_data(chunk))).is_err() {
+                        return;
+                    }
+                    let _ = tx.send(Ok(SseEvent::default().data("[DONE]")));
+                    break;
+                }
+                None => break,
+            }
+        }
+    });
+    Sse::new(UnboundedReceiverStream::new(rx))
         .keep_alive(KeepAlive::default())
         .into_response()
 }
 
-fn chunk_event(reply: Reply, prompt_tokens: usize, include_usage: bool, event: Event) -> SseEvent {
-    match event {
-        Event::Piece(piece) => sse_data(chunk_json(reply, json!({"content": piece}), None)),
-        Event::Done(answer) => {
-            let mut chunk = chunk_json(reply, json!({}), Some(finish_name(&answer.finish)));
-            if include_usage {
-                chunk["usage"] = usage_json(prompt_tokens, answer.new_tokens);
-            }
-            sse_data(chunk)
-        }
-    }
-}
-
 fn sse_data(chunk: Value) -> SseEvent {
     SseEvent::default().data(chunk.to_string())
+}
+
+fn stream_event_delta(event: StreamEvent) -> Value {
+    match event {
+        StreamEvent::Content(text) => json!({"content": text}),
+        StreamEvent::Reasoning(text) => json!({"reasoning_content": text}),
+        StreamEvent::ToolCallStart { index, id, name } => json!({
+            "tool_calls": [{
+                "index": index,
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": ""}
+            }]
+        }),
+        StreamEvent::ToolCallArgs { index, arguments } => json!({
+            "tool_calls": [{
+                "index": index,
+                "function": {"arguments": arguments}
+            }]
+        }),
+    }
 }
 
 impl Reply {
@@ -358,15 +611,46 @@ impl Reply {
     }
 }
 
-fn usage_json(prompt_tokens: usize, completion_tokens: usize) -> Value {
-    json!({
+fn usage_json(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> Value {
+    let mut usage = json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens
-    })
+    });
+    if cached_tokens > 0 {
+        usage["prompt_tokens_details"] = json!({"cached_tokens": cached_tokens});
+    }
+    usage
 }
 
-fn completion_json(reply: Reply, prompt_tokens: usize, text: &str, answer: &Answer) -> Value {
+fn completion_json(
+    reply: Reply,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    raw_text: &str,
+    starts_in_think: bool,
+    tools: &[ToolDef],
+    answer: &Answer,
+) -> Value {
+    let call_prefix = format!("call_{}", reply.id);
+    let (content, reasoning, calls) =
+        parse_full_response(raw_text, starts_in_think, tools, &call_prefix);
+    let mut message = json!({
+        "role": "assistant",
+        "content": content,
+    });
+    if let Some(text) = reasoning {
+        message["reasoning_content"] = json!(text);
+    }
+    let has_calls = !calls.is_empty();
+    if has_calls {
+        message["tool_calls"] = json!(calls);
+    }
+    let finish_reason = if has_calls && answer.finish == Finish::Stop {
+        "tool_calls"
+    } else {
+        finish_name(&answer.finish)
+    };
     json!({
         "id": reply.chat_id(),
         "object": "chat.completion",
@@ -374,10 +658,10 @@ fn completion_json(reply: Reply, prompt_tokens: usize, text: &str, answer: &Answ
         "model": MODEL_NAME,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": text},
-            "finish_reason": finish_name(&answer.finish)
+            "message": message,
+            "finish_reason": finish_reason
         }],
-        "usage": usage_json(prompt_tokens, answer.new_tokens)
+        "usage": usage_json(prompt_tokens, answer.new_tokens, cached_tokens)
     })
 }
 
@@ -457,10 +741,25 @@ fn drafts_to_check(words: &[String]) -> Result<usize, String> {
     }
 }
 
-fn answer_job(full: &Tokenizer, model: &GpuModel, drafts: usize, job: &Job) -> Option<Answer> {
-    let mut engine = GpuEngine::with_drafts(model, drafts);
+fn answer_job(full: &Tokenizer, engine: &mut GpuEngine<'_>, job: &Job) -> Option<Answer> {
     let mut show = |progress: Progress| on_progress(job.id, &job.events, progress);
-    answer(full, &job.ids, job.max_tokens, &mut engine, &mut show)
+    match answer_with(
+        full,
+        &job.ids,
+        job.max_tokens,
+        job.static_prefix_len,
+        &job.sample,
+        engine,
+        &mut show,
+    ) {
+        Some((answer, cached)) => {
+            if cached > 0 {
+                let _ = job.events.send(Event::Cached(cached));
+            }
+            Some(answer)
+        }
+        None => None,
+    }
 }
 
 fn finish_job(job: Job, answer: Answer, started: Instant) {
@@ -519,8 +818,9 @@ fn main() {
     });
     eprintln!("ready: http://{address}/v1");
     let server = thread::spawn(move || serve(listener, app));
+    let mut engine = GpuEngine::with_drafts(&model, drafts);
     for job in jobs {
-        run_job(job, |job| answer_job(&full, &model, drafts, job));
+        run_job(job, |job| answer_job(&full, &mut engine, job));
     }
     server.join().expect("the server thread stopped");
 }
@@ -528,8 +828,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, BODY_LIMIT_BYTES, Event, Job, Role, drafts_to_check, on_progress, parse_request,
-        router, run_job,
+        App, BODY_LIMIT_BYTES, Event, Job, drafts_to_check, on_progress, parse_request, router,
+        run_job,
     };
     use axum::Router;
     use axum::body::Body;
@@ -779,7 +1079,9 @@ mod tests {
         let job = Job {
             id: 1,
             ids: vec![1],
+            static_prefix_len: None,
             max_tokens: None,
+            sample: local_llm::answer::SampleOptions::default(),
             events,
         };
         let mut ran = false;
@@ -796,7 +1098,7 @@ mod tests {
         let server = router(app(queue));
         let rows = [
             get("/v1/models"),
-            chat_request(r#"{"messages":[{"role":"tool","content":"x"}]}"#),
+            chat_request(r#"{"messages":[{"role":"critic","content":"x"}]}"#),
             get("/nowhere"),
         ];
         for request in rows {
@@ -841,7 +1143,7 @@ mod tests {
             ),
             (
                 json!({"messages": [{"role": "tool", "content": "x"}]}),
-                Err("role tool is not supported"),
+                Ok(None),
             ),
             (
                 json!({"messages": [{"role": "critic", "content": "x"}]}),
@@ -917,11 +1219,11 @@ mod tests {
         }
         let developer = parse_request(json!({"messages": [{"role": "developer", "content": "x"}]}))
             .expect("developer is a turn");
-        assert!(matches!(developer.messages[0].role, Role::System));
+        assert_eq!(developer.turns[0].role, "system");
         let parts = parse_request(json!({"messages": [{"role": "user", "content": [
             {"type": "text", "text": "Hel"}, {"type": "text", "text": "lo"}]}]}))
         .expect("text parts are a turn");
-        assert_eq!(parts.messages[0].parts, ["Hel", "lo"]);
+        assert_eq!(parts.turns[0].content, "Hello");
     }
 
     fn words_of(words: &[&str]) -> Vec<String> {
@@ -941,5 +1243,62 @@ mod tests {
         for words in other_words {
             assert_eq!(drafts_to_check(&words_of(words)), Err(usage.to_string()));
         }
+    }
+
+    #[test]
+    fn openai_tools_thinking_cached_tokens_and_health_work() {
+        let (queue, jobs) = mpsc::channel();
+        let server = router(app(queue));
+        for path in [
+            "/health",
+            "/health/liveliness",
+            "/health/readiness",
+            "/models",
+        ] {
+            let (status, _, _) = run(send(server.clone(), get(path)));
+            assert_eq!(status, StatusCode::OK, "path {path}");
+        }
+        thread::spawn(move || {
+            let job = jobs.recv().expect("job");
+            assert!(job.static_prefix_len.is_some());
+            job.events.send(Event::Cached(42)).expect("cached");
+            job.events
+                .send(Event::Piece("thinking step</think>\nRunning:\n<tool_call>\n<function=bash>\n<parameter=command>\necho hi\n</parameter>\n</function>\n</tool_call>".to_owned()))
+                .expect("piece");
+            job.events
+                .send(Event::Done(Answer {
+                    finish: Finish::Stop,
+                    new_tokens: 15,
+                    drafted: 0,
+                    accepted: 0,
+                }))
+                .expect("done");
+        });
+        let req = json!({
+            "model": "qwen4-35b-a3b-ours",
+            "reasoning_effort": "low",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+                }
+            }],
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Run echo hi"},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"pwd\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "/tmp"},
+                {"role": "user", "content": "Now echo hi"}
+            ]
+        });
+        let (status, _, text) = run(send(server, chat_request(&req.to_string())));
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("\"reasoning_content\":\"thinking step\""));
+        assert!(text.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(text.contains("\"cached_tokens\":42"));
+        assert!(text.contains("\"name\":\"bash\""));
     }
 }
