@@ -1,0 +1,896 @@
+use axum::Json;
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use local_llm::answer::{Answer, Finish, GpuEngine, Progress, answer, command_of, open_model};
+use local_llm::chat::{Message, Role, Tokenizers, chat_ids, load_tokenizers, too_long};
+use local_llm::gpu::model::GpuModel;
+use serde::Deserialize;
+use serde_json::{Number, Value, json};
+use std::convert::Infallible;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokenizers::Tokenizer;
+use tokio::runtime::Builder;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::{StreamExt, once};
+
+const ADDRESS: [u8; 4] = [127, 0, 0, 1];
+const PORT: u16 = 8000;
+const MODEL_NAME: &str = "qwen4-35b-a3b-ours";
+const USAGE: &str = "usage: serve [--draft N]";
+const BODY_LIMIT_BYTES: usize = 1_048_576;
+const SAFETY_HEADERS: [(&str, &str); 6] = [
+    (
+        "content-security-policy",
+        "default-src 'none'; frame-ancestors 'none'",
+    ),
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "strict-origin-when-cross-origin"),
+    ("cross-origin-opener-policy", "same-origin"),
+    ("cross-origin-resource-policy", "same-origin"),
+    (
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=()",
+    ),
+];
+
+struct App {
+    plain: Tokenizer,
+    queue: mpsc::Sender<Job>,
+    last_id: AtomicU64,
+}
+
+struct Job {
+    id: u64,
+    ids: Vec<u32>,
+    max_tokens: Option<usize>,
+    events: UnboundedSender<Event>,
+}
+
+enum Event {
+    Piece(String),
+    Done(Answer),
+}
+
+#[derive(Clone, Copy)]
+struct Reply {
+    id: u64,
+    created: u64,
+}
+
+#[derive(Deserialize)]
+struct ChatRequest {
+    messages: Vec<RequestMessage>,
+    stream: Option<bool>,
+    max_tokens: Option<Number>,
+    max_completion_tokens: Option<Number>,
+}
+
+#[derive(Deserialize)]
+struct RequestMessage {
+    role: String,
+    content: Option<Content>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Content {
+    Text(String),
+    Parts(Vec<Part>),
+}
+
+#[derive(Deserialize)]
+struct Part {
+    #[serde(rename = "type")]
+    kind: String,
+    text: Option<String>,
+}
+
+struct Parsed {
+    messages: Vec<Message>,
+    stream: bool,
+    max_tokens: Option<usize>,
+}
+
+fn parse_request(body: Value) -> Result<Parsed, String> {
+    match serde_json::from_value::<ChatRequest>(body) {
+        Ok(request) => parsed_of(request),
+        Err(reason) => Err(reason.to_string()),
+    }
+}
+
+fn parsed_of(request: ChatRequest) -> Result<Parsed, String> {
+    if request.messages.is_empty() {
+        return Err("messages is empty".to_string());
+    }
+    match messages_of(request.messages) {
+        Ok(messages) => match limit_of(request.max_completion_tokens, request.max_tokens) {
+            Ok(max_tokens) => Ok(Parsed {
+                messages,
+                stream: request.stream == Some(true),
+                max_tokens,
+            }),
+            Err(reason) => Err(reason),
+        },
+        Err(reason) => Err(reason),
+    }
+}
+
+fn messages_of(requests: Vec<RequestMessage>) -> Result<Vec<Message>, String> {
+    let mut messages = Vec::new();
+    let mut failure = None;
+    for request in requests {
+        match message_of(request) {
+            Ok(message) => messages.push(message),
+            Err(reason) => {
+                failure = Some(reason);
+                break;
+            }
+        }
+    }
+    match failure {
+        Some(reason) => Err(reason),
+        None => Ok(messages),
+    }
+}
+
+fn message_of(message: RequestMessage) -> Result<Message, String> {
+    let role = match message.role.as_str() {
+        "system" | "developer" => Role::System,
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        other => return Err(format!("role {other} is not supported")),
+    };
+    match parts_of(message.content) {
+        Ok(parts) => Ok(Message { role, parts }),
+        Err(reason) => Err(reason),
+    }
+}
+
+fn parts_of(content: Option<Content>) -> Result<Vec<String>, String> {
+    match content {
+        None => Ok(Vec::new()),
+        Some(Content::Text(text)) => Ok(vec![text]),
+        Some(Content::Parts(parts)) => texts_of(parts),
+    }
+}
+
+fn texts_of(parts: Vec<Part>) -> Result<Vec<String>, String> {
+    let mut texts = Vec::new();
+    let mut failure = None;
+    for part in parts {
+        match text_of(part) {
+            Ok(text) => texts.push(text),
+            Err(reason) => {
+                failure = Some(reason);
+                break;
+            }
+        }
+    }
+    match failure {
+        Some(reason) => Err(reason),
+        None => Ok(texts),
+    }
+}
+
+fn text_of(part: Part) -> Result<String, String> {
+    if part.kind != "text" {
+        return Err(format!("{} is not supported", part.kind));
+    }
+    match part.text {
+        Some(text) => Ok(text),
+        None => Err("a text part has no text".to_string()),
+    }
+}
+
+fn limit_of(
+    max_completion_tokens: Option<Number>,
+    max_tokens: Option<Number>,
+) -> Result<Option<usize>, String> {
+    match (max_completion_tokens, max_tokens) {
+        (Some(number), _) => whole_limit("max_completion_tokens", number),
+        (None, Some(number)) => whole_limit("max_tokens", number),
+        (None, None) => Ok(None),
+    }
+}
+
+fn whole_limit(name: &str, number: Number) -> Result<Option<usize>, String> {
+    let refusal = format!("{name} must be a whole number of 1 or more, got {number}");
+    let count = match number.as_u64() {
+        Some(count) => count,
+        None => return Err(refusal),
+    };
+    match usize::try_from(count) {
+        Ok(count) if count >= 1 => Ok(Some(count)),
+        _ => Err(refusal),
+    }
+}
+
+fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/v1/models", get(models))
+        .route(
+            "/v1/chat/completions",
+            post(completions).layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES)),
+        )
+        .layer(axum::middleware::map_response(with_safety_headers))
+        .with_state(app)
+}
+
+async fn with_safety_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    for (name, value) in SAFETY_HEADERS {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    response
+}
+
+async fn models() -> Json<Value> {
+    Json(json!({
+        "object": "list",
+        "data": [{
+            "id": MODEL_NAME,
+            "object": "model",
+            "created": now_seconds(),
+            "owned_by": "local"
+        }]
+    }))
+}
+
+async fn completions(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
+    let id = app.last_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let request = match parse_request(body) {
+        Ok(request) => request,
+        Err(message) => return refuse(id, message),
+    };
+    let ids = chat_ids(&app.plain, &request.messages);
+    match too_long("conversation", ids.len()) {
+        Some(message) => refuse(id, message),
+        None => queue_and_answer(&app, id, request, ids).await,
+    }
+}
+
+async fn queue_and_answer(app: &App, id: u64, request: Parsed, ids: Vec<u32>) -> Response {
+    let prompt_tokens = ids.len();
+    let (events, received) = tokio::sync::mpsc::unbounded_channel();
+    let job = Job {
+        id,
+        ids,
+        max_tokens: request.max_tokens,
+        events,
+    };
+    let reply = Reply {
+        id,
+        created: now_seconds(),
+    };
+    match app.queue.send(job) {
+        Err(_) => model_stopped(),
+        Ok(()) => match request.stream {
+            true => streamed_answer(reply, received),
+            false => whole_answer(reply, prompt_tokens, received).await,
+        },
+    }
+}
+
+async fn whole_answer(
+    reply: Reply,
+    prompt_tokens: usize,
+    mut received: UnboundedReceiver<Event>,
+) -> Response {
+    let mut text = String::new();
+    loop {
+        match received.recv().await {
+            Some(Event::Piece(piece)) => text.push_str(&piece),
+            Some(Event::Done(answer)) => {
+                return Json(completion_json(reply, prompt_tokens, &text, &answer)).into_response();
+            }
+            None => return model_stopped(),
+        }
+    }
+}
+
+fn streamed_answer(reply: Reply, received: UnboundedReceiver<Event>) -> Response {
+    let role_chunk = once(sse_data(chunk_json(
+        reply,
+        json!({"role": "assistant", "content": ""}),
+        None,
+    )));
+    let chunks = UnboundedReceiverStream::new(received).map(move |event| chunk_event(reply, event));
+    let done = once(SseEvent::default().data("[DONE]"));
+    let events = role_chunk
+        .chain(chunks)
+        .chain(done)
+        .map(Ok::<SseEvent, Infallible>);
+    Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn chunk_event(reply: Reply, event: Event) -> SseEvent {
+    match event {
+        Event::Piece(piece) => sse_data(chunk_json(reply, json!({"content": piece}), None)),
+        Event::Done(answer) => sse_data(chunk_json(
+            reply,
+            json!({}),
+            Some(finish_name(&answer.finish)),
+        )),
+    }
+}
+
+fn sse_data(chunk: Value) -> SseEvent {
+    SseEvent::default().data(chunk.to_string())
+}
+
+impl Reply {
+    fn chat_id(self) -> String {
+        format!("chatcmpl-{}", self.id)
+    }
+}
+
+fn completion_json(reply: Reply, prompt_tokens: usize, text: &str, answer: &Answer) -> Value {
+    json!({
+        "id": reply.chat_id(),
+        "object": "chat.completion",
+        "created": reply.created,
+        "model": MODEL_NAME,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": text},
+            "finish_reason": finish_name(&answer.finish)
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": answer.new_tokens,
+            "total_tokens": prompt_tokens + answer.new_tokens
+        }
+    })
+}
+
+fn chunk_json(reply: Reply, delta: Value, finish_reason: Option<&str>) -> Value {
+    json!({
+        "id": reply.chat_id(),
+        "object": "chat.completion.chunk",
+        "created": reply.created,
+        "model": MODEL_NAME,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+    })
+}
+
+fn finish_name(finish: &Finish) -> &'static str {
+    match finish {
+        Finish::Stop => "stop",
+        Finish::Length => "length",
+    }
+}
+
+fn error_response(status: StatusCode, kind: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": {"message": message, "type": kind}})),
+    )
+        .into_response()
+}
+
+fn refuse(id: u64, message: String) -> Response {
+    eprintln!("request {id}: refused: {message:?}");
+    error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+}
+
+fn model_stopped() -> Response {
+    error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "server_error",
+        "the model stopped",
+    )
+}
+
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_secs()
+}
+
+fn on_progress(job_id: u64, events: &UnboundedSender<Event>, progress: Progress) -> bool {
+    match progress {
+        Progress::Read { done, total } => {
+            eprintln!("request {job_id}: reading the question: {done} of {total} tokens");
+            !events.is_closed()
+        }
+        Progress::Token { .. } => !events.is_closed(),
+        Progress::Piece(piece) => events.send(Event::Piece(piece.to_string())).is_ok(),
+    }
+}
+
+fn run_job(job: Job, respond: impl FnOnce(&Job) -> Option<Answer>) {
+    let started = Instant::now();
+    let answered = match job.events.is_closed() {
+        true => None,
+        false => respond(&job),
+    };
+    match answered {
+        Some(answer) => finish_job(job, answer, started),
+        None => eprintln!("request {}: the client left", job.id),
+    }
+}
+
+fn drafts_to_check(words: &[String]) -> Result<usize, String> {
+    match command_of(words) {
+        Ok(line) if line.words.is_empty() => Ok(line.drafts),
+        Ok(_) => Err(USAGE.to_string()),
+        Err(reason) => Err(reason),
+    }
+}
+
+fn answer_job(full: &Tokenizer, model: &GpuModel, drafts: usize, job: &Job) -> Option<Answer> {
+    let mut engine = GpuEngine::with_drafts(model, drafts);
+    let mut show = |progress: Progress| on_progress(job.id, &job.events, progress);
+    answer(full, &job.ids, job.max_tokens, &mut engine, &mut show)
+}
+
+fn finish_job(job: Job, answer: Answer, started: Instant) {
+    let summary = format!(
+        "request {}: done, {} new tokens, {}, {:.1} s",
+        job.id,
+        answer.new_tokens,
+        finish_name(&answer.finish),
+        started.elapsed().as_secs_f64()
+    );
+    match job.events.send(Event::Done(answer)) {
+        Ok(()) => eprintln!("{summary}"),
+        Err(_) => eprintln!("request {}: the client left", job.id),
+    }
+}
+
+fn serve(listener: TcpListener, app: Arc<App>) {
+    let runtime = Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("start the server runtime");
+    runtime.block_on(async {
+        listener
+            .set_nonblocking(true)
+            .expect("make the listener non-blocking");
+        let listener =
+            tokio::net::TcpListener::from_std(listener).expect("hand the listener to tokio");
+        axum::serve(listener, router(app))
+            .await
+            .expect("serve requests");
+    });
+}
+
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let drafts = match drafts_to_check(&words) {
+        Ok(drafts) => drafts,
+        Err(reason) => {
+            eprintln!("{reason}");
+            std::process::exit(1);
+        }
+    };
+    let address = SocketAddr::from((ADDRESS, PORT));
+    let listener = match TcpListener::bind(address) {
+        Ok(listener) => listener,
+        Err(reason) => panic!("listen on {address}: {reason}"),
+    };
+    eprintln!("opening the model");
+    let Tokenizers { plain, full } = load_tokenizers();
+    let model = open_model().expect("open our model");
+    let (queue, jobs) = mpsc::channel();
+    let app = Arc::new(App {
+        plain,
+        queue,
+        last_id: AtomicU64::new(0),
+    });
+    eprintln!("ready: http://{address}/v1");
+    let server = thread::spawn(move || serve(listener, app));
+    for job in jobs {
+        run_job(job, |job| answer_job(&full, &model, drafts, job));
+    }
+    server.join().expect("the server thread stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        App, BODY_LIMIT_BYTES, Event, Job, Role, drafts_to_check, on_progress, parse_request,
+        router, run_job,
+    };
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use local_llm::answer::{Answer, Finish, Progress};
+    use local_llm::chat::load_tokenizers;
+    use serde_json::{Value, json};
+    use std::future::Future;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use tower::ServiceExt;
+
+    const FRANCE: &str = r#"{"messages":[{"role":"user","content":"Reply with one word: what is the capital of France?"}],"max_tokens":1}"#;
+    const SAFE_HEADERS: [(&str, &str); 6] = [
+        (
+            "content-security-policy",
+            "default-src 'none'; frame-ancestors 'none'",
+        ),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "strict-origin-when-cross-origin"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+        (
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=()",
+        ),
+    ];
+
+    fn run<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build the test runtime")
+            .block_on(future)
+    }
+
+    fn app(queue: mpsc::Sender<Job>) -> Arc<App> {
+        Arc::new(App {
+            plain: load_tokenizers().plain,
+            queue,
+            last_id: AtomicU64::new(0),
+        })
+    }
+
+    fn chat_request(body: &str) -> Request<Body> {
+        Request::post("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("build the request")
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::get(uri)
+            .body(Body::empty())
+            .expect("build the request")
+    }
+
+    async fn send(router: Router, request: Request<Body>) -> (StatusCode, HeaderMap, String) {
+        let response = router.oneshot(request).await.expect("the router answers");
+        let (parts, body) = response.into_parts();
+        let bytes = body.collect().await.expect("read the answer").to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).expect("the answer is text");
+        (parts.status, parts.headers, text)
+    }
+
+    fn fake_model(
+        jobs: mpsc::Receiver<Job>,
+        pieces: &'static [&'static str],
+        finish: Finish,
+        new_tokens: usize,
+    ) {
+        thread::spawn(move || {
+            let job = jobs.recv().expect("a job arrives");
+            for piece in pieces {
+                job.events
+                    .send(Event::Piece(piece.to_string()))
+                    .expect("the reply is open");
+            }
+            job.events
+                .send(Event::Done(Answer {
+                    finish,
+                    new_tokens,
+                    drafted: 0,
+                    accepted: 0,
+                }))
+                .expect("the reply is open");
+        });
+    }
+
+    fn without_created(value: &mut Value) {
+        let created = value.as_object_mut().expect("an object").remove("created");
+        assert!(
+            matches!(created, Some(Value::Number(_))),
+            "created is a number of seconds"
+        );
+    }
+
+    fn chunk(delta: Value, finish_reason: Value) -> Value {
+        json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "model": "qwen4-35b-a3b-ours",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+        })
+    }
+
+    #[test]
+    fn a_whole_answer_has_the_openai_shape() {
+        let (queue, jobs) = mpsc::channel();
+        fake_model(jobs, &["Paris"], Finish::Length, 1);
+        let (status, _, text) = run(send(router(app(queue)), chat_request(FRANCE)));
+        assert_eq!(status, StatusCode::OK);
+        let mut value: Value = serde_json::from_str(&text).expect("the answer is JSON");
+        without_created(&mut value);
+        assert_eq!(
+            value,
+            json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "model": "qwen4-35b-a3b-ours",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Paris"},
+                    "finish_reason": "length"
+                }],
+                "usage": {"prompt_tokens": 35, "completion_tokens": 1, "total_tokens": 36}
+            })
+        );
+    }
+
+    #[test]
+    fn a_streamed_answer_is_chunks_then_done() {
+        let (queue, jobs) = mpsc::channel();
+        fake_model(jobs, &["Pa", "ris"], Finish::Stop, 2);
+        let body = r#"{"messages":[{"role":"user","content":"Capital of France?"}],"stream":true}"#;
+        let (status, _, text) = run(send(router(app(queue)), chat_request(body)));
+        assert_eq!(status, StatusCode::OK);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
+        assert_eq!(lines.last(), Some(&"[DONE]"));
+        let mut chunks: Vec<Value> = lines[..lines.len() - 1]
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("each chunk is JSON"))
+            .collect();
+        for chunk in &mut chunks {
+            without_created(chunk);
+        }
+        assert_eq!(
+            chunks,
+            [
+                chunk(json!({"role": "assistant", "content": ""}), Value::Null),
+                chunk(json!({"content": "Pa"}), Value::Null),
+                chunk(json!({"content": "ris"}), Value::Null),
+                chunk(json!({}), json!("stop")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_request_gets_the_error_body_and_never_reaches_the_model() {
+        let (queue, jobs) = mpsc::channel();
+        let server = router(app(queue));
+        let rows = [
+            (
+                json!({"messages": [{"role": "tool", "content": "x"}]}),
+                "role tool is not supported",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "word ".repeat(4000)}]}),
+                "the limit is 2048",
+            ),
+        ];
+        for (body, want) in rows {
+            let (status, _, text) = run(send(server.clone(), chat_request(&body.to_string())));
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let error: Value = serde_json::from_str(&text).expect("the error is JSON");
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            let message = error["error"]["message"].as_str().expect("a message");
+            assert!(message.contains(want), "{message}");
+            assert!(jobs.try_recv().is_err(), "the model got a job for {body}");
+        }
+    }
+
+    #[test]
+    fn a_body_over_1_mb_is_413_and_a_body_that_is_not_json_is_refused() {
+        let (queue, _jobs) = mpsc::channel();
+        let big = format!(
+            r#"{{"messages":[{{"role":"user","content":"{}"}}]}}"#,
+            "a".repeat(BODY_LIMIT_BYTES)
+        );
+        let server = router(app(queue));
+        let (status, _, _) = run(send(server.clone(), chat_request(&big)));
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let (status, _, _) = run(send(server, chat_request("not json")));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_dropped_reply_stops_the_run() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        assert!(on_progress(1, &events, Progress::Piece("Paris")));
+        assert!(matches!(received.try_recv(), Ok(Event::Piece(text)) if text == "Paris"));
+        assert!(on_progress(1, &events, Progress::Token { count: 1 }));
+        drop(received);
+        assert!(!on_progress(
+            1,
+            &events,
+            Progress::Read { done: 1, total: 2 }
+        ));
+        assert!(!on_progress(1, &events, Progress::Token { count: 1 }));
+        assert!(!on_progress(1, &events, Progress::Piece("Paris")));
+    }
+
+    #[test]
+    fn a_job_whose_client_left_is_not_run() {
+        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+        drop(received);
+        let job = Job {
+            id: 1,
+            ids: vec![1],
+            max_tokens: None,
+            events,
+        };
+        let mut ran = false;
+        run_job(job, |_| {
+            ran = true;
+            None
+        });
+        assert!(!ran);
+    }
+
+    #[test]
+    fn every_answer_carries_the_headers_and_no_cors() {
+        let (queue, _jobs) = mpsc::channel();
+        let server = router(app(queue));
+        let rows = [
+            get("/v1/models"),
+            chat_request(r#"{"messages":[{"role":"tool","content":"x"}]}"#),
+            get("/nowhere"),
+        ];
+        for request in rows {
+            let (_, headers, _) = run(send(server.clone(), request));
+            for (name, value) in SAFE_HEADERS {
+                assert_eq!(headers[name], value, "{name}");
+            }
+            assert!(headers.get("access-control-allow-origin").is_none());
+        }
+    }
+
+    #[test]
+    fn the_model_list_has_the_one_model() {
+        let (queue, _jobs) = mpsc::channel();
+        let (status, _, text) = run(send(router(app(queue)), get("/v1/models")));
+        assert_eq!(status, StatusCode::OK);
+        let mut list: Value = serde_json::from_str(&text).expect("the list is JSON");
+        without_created(&mut list["data"][0]);
+        assert_eq!(
+            list,
+            json!({
+                "object": "list",
+                "data": [{"id": "qwen4-35b-a3b-ours", "object": "model", "owned_by": "local"}]
+            })
+        );
+    }
+
+    #[test]
+    fn a_request_is_parsed_or_refused_with_its_reason() {
+        let rows: Vec<(Value, Result<Option<usize>, &str>)> = vec![
+            (json!([1]), Err("invalid type")),
+            (json!({"stream": true}), Err("missing field `messages`")),
+            (json!({"messages": "hi"}), Err("invalid type")),
+            (json!({"messages": []}), Err("messages is empty")),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "stream": "yes"}),
+                Err("invalid type"),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": "5"}),
+                Err("invalid type"),
+            ),
+            (
+                json!({"messages": [{"role": "tool", "content": "x"}]}),
+                Err("role tool is not supported"),
+            ),
+            (
+                json!({"messages": [{"role": "critic", "content": "x"}]}),
+                Err("role critic is not supported"),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}),
+                Err("image_url is not supported"),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": [{"type": "text"}]}]}),
+                Err("a text part has no text"),
+            ),
+            (json!({"messages": [{"role": "user"}]}), Ok(None)),
+            (
+                json!({"messages": [{"role": "user", "content": null}]}),
+                Ok(None),
+            ),
+            (
+                json!({"messages": [{"role": "system", "content": "x"}]}),
+                Ok(None),
+            ),
+            (
+                json!({"messages": [{"role": "assistant", "content": "x"}]}),
+                Ok(None),
+            ),
+            (
+                json!({"messages": [{"role": "developer", "content": "x"}]}),
+                Ok(None),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": null}),
+                Ok(None),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1}),
+                Ok(Some(1)),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "max_completion_tokens": 3, "max_tokens": 7}),
+                Ok(Some(3)),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "max_completion_tokens": null, "max_tokens": 4}),
+                Ok(Some(4)),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "max_completion_tokens": 0}),
+                Err("max_completion_tokens must be a whole number of 1 or more, got 0"),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": -1}),
+                Err("max_tokens must be a whole number of 1 or more, got -1"),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1.5}),
+                Err("max_tokens must be a whole number of 1 or more, got 1.5"),
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "Hel"}, {"type": "text", "text": "lo"}]}]}),
+                Ok(None),
+            ),
+        ];
+        for (body, want) in rows {
+            let got = parse_request(body.clone()).map(|parsed| parsed.max_tokens);
+            match want {
+                Ok(limit) => assert_eq!(got, Ok(limit), "{body}"),
+                Err(reason) => assert!(
+                    matches!(&got, Err(text) if text.contains(reason)),
+                    "{body} gave {got:?}"
+                ),
+            }
+        }
+        let developer = parse_request(json!({"messages": [{"role": "developer", "content": "x"}]}))
+            .expect("developer is a turn");
+        assert!(matches!(developer.messages[0].role, Role::System));
+        let parts = parse_request(json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Hel"}, {"type": "text", "text": "lo"}]}]}))
+        .expect("text parts are a turn");
+        assert_eq!(parts.messages[0].parts, ["Hel", "lo"]);
+    }
+
+    fn words_of(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn serve_takes_the_draft_flag_and_no_other_word() {
+        assert_eq!(drafts_to_check(&words_of(&[])), Ok(7));
+        assert_eq!(drafts_to_check(&words_of(&["--draft", "3"])), Ok(3));
+        assert_eq!(
+            drafts_to_check(&words_of(&["--draft", "8"])),
+            Err("--draft must be a whole number from 0 to 7, got \"8\"".to_string())
+        );
+        let usage = "usage: serve [--draft N]";
+        let other_words: [&[&str]; 3] = [&["hello"], &["--draft", "3", "hello"], &["--draft=3"]];
+        for words in other_words {
+            assert_eq!(drafts_to_check(&words_of(words)), Err(usage.to_string()));
+        }
+    }
+}

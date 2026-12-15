@@ -1,0 +1,8 @@
+.codegraph/
+.oxide-artifacts/
+*.oxide-pipeline.lock
+/*.ll
+/*.ptx
+/target/
+/v18t1-*
+.pi/

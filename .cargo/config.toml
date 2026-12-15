@@ -1,0 +1,5 @@
+[env]
+RUSTC_BOOTSTRAP = "1"
+
+[build]
+target-dir = "/home/user/target/local-llm"

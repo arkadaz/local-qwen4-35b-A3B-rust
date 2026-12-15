@@ -1,0 +1,14 @@
+---
+name: codemap-says-fatal
+description: building the code map prints "fatal: not a git repository"; the map is still written
+about: docs/agent/codemap.mjs
+source: planner, 2026-12-11: the code map line printed the message, exited 0, and wrote a 135-line docs/agent/codemap.md
+since: v1
+---
+
+`node docs/agent/codemap.mjs` asks `git check-attr` which files are generated or vendored, and git answers "fatal: not a git repository".
+
+Why: the project has no git repository, so no file is marked.
+Instead: ignore the message. The map is complete when the command exits 0.
+
+Links: because [[no-git]]
