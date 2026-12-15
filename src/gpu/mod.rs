@@ -1147,6 +1147,314 @@ pub mod kernels {
         }
     }
 
+    const TILE_ROWS: usize = 16;
+    const HALF_TILE_ROWS: usize = 8;
+    const LANES_PER_COLUMN: usize = 4;
+    pub const TILE_VALUES: usize = 64;
+
+    #[derive(Clone, Copy)]
+    struct TileRun {
+        first: u32,
+        second: u32,
+        scale: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct TileMatrix {
+        codes: usize,
+        row_bytes: usize,
+        scales: usize,
+        row_blocks: usize,
+    }
+
+    fn tile_run(
+        records: &[u32],
+        matrix: TileMatrix,
+        row: usize,
+        group: usize,
+        quad: usize,
+    ) -> TileRun {
+        let codes_at = matrix.codes
+            + row * matrix.row_bytes
+            + group * TILE_VALUES / CODES_PER_BYTE
+            + quad * NVFP4_BLOCK / CODES_PER_BYTE;
+        let scale_at =
+            matrix.scales + row * matrix.row_blocks + group * TILE_VALUES / NVFP4_BLOCK + quad;
+        TileRun {
+            first: records[codes_at / WORD_BYTES],
+            second: records[codes_at / WORD_BYTES + 1],
+            scale: from_fp8(byte_at(records, scale_at)),
+        }
+    }
+
+    fn run_pair(run: TileRun, byte: usize) -> u32 {
+        let word = if byte < WORD_BYTES {
+            run.first
+        } else {
+            run.second
+        };
+        let codes = (word >> (8 * (byte % WORD_BYTES))) as u8;
+        let low = from_fp4(codes & CODE_MASK) * run.scale;
+        let high = from_fp4(codes >> CODE_BITS) * run.scale;
+        cuda_device::convert::cvt_f16x2_f32(low, high)
+    }
+
+    fn k16_product(lo: TileRun, hi: TileRun, byte: usize, b: [u32; 2]) -> [f32; 4] {
+        let a = [
+            run_pair(lo, byte),
+            run_pair(hi, byte),
+            run_pair(lo, byte + 1),
+            run_pair(hi, byte + 1),
+        ];
+        unsafe { cuda_device::wmma::mma_m16n8k16_f32_f16([0.0; 4], a, b) }
+    }
+
+    fn group_sums(lo: TileRun, hi: TileRun, b: [[u32; 2]; 4]) -> [f32; 4] {
+        let c0 = k16_product(lo, hi, 0, b[0]);
+        let c1 = k16_product(lo, hi, 2, b[1]);
+        let c2 = k16_product(lo, hi, 4, b[2]);
+        let c3 = k16_product(lo, hi, 6, b[3]);
+        [
+            (c0[0] + c1[0]) + (c2[0] + c3[0]),
+            (c0[1] + c1[1]) + (c2[1] + c3[1]),
+            (c0[2] + c1[2]) + (c2[2] + c3[2]),
+            (c0[3] + c1[3]) + (c2[3] + c3[3]),
+        ]
+    }
+
+    fn add_group(total: [f32; 4], group: [f32; 4]) -> [f32; 4] {
+        [
+            total[0] + group[0],
+            total[1] + group[1],
+            total[2] + group[2],
+            total[3] + group[3],
+        ]
+    }
+
+    fn activation_pair(x: &[f32], start: Option<usize>, at: usize) -> u32 {
+        match start {
+            Some(start) => cuda_device::convert::cvt_f16x2_f32(x[start + at], x[start + at + 1]),
+            None => 0,
+        }
+    }
+
+    fn activation_fragment(x: &[f32], start: Option<usize>, at: usize) -> [u32; 2] {
+        [
+            activation_pair(x, start, at),
+            activation_pair(x, start, at + 2),
+        ]
+    }
+
+    fn group_fragments(x: &[f32], start: Option<usize>, first: usize) -> [[u32; 2]; 4] {
+        [
+            activation_fragment(x, start, first),
+            activation_fragment(x, start, first + 4),
+            activation_fragment(x, start, first + 8),
+            activation_fragment(x, start, first + 12),
+        ]
+    }
+
+    fn gated(gate: f32, up: f32, scale: f32) -> f32 {
+        silu(gate * scale) * (up * scale)
+    }
+
+    fn store_element(
+        target: &mut DisjointSlice<f32>,
+        plan: &[u32],
+        distinct_expert: usize,
+        column: usize,
+        row: usize,
+        width: usize,
+        value: f32,
+    ) {
+        let rank = plan[PLAN_RANKS + distinct_expert * ROUND_WIDTH + column];
+        if rank != NO_RANK {
+            let at = (column * CHOSEN_EXPERTS + rank as usize) * width + row;
+            if at < target.len() {
+                unsafe { target.as_mut_ptr().add(at).write(value) };
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn experts_gate_up_tiles(
+        vram_records: &[u32],
+        pinned_records: &[u32],
+        x: &[f32],
+        plan: &[u32],
+        factors: &[f32],
+        record_bytes: u32,
+        mut act: DisjointSlice<f32>,
+    ) {
+        let distinct = plan[PLAN_COUNT] as usize;
+        let inner = act.len() / MOST_DISTINCT;
+        let columns = plan[PLAN_COLUMNS] as usize;
+        let hidden = x.len() / columns;
+        let lane = warp::lane_id() as usize;
+        let lane_column = lane / LANES_PER_COLUMN;
+        let quad = lane % LANES_PER_COLUMN;
+        let start = if lane_column < columns {
+            Some(lane_column * hidden)
+        } else {
+            None
+        };
+        let tiles = inner / TILE_ROWS;
+        let warps = distinct * tiles;
+        let mut warp_number = thread::index_1d().get() / WARP_SIZE;
+        while warp_number < warps {
+            let distinct_expert = warp_number / tiles;
+            let tile_row = (warp_number % tiles) * TILE_ROWS;
+            let home = plan[PLAN_HOMES + distinct_expert];
+            let records = expert_records(home, vram_records, pinned_records);
+            let record = expert_slot(home) * record_bytes as usize;
+            let matrix = TileMatrix {
+                codes: record,
+                row_bytes: hidden / CODES_PER_BYTE,
+                scales: record + inner * hidden,
+                row_blocks: hidden / NVFP4_BLOCK,
+            };
+            let row = tile_row + lane_column;
+            let mut gate = [0.0f32; 4];
+            let mut up = [0.0f32; 4];
+            for group in 0..hidden / TILE_VALUES {
+                let b = group_fragments(x, start, group * TILE_VALUES + quad * NVFP4_BLOCK);
+                let gate_lo = tile_run(records, matrix, row, group, quad);
+                let gate_hi = tile_run(records, matrix, row + HALF_TILE_ROWS, group, quad);
+                let up_lo = tile_run(records, matrix, inner + row, group, quad);
+                let up_hi = tile_run(records, matrix, inner + row + HALF_TILE_ROWS, group, quad);
+                gate = add_group(gate, group_sums(gate_lo, gate_hi, b));
+                up = add_group(up, group_sums(up_lo, up_hi, b));
+            }
+            let scale = factors[distinct_expert];
+            let column = 2 * quad;
+            store_element(
+                &mut act,
+                plan,
+                distinct_expert,
+                column,
+                row,
+                inner,
+                gated(gate[0], up[0], scale),
+            );
+            store_element(
+                &mut act,
+                plan,
+                distinct_expert,
+                column + 1,
+                row,
+                inner,
+                gated(gate[1], up[1], scale),
+            );
+            store_element(
+                &mut act,
+                plan,
+                distinct_expert,
+                column,
+                row + HALF_TILE_ROWS,
+                inner,
+                gated(gate[2], up[2], scale),
+            );
+            store_element(
+                &mut act,
+                plan,
+                distinct_expert,
+                column + 1,
+                row + HALF_TILE_ROWS,
+                inner,
+                gated(gate[3], up[3], scale),
+            );
+            warp_number += thread::gridDim_x() as usize * WARPS_PER_BLOCK;
+        }
+    }
+
+    #[kernel]
+    pub fn experts_down_tiles(
+        vram_records: &[u32],
+        pinned_records: &[u32],
+        act: &[f32],
+        plan: &[u32],
+        factors: &[f32],
+        record_bytes: u32,
+        mut out: DisjointSlice<f32>,
+    ) {
+        let distinct = plan[PLAN_COUNT] as usize;
+        let hidden = out.len() / MOST_DISTINCT;
+        let inner = act.len() / MOST_DISTINCT;
+        let lane = warp::lane_id() as usize;
+        let lane_column = lane / LANES_PER_COLUMN;
+        let quad = lane % LANES_PER_COLUMN;
+        let tiles = hidden / TILE_ROWS;
+        let warps = distinct * tiles;
+        let mut warp_number = thread::index_1d().get() / WARP_SIZE;
+        while warp_number < warps {
+            let distinct_expert = warp_number / tiles;
+            let tile_row = (warp_number % tiles) * TILE_ROWS;
+            let home = plan[PLAN_HOMES + distinct_expert];
+            let records = expert_records(home, vram_records, pinned_records);
+            let record = expert_slot(home) * record_bytes as usize;
+            let codes = record + inner * hidden + 2 * inner * hidden / NVFP4_BLOCK;
+            let matrix = TileMatrix {
+                codes,
+                row_bytes: inner / CODES_PER_BYTE,
+                scales: codes + hidden * inner / CODES_PER_BYTE,
+                row_blocks: inner / NVFP4_BLOCK,
+            };
+            let rank = plan[PLAN_RANKS + distinct_expert * ROUND_WIDTH + lane_column];
+            let start = if rank == NO_RANK {
+                None
+            } else {
+                Some((lane_column * CHOSEN_EXPERTS + rank as usize) * inner)
+            };
+            let row = tile_row + lane_column;
+            let mut total = [0.0f32; 4];
+            for group in 0..inner / TILE_VALUES {
+                let b = group_fragments(act, start, group * TILE_VALUES + quad * NVFP4_BLOCK);
+                let lo = tile_run(records, matrix, row, group, quad);
+                let hi = tile_run(records, matrix, row + HALF_TILE_ROWS, group, quad);
+                total = add_group(total, group_sums(lo, hi, b));
+            }
+            let scale = factors[FACTOR_DOWN + distinct_expert];
+            let column = 2 * quad;
+            store_element(
+                &mut out,
+                plan,
+                distinct_expert,
+                column,
+                row,
+                hidden,
+                total[0] * scale,
+            );
+            store_element(
+                &mut out,
+                plan,
+                distinct_expert,
+                column + 1,
+                row,
+                hidden,
+                total[1] * scale,
+            );
+            store_element(
+                &mut out,
+                plan,
+                distinct_expert,
+                column,
+                row + HALF_TILE_ROWS,
+                hidden,
+                total[2] * scale,
+            );
+            store_element(
+                &mut out,
+                plan,
+                distinct_expert,
+                column + 1,
+                row + HALF_TILE_ROWS,
+                hidden,
+                total[3] * scale,
+            );
+            warp_number += thread::gridDim_x() as usize * WARPS_PER_BLOCK;
+        }
+    }
+
     fn rank_in_column(logits: &[f32], experts: usize, column: usize, t: usize) -> u32 {
         let score = logits[column * experts + t];
         let mut rank: usize = 0;
@@ -3849,7 +4157,7 @@ mod tests {
         pub(super) codes: Vec<u8>,
         pub(super) block_scales: Vec<u8>,
         pub(super) tensor_scales: Vec<u8>,
-        dequantized: Vec<f32>,
+        pub(super) dequantized: Vec<f32>,
     }
 
     pub(super) fn quantize_experts(values: &[f32], experts: usize) -> Quantized {
