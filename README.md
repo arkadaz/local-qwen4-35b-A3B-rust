@@ -283,7 +283,7 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 | `VRAM_KV_PAGES_PER_LAYER` / `VRAM_KV_MIN_FREE_BYTES` | `4096` / `64 MiB` | full 1M page table in VRAM when free VRAM allows; host fallback only when VRAM is full |
 | `pin_all` / `expert_order` | on when `!swaps_on()` | all 10,240 expert records pinned in host RAM (`~17.3 GiB`) so hot experts can be demoted/promoted without disk I/O |
 | `KV_ROOM_MARGIN` / `KV_ROOM_STEP` | `64 MiB` / `512 MiB` | keep `needed + 64 MiB` free; demote experts in `512 MiB` steps (`make_room_for_kv`) |
-| `RESTORE_VRAM_MARGIN` / `CHUNK_SCRATCH_RESERVE_BYTES` | `128 MiB` / `512 MiB` | restore experts after prefill/KV clear while leaving room for chunk scratch (`feed_chunk` reserves `512 MiB`); at `≤200K` all `5,234` hot experts return to VRAM (`free ≈ 150 MiB`, same as v32) |
+| `RESTORE_VRAM_MARGIN` / `RESTORE_FULL_MARGIN` / `CHUNK_SCRATCH_RESERVE_BYTES` | `128 MiB` / `64 MiB` / `512 MiB` | restore experts after prefill/KV clear; when the full open-time budget fits (`≤200K`) uses `64 MiB` margin so all `5,234` hot experts return to VRAM (`free ≈ 150 MiB`, same as v32); at `500K–1M` leaves `128 MiB` headroom for decode page allocations (`feed_chunk` reserves `512 MiB`) |
 | `MAX_RADIX_LEAVES` / `RADIX_MIN_FREE_VRAM_BYTES` | `32` / `256 MiB` | RadixCache LRU leaves + eviction under VRAM pressure |
 | `STEP_CONFIDENCE_FLOOR` / `CUM_CONFIDENCE_FLOOR` | `0.20` / `0.10` | adaptive DFlash pruning → buckets `1 / 3 / 7` drafts |
 | `LOCAL_LLM_ADAPTIVE_DRAFTS` | default on (`0` = off) | switch adaptive pruning vs fixed 7-token DFlash drafts |

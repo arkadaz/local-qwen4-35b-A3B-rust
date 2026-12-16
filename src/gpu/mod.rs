@@ -64,6 +64,7 @@ const SPARE_SLOTS_PER_LAYER: usize = 10;
 const KV_ROOM_MARGIN: usize = 64 << 20;
 const KV_ROOM_STEP: usize = 512 << 20;
 const RESTORE_VRAM_MARGIN: usize = 128 << 20;
+const RESTORE_FULL_MARGIN: usize = 64 << 20;
 const INJECT_MAX: f32 = 2.0;
 const L2_NORM_EPS: f32 = 1e-6;
 const SOFTPLUS_THRESHOLD: f32 = 20.0;
@@ -7420,8 +7421,12 @@ impl Gpu {
         let Some(free) = free_vram_bytes().ok() else {
             return;
         };
-        let room = free.saturating_sub(RESTORE_VRAM_MARGIN);
-        let target = full.min(current + room);
+        let room_full = free.saturating_sub(RESTORE_FULL_MARGIN);
+        let target = if current + room_full >= full {
+            full
+        } else {
+            full.min(current + free.saturating_sub(RESTORE_VRAM_MARGIN))
+        };
         if target <= current {
             return;
         }
