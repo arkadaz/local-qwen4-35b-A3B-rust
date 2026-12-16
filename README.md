@@ -206,25 +206,35 @@ See [docs/human/README.md](docs/human/README.md) for every individual version no
 
 ## Quick start
 
+One script starts the server persistently (background, PID in `/home/user/serve.pid`, log in `/home/user/serve.log`, builds the release binary if missing, waits for health):
+
+```bash
+# Inside WSL2 Ubuntu 24.04
+bash /mnt/d/Local-LLM/scripts/start-serve.sh
+
+# From Windows CMD / PowerShell
+wsl -d Ubuntu-24.04 -- bash /mnt/d/Local-LLM/scripts/start-serve.sh
+```
+
+It also accepts `status`, `stop`, `restart` (or no argument = `start`):
+
+```bash
+bash scripts/start-serve.sh status    # health + PID
+bash scripts/start-serve.sh stop      # stops the exact PID from /home/user/serve.pid
+bash scripts/start-serve.sh restart
+```
+
+Manual build and foreground run (alternative):
+
 ```bash
 # Build the release server (WSL2 Ubuntu 24.04)
 cd /mnt/d/Local-LLM
 source ~/.cargo/env
 cargo oxide build --arch sm_120a -- --release --bin serve
 
-# Run the API server
+# Run the API server in the foreground
 LOCAL_LLM_STEPS=stage_rows,attention,delta,dense,expert_tiles \
   /home/user/target/local-llm/release/serve
-```
-
-Persistent launch (survives shell exit):
-
-```bash
-cd /mnt/d/Local-LLM
-setsid nohup env LOCAL_LLM_STEPS=stage_rows,attention,delta,dense,expert_tiles \
-  /home/user/target/local-llm/release/serve \
-  >> /home/user/serve.log 2>&1 < /dev/null &
-echo $! > /home/user/serve.pid
 ```
 
 Check health:
