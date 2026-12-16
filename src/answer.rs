@@ -22,6 +22,7 @@ const MAX_KV_CHECKPOINT_TOKENS: usize = 65_536;
 const MIN_STATIC_PREFIX_TOKENS: usize = 256;
 const MAX_RADIX_LEAVES: usize = 32;
 const RADIX_MIN_FREE_VRAM_BYTES: usize = 256 << 20;
+const CHUNK_SCRATCH_RESERVE_BYTES: usize = 512 << 20;
 
 pub const OURS_DIR: &str = "/home/user/models/qwen4-ours";
 pub const DFLASH_DIR: &str = "/home/user/models/qwen4-dflash2";
@@ -122,6 +123,7 @@ pub struct GpuEngine<'a> {
     session_kv_ckpts: VecDeque<PrefixCheckpoint>,
     ring_ckpts: VecDeque<PrefixCheckpoint>,
     kv_ring_ckpts: VecDeque<PrefixCheckpoint>,
+    paused_kv_tokens: Vec<Vec<u32>>,
     radix: RadixCache,
 }
 
@@ -140,6 +142,7 @@ impl<'a> GpuEngine<'a> {
             session_kv_ckpts: VecDeque::new(),
             ring_ckpts: VecDeque::new(),
             kv_ring_ckpts: VecDeque::new(),
+            paused_kv_tokens: Vec::new(),
             radix: RadixCache::new(),
         }
     }
@@ -258,8 +261,15 @@ impl<'a> GpuEngine<'a> {
     pub fn save_live_checkpoint(&mut self) {
         let ckpt = self.model.checkpoint(&self.state, true);
         if !ckpt.tokens.is_empty() {
+            if !self.paused_kv_tokens.contains(&ckpt.tokens) {
+                self.paused_kv_tokens.push(ckpt.tokens.clone());
+            }
             self.push_kv_ring_checkpoint(ckpt);
         }
+    }
+
+    pub fn unprotect_kv_checkpoints(&mut self) {
+        self.paused_kv_tokens.clear();
     }
 
     pub fn static_checkpoint(&self) -> Option<&PrefixCheckpoint> {
@@ -319,6 +329,16 @@ impl Engine for GpuEngine<'_> {
         if ids.is_empty() {
             return Some(0);
         }
+        let free = crate::gpu::kv::free_vram_bytes().unwrap_or(usize::MAX);
+        let needed = self
+            .model
+            .kv_bytes_for_tokens(ids.len())
+            .saturating_add(CHUNK_SCRATCH_RESERVE_BYTES);
+        let keep_unmatched = free >= needed;
+        let protected = self.paused_kv_tokens.clone();
+        self.kv_ring_ckpts.retain(|c| {
+            ids.starts_with(&c.tokens) || protected.contains(&c.tokens) || keep_unmatched
+        });
         let live = self.model.fed_tokens(&self.state);
         let live_lcp = common_prefix_len(live, ids).min(ids.len() - 1);
         let cached = if live_lcp == live.len() && live_lcp > 0 {

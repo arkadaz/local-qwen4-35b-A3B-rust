@@ -2832,3 +2832,54 @@ fn timer_host_time_adds_the_wall_time_of_its_work() {
     assert!(timings.ms(Part::Stage) < 200.0);
     assert_eq!(gpu.take_timings().ms(Part::Stage), 0.0);
 }
+
+#[test]
+fn rebalancing_experts_between_vram_and_pinned_keeps_the_same_outputs() {
+    let group = layer_group(2);
+    let tensors = group_tensors(&group, INNER, HIDDEN);
+    let (weights, dir) = expert_folder("local-llm-gpu-rebalance", ALL_EXPERTS, &tensors);
+    let mut router = vec![-1.0f32; ALL_EXPERTS];
+    for (rank, number) in CHOSEN_NUMBERS.into_iter().enumerate() {
+        router[number] = 8.0 - rank as f32;
+    }
+    let x: Vec<f32> = (0..HIDDEN).map(|index| 0.3 * fraction(index)).collect();
+    let options = super::PlacementOptions {
+        low_reserve: false,
+        spare_slots: 0,
+        pin_all: true,
+    };
+    let gpu = Gpu::open_with_options(&weights, Some(8 * RECORD_BYTES), None, None, options)
+        .expect("open the GPU with all experts pinned");
+    assert_eq!(gpu.current_expert_vram_bytes(), 8 * RECORD_BYTES);
+    let mut work = gpu
+        .expert_work(INNER, HIDDEN)
+        .expect("allocate the expert buffers");
+    let before = run_experts(&gpu, &mut work, &group, &router, &x);
+
+    assert_eq!(gpu.rebalance_expert_vram(0), 1);
+    assert_eq!(gpu.current_expert_vram_bytes(), 0);
+    let homes = gpu
+        .expert_layer(&group)
+        .homes
+        .to_host_vec(&gpu.stream)
+        .expect("read the homes");
+    let want: Vec<u32> = (0..ALL_EXPERTS as u32).map(|e| PINNED_HOME | e).collect();
+    assert_eq!(homes, want);
+    let pinned = run_experts(&gpu, &mut work, &group, &router, &x);
+    assert_eq!(bits_of(&pinned.0), bits_of(&before.0));
+    assert_eq!(bits_of(&pinned.1), bits_of(&before.1));
+    assert_eq!(bits_of(&pinned.2), bits_of(&before.2));
+
+    assert_eq!(gpu.rebalance_expert_vram(usize::MAX), 1);
+    assert_eq!(gpu.current_expert_vram_bytes(), ALL_EXPERTS * RECORD_BYTES);
+    let restored = run_experts(&gpu, &mut work, &group, &router, &x);
+    assert_eq!(bits_of(&restored.0), bits_of(&before.0));
+    assert_eq!(bits_of(&restored.1), bits_of(&before.1));
+    assert_eq!(bits_of(&restored.2), bits_of(&before.2));
+
+    gpu.make_room_for_kv(usize::MAX);
+    assert_eq!(gpu.current_expert_vram_bytes(), 0);
+    gpu.restore_expert_vram();
+    assert_eq!(gpu.current_expert_vram_bytes(), 8 * RECORD_BYTES);
+    std::fs::remove_dir_all(&dir).expect("remove the test folder");
+}

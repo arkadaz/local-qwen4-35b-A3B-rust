@@ -29,7 +29,7 @@ use expert_use::{ExpertUse, placing_order};
 use host_experts::HostExperts;
 use kv::{DFLASH_WINDOW, KV_PAGE_MASK, KV_PAGE_SHIFT, KV_PAGE_TOKENS};
 use rayon::prelude::*;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -61,6 +61,9 @@ const VRAM_RESERVE_BYTES: usize = 3456 * MIB;
 const VRAM_RESERVE_LOW_BYTES: usize = 600 << 20;
 const DFLASH_RESERVE_BYTES: usize = 256 * MIB;
 const SPARE_SLOTS_PER_LAYER: usize = 10;
+const KV_ROOM_MARGIN: usize = 128 << 20;
+const KV_ROOM_STEP: usize = 512 << 20;
+const RESTORE_VRAM_MARGIN: usize = 192 << 20;
 const INJECT_MAX: f32 = 2.0;
 const L2_NORM_EPS: f32 = 1e-6;
 const SOFTPLUS_THRESHOLD: f32 = 20.0;
@@ -6541,6 +6544,7 @@ pub mod kernels {
 pub struct PlacementOptions {
     pub low_reserve: bool,
     pub spare_slots: usize,
+    pub pin_all: bool,
 }
 
 pub struct Gpu {
@@ -6548,7 +6552,9 @@ pub struct Gpu {
     module: kernels::LoadedModule,
     matrices: HashMap<String, Matrix>,
     host: OnceCell<HostExperts>,
-    experts: HashMap<String, ExpertLayer>,
+    experts: RefCell<HashMap<String, ExpertLayer>>,
+    expert_order: Vec<(String, usize)>,
+    full_expert_vram_bytes: usize,
     placement: Placement,
     options: PlacementOptions,
     stand_in: DeviceBuffer<u32>,
@@ -6660,8 +6666,11 @@ struct ExpertLayer {
     gate_up_scales: DeviceBuffer<f32>,
     down_scales: DeviceBuffer<f32>,
     homes: DeviceBuffer<u32>,
+    homes_host: Vec<u32>,
     vram: Option<DeviceBuffer<u32>>,
+    vram_numbers: Vec<usize>,
     pinned: Option<PinnedHostBuffer<u8>>,
+    pinned_all: bool,
 }
 
 pub struct ExpertWork {
@@ -6848,7 +6857,9 @@ impl Gpu {
             module,
             matrices: HashMap::new(),
             host: OnceCell::new(),
-            experts: HashMap::new(),
+            experts: RefCell::new(HashMap::new()),
+            expert_order: Vec::new(),
+            full_expert_vram_bytes: 0,
             placement: Placement::default(),
             options: PlacementOptions::default(),
             stand_in,
@@ -6936,12 +6947,19 @@ impl Gpu {
             drafter.clear();
         }
         let experts_in_layer: Vec<usize> = layers.iter().map(ExpertGroup::experts).collect();
+        let group_names: Vec<String> = layers.iter().map(|group| group.name.clone()).collect();
         let reserve = reserve_bytes(dflash.is_some(), self.options.low_reserve);
         match placing_order(uses, &experts_in_layer) {
             Ok(order) => match self.upload_weights(weights, eight_bit, dflash) {
                 Ok(()) => match self.place_drafter(weights, drafter) {
                     Ok(()) => {
-                        self.place_groups(weights, layers, expert_vram_bytes, &order, reserve)
+                        self.place_groups(weights, layers, expert_vram_bytes, &order, reserve)?;
+                        self.expert_order = order
+                            .iter()
+                            .map(|&(layer, number)| (group_names[layer].clone(), number))
+                            .collect();
+                        self.full_expert_vram_bytes = self.placement.vram_bytes;
+                        Ok(())
                     }
                     Err(reason) => Err(reason),
                 },
@@ -7097,20 +7115,33 @@ impl Gpu {
         in_vram: &[bool],
     ) -> Result<(), String> {
         let (vram_numbers, pinned_numbers) = split_numbers(in_vram);
-        let spare_slots = if pinned_numbers.is_empty() || group.name.starts_with(MTP_PREFIX) {
-            0
+        let pin_all = self.options.pin_all && !group.name.starts_with(MTP_PREFIX);
+        let spare_slots =
+            if pin_all || pinned_numbers.is_empty() || group.name.starts_with(MTP_PREFIX) {
+                0
+            } else {
+                self.options.spare_slots
+            };
+        if pin_all {
+            let all_numbers: Vec<usize> = (0..group.experts()).collect();
+            let pinned = self.pin_records(&group, &all_numbers, 0)?;
+            let vram = match pinned.as_ref() {
+                Some(records) => self.upload_vram_from_pinned(&group, records, &vram_numbers)?,
+                None => None,
+            };
+            self.insert_layer(group, in_vram, vram, pinned, spare_slots);
+            weights.forget()
         } else {
-            self.options.spare_slots
-        };
-        match self.upload_vram(&group, &vram_numbers) {
-            Ok(vram) => match self.pin_records(&group, &pinned_numbers, spare_slots) {
-                Ok(pinned) => {
-                    self.insert_layer(group, in_vram, vram, pinned, spare_slots);
-                    weights.forget()
-                }
+            match self.upload_vram(&group, &vram_numbers) {
+                Ok(vram) => match self.pin_records(&group, &pinned_numbers, spare_slots) {
+                    Ok(pinned) => {
+                        self.insert_layer(group, in_vram, vram, pinned, spare_slots);
+                        weights.forget()
+                    }
+                    Err(reason) => Err(reason),
+                },
                 Err(reason) => Err(reason),
-            },
-            Err(reason) => Err(reason),
+            }
         }
     }
 
@@ -7132,6 +7163,44 @@ impl Gpu {
             Ok(words) => Ok(Some(words)),
             Err(_) => Err(format!("view the records of {} as words", group.name)),
         }
+    }
+
+    fn upload_vram_from_pinned(
+        &self,
+        group: &ExpertGroup,
+        records: &PinnedHostBuffer<u8>,
+        numbers: &[usize],
+    ) -> Result<Option<DeviceBuffer<u32>>, String> {
+        if numbers.is_empty() {
+            return Ok(None);
+        }
+        let record_bytes = group.record_bytes();
+        let bytes = numbers.len() * record_bytes;
+        let words = bytes.div_ceil(std::mem::size_of::<u32>());
+        let buffer = DeviceBuffer::<u32>::zeroed(&self.stream, words).map_err(|error| {
+            format!("allocate {} expert records in VRAM: {error:?}", group.name)
+        })?;
+        let base = records.as_ptr() as u64;
+        for (slot, &number) in numbers.iter().enumerate() {
+            let source = base + (number * record_bytes) as u64;
+            let target = buffer.cu_deviceptr() + (slot * record_bytes) as u64;
+            unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    target,
+                    source as *const std::ffi::c_void,
+                    record_bytes,
+                    self.stream.cu_stream(),
+                )
+            }
+            .result()
+            .map_err(|error| {
+                format!(
+                    "copy {} expert record {number} to VRAM: {error:?}",
+                    group.name
+                )
+            })?;
+        }
+        Ok(Some(buffer))
     }
 
     fn pin_records(
@@ -7163,7 +7232,13 @@ impl Gpu {
         let record_bytes = group.record_bytes();
         let vram_experts = in_vram.iter().filter(|is_in_vram| **is_in_vram).count();
         let pinned_experts = in_vram.len() - vram_experts;
-        let homes_host = homes_of(in_vram);
+        let pinned_all = self.options.pin_all && !group.name.starts_with(MTP_PREFIX);
+        let homes_host = if pinned_all {
+            homes_of_pinned_all(in_vram)
+        } else {
+            homes_of(in_vram)
+        };
+        let vram_numbers = split_numbers(in_vram).0;
         if !group.name.starts_with(MTP_PREFIX) {
             self.placement.layers.push(LayerPlacement {
                 group: group.name.clone(),
@@ -7172,12 +7247,14 @@ impl Gpu {
             });
             self.placement.vram_bytes += vram_experts * record_bytes;
             self.placement.pinned_bytes += pinned_experts * record_bytes;
-            let spare = (pinned_experts..pinned_experts + spare_slots).collect();
-            self.swaps.get_mut().add_layer(swaps::SwapLayer::new(
-                group.name.clone(),
-                homes_host.clone(),
-                spare,
-            ));
+            if !pinned_all {
+                let spare = (pinned_experts..pinned_experts + spare_slots).collect();
+                self.swaps.get_mut().add_layer(swaps::SwapLayer::new(
+                    group.name.clone(),
+                    homes_host.clone(),
+                    spare,
+                ));
+            }
         }
         let homes = DeviceBuffer::from_host(&self.stream, homes_host.as_slice())
             .expect("upload the expert homes");
@@ -7192,14 +7269,164 @@ impl Gpu {
             gate_up_scales,
             down_scales,
             homes,
+            homes_host,
             vram,
+            vram_numbers,
             pinned,
+            pinned_all,
         };
-        self.experts.insert(group.name, layer);
+        self.experts.borrow_mut().insert(group.name, layer);
     }
 
     pub fn placement(&self) -> &Placement {
         &self.placement
+    }
+
+    pub fn current_expert_vram_bytes(&self) -> usize {
+        self.experts
+            .borrow()
+            .iter()
+            .filter(|(name, _)| !name.starts_with(MTP_PREFIX))
+            .map(|(_, layer)| layer.vram_numbers.len() * layer.record_bytes)
+            .sum()
+    }
+
+    pub fn rebalance_expert_vram(&self, budget_bytes: usize) -> usize {
+        if !self.options.pin_all {
+            return 0;
+        }
+        let mut experts = self.experts.borrow_mut();
+        let mut desired: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut used = 0usize;
+        for (name, number) in &self.expert_order {
+            let Some(layer) = experts.get(name) else {
+                continue;
+            };
+            if used + layer.record_bytes <= budget_bytes {
+                used += layer.record_bytes;
+                desired.entry(name.as_str()).or_default().push(*number);
+            }
+        }
+        let mut names: Vec<String> = experts.keys().cloned().collect();
+        names.sort();
+        let mut changed = 0usize;
+        for name in names {
+            if name.starts_with(MTP_PREFIX) {
+                continue;
+            }
+            let want = desired.remove(name.as_str()).unwrap_or_default();
+            let layer = experts.get_mut(&name).expect("every expert group exists");
+            if !layer.pinned_all || layer.vram_numbers == want {
+                continue;
+            }
+            self.stream
+                .synchronize()
+                .expect("sync before rebalancing experts");
+            layer.vram = None;
+            self.stream
+                .synchronize()
+                .expect("sync after releasing expert VRAM");
+            let count = layer.homes_host.len();
+            let mut homes: Vec<u32> = (0..count)
+                .map(|expert| PINNED_HOME | expert as u32)
+                .collect();
+            if !want.is_empty() {
+                let bytes = want.len() * layer.record_bytes;
+                let words = bytes.div_ceil(std::mem::size_of::<u32>());
+                let buffer = DeviceBuffer::<u32>::zeroed(&self.stream, words)
+                    .expect("allocate expert records in VRAM");
+                let pinned = layer.pinned.as_ref().expect("all experts are pinned");
+                let base = pinned.as_ptr() as u64;
+                for (slot, &expert) in want.iter().enumerate() {
+                    homes[expert] = slot as u32;
+                    let source = base + (expert * layer.record_bytes) as u64;
+                    let target = buffer.cu_deviceptr() + (slot * layer.record_bytes) as u64;
+                    unsafe {
+                        sys::cuMemcpyHtoDAsync_v2(
+                            target,
+                            source as *const std::ffi::c_void,
+                            layer.record_bytes,
+                            self.stream.cu_stream(),
+                        )
+                    }
+                    .result()
+                    .expect("copy expert record into VRAM");
+                }
+                layer.vram = Some(buffer);
+            }
+            self.stream
+                .synchronize()
+                .expect("sync after rebuilding expert VRAM");
+            layer
+                .homes
+                .copy_from_host(&self.stream, &homes)
+                .expect("upload the expert homes");
+            layer.homes_host = homes;
+            layer.vram_numbers = want;
+            changed += 1;
+        }
+        changed
+    }
+
+    pub fn make_room_for_kv(&self, needed_bytes: usize) {
+        if !self.options.pin_all {
+            return;
+        }
+        let target = needed_bytes.saturating_add(KV_ROOM_MARGIN);
+        while let Ok(free) = free_vram_bytes() {
+            if free >= target {
+                break;
+            }
+            let current = self.current_expert_vram_bytes();
+            if current == 0 {
+                break;
+            }
+            let budget = current.saturating_sub((target - free).max(KV_ROOM_STEP));
+            if self.rebalance_expert_vram(budget) == 0 {
+                break;
+            }
+            let after = self.current_expert_vram_bytes();
+            if after >= current {
+                break;
+            }
+            eprintln!(
+                "moved {:.0} MiB of experts to pinned host for KV ({} MiB of experts in VRAM, {} MiB free VRAM)",
+                (current - after) as f64 / MIB as f64,
+                after / MIB,
+                free_vram_bytes().unwrap_or(0) / MIB
+            );
+        }
+    }
+
+    pub fn restore_expert_vram(&self) {
+        if !self.options.pin_all {
+            return;
+        }
+        let full = self.full_expert_vram_bytes;
+        let current = self.current_expert_vram_bytes();
+        if current >= full {
+            return;
+        }
+        let Some(free) = free_vram_bytes().ok() else {
+            return;
+        };
+        let room = free.saturating_sub(RESTORE_VRAM_MARGIN);
+        let target = full.min(current + room);
+        if target <= current {
+            return;
+        }
+        if self.rebalance_expert_vram(target) == 0 {
+            return;
+        }
+        let after = self.current_expert_vram_bytes();
+        if after > current {
+            eprintln!(
+                "moved {:.0} MiB of experts back into VRAM ({} MiB of experts in VRAM, {} MiB free VRAM)",
+                (after - current) as f64 / MIB as f64,
+                after / MIB,
+                free_vram_bytes().unwrap_or(0) / MIB
+            );
+        }
     }
 
     #[cfg(test)]
@@ -7548,7 +7775,7 @@ impl Gpu {
             Err(error) => return Err(format!("allocate the expert outputs: {error:?}")),
         };
         let mut counts = HashMap::new();
-        for (group, layer) in &self.experts {
+        for (group, layer) in self.experts.borrow().iter() {
             match DeviceBuffer::<u32>::zeroed(&self.stream, 2 * layer.gate_up_scales.len()) {
                 Ok(table) => {
                     counts.insert(group.clone(), table);
@@ -7567,11 +7794,11 @@ impl Gpu {
         })
     }
 
-    fn expert_layer(&self, group: &str) -> &ExpertLayer {
-        match self.experts.get(group) {
+    fn expert_layer(&self, group: &str) -> Ref<'_, ExpertLayer> {
+        Ref::map(self.experts.borrow(), |experts| match experts.get(group) {
             Some(layer) => layer,
             None => panic!("no experts named {group} on the GPU"),
-        }
+        })
     }
 
     pub fn choose_experts(&self, group: &str, router: &DeviceBuffer<f32>, work: &mut ExpertWork) {
@@ -8406,6 +8633,20 @@ fn split_numbers(in_vram: &[bool]) -> (Vec<usize>, Vec<usize>) {
         }
     }
     (vram, pinned)
+}
+
+fn homes_of_pinned_all(in_vram: &[bool]) -> Vec<u32> {
+    let mut vram_slots = 0;
+    let mut homes = Vec::new();
+    for (expert, is_in_vram) in in_vram.iter().enumerate() {
+        if *is_in_vram {
+            homes.push(vram_slots);
+            vram_slots += 1;
+        } else {
+            homes.push(PINNED_HOME | expert as u32);
+        }
+    }
+    homes
 }
 
 fn homes_of(in_vram: &[bool]) -> Vec<u32> {

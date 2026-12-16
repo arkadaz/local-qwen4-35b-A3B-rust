@@ -12,9 +12,10 @@ pub const DFLASH_RING_SLOTS: usize = 4096;
 
 /// Keep KV pages in VRAM while there is free VRAM left, so long contexts do not
 /// spill into pinned host RAM and pay PCIe bandwidth on every attention read.
-/// With FP8 KV storage, ~160K-170K tokens fit in 16 GB VRAM alongside the
-/// current scratch buffers; longer contexts keep the tail pages in pinned host RAM.
-const VRAM_KV_PAGES_PER_LAYER: usize = 1024;
+/// Every page of the 1M-token context may live in VRAM when free VRAM allows it
+/// (long contexts demote hot experts to pinned host RAM to make room for KV);
+/// pages beyond the available VRAM fall back to pinned host RAM.
+const VRAM_KV_PAGES_PER_LAYER: usize = KV_PAGES;
 const VRAM_KV_MIN_FREE_BYTES: usize = 64 << 20;
 const F16_BYTES: usize = 2;
 const F32_BYTES: usize = 4;

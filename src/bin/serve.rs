@@ -1053,6 +1053,8 @@ fn main() {
         if let Some(paused) = run_job(job, |job| answer_job(&full, &mut engine, job)) {
             engine.save_live_checkpoint();
             waiting.push_back(paused);
+        } else if waiting.is_empty() {
+            engine.unprotect_kv_checkpoints();
         }
         sync_disk_checkpoint(
             &cache_path,

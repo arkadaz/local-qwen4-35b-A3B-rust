@@ -260,10 +260,10 @@ impl Gpu {
         let vram_slot = slot_of(layer.homes[swap.outgoing]);
         let pinned_slot = slot_of(layer.homes[swap.incoming]);
         let spare = layer.spare.pop().expect("a swap takes a free pinned slot");
-        copy_out_of_vram(card, copy, vram_slot, spare);
+        copy_out_of_vram(&card, copy, vram_slot, spare);
         copy.synchronize().expect("wait for the copy out of VRAM");
         layer.homes[swap.outgoing] = PINNED_HOME | spare as u32;
-        copy_into_vram(card, copy, pinned_slot, vram_slot);
+        copy_into_vram(&card, copy, pinned_slot, vram_slot);
         Landing {
             layer: swap.layer,
             incoming: swap.incoming,
@@ -322,6 +322,7 @@ mod tests {
         let options = PlacementOptions {
             low_reserve: false,
             spare_slots,
+            pin_all: false,
         };
         Gpu::open_with_options(weights, Some(IN_VRAM * RECORD_BYTES), None, None, options)
             .expect("open the GPU")

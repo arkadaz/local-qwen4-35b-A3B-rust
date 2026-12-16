@@ -1,7 +1,7 @@
 use super::dense::Quantized;
 use super::dflash::{Dflash, DflashConfig, DflashFiles, PREDECESSOR, SUCCESSOR};
 use super::expert_use::{ExpertUse, read_use};
-use super::kv::{DflashCache, KvFormat, PagePair, PagedAttentionLayer};
+use super::kv::{DflashCache, KV_PAGE_TOKENS, KvFormat, PagePair, PagedAttentionLayer};
 use super::selector;
 use super::tiles::tiles_fit;
 use super::timer::{Part, Timings};
@@ -28,6 +28,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 const NO_DILATION: u32 = 1;
+const CHUNK_SCRATCH_RESERVE_BYTES: usize = 512 << 20;
 const DENSE_INPUT_VALUES: usize = 8192 * CHUNK_COLUMNS;
 const NGRAM_SHARD: &str = "ple_embedding.ngram_embedding.shard_";
 const MTP_LAYER: usize = usize::MAX;
@@ -761,6 +762,7 @@ impl GpuModel {
             } else {
                 0
             },
+            pin_all: !steps.swaps_on(),
         };
         let gpu = match Gpu::open_with_options(
             &weights,
@@ -864,6 +866,14 @@ impl GpuModel {
                 .copy_from_host(&self.gpu.stream, &zeros_v)
                 .expect("zero DFlash values");
         }
+        for cache in state.kept.attention.values_mut() {
+            cache.clear_pages(&self.gpu.stream);
+        }
+        self.gpu
+            .stream
+            .synchronize()
+            .expect("sync after clearing KV pages");
+        self.gpu.restore_expert_vram();
     }
 
     pub fn checkpoint_stream(&self) -> Result<Arc<Stream>, String> {
@@ -1032,6 +1042,7 @@ impl GpuModel {
             .map(|cache| cache.host_pages())
             .sum();
         if host_pages == 0 {
+            self.gpu.restore_expert_vram();
             return 0;
         }
         if state.chunk.is_some() {
@@ -1064,6 +1075,7 @@ impl GpuModel {
                 "promoted {promoted} KV pages from pinned host to VRAM ({left} host pages left)"
             );
         }
+        self.gpu.restore_expert_vram();
         promoted
     }
 
@@ -1459,6 +1471,18 @@ impl GpuModel {
         }
     }
 
+    pub fn kv_bytes_for_tokens(&self, tokens: usize) -> usize {
+        let layers = self
+            .config
+            .layer_kinds
+            .iter()
+            .filter(|kind| **kind == LayerKind::Attention)
+            .count();
+        let width = key_value_width(&self.config);
+        let slab = self.kv_format().slab_bytes(width, self.config.head_dim);
+        layers * tokens.div_ceil(KV_PAGE_TOKENS) * 2 * slab
+    }
+
     fn attention_layer(&self, width: usize) -> PagedAttentionLayer {
         PagedAttentionLayer::with_format(
             &self.gpu.stream,
@@ -1473,6 +1497,8 @@ impl GpuModel {
             return;
         }
         let first_pos = kept.position;
+        let needed = self.kv_bytes_for_tokens(count + KV_PAGE_TOKENS);
+        self.gpu.make_room_for_kv(needed);
         let positions: Vec<u32> = (first_pos..first_pos + count).map(|p| p as u32).collect();
         for cache in kept.attention.values_mut() {
             cache.ensure_positions(&self.gpu.stream, &positions);
@@ -3864,6 +3890,9 @@ impl GpuModel {
         check_round_limit(state.kept.position, tokens.len());
         self.settle(state);
         self.ensure_kv_pages(&mut state.kept, tokens.len());
+        if state.chunk.is_none() {
+            self.gpu.make_room_for_kv(CHUNK_SCRATCH_RESERVE_BYTES);
+        }
         let mut chunk = match state.chunk.take() {
             Some(c) => c,
             None => self.new_chunk_scratch(),
@@ -6035,9 +6064,8 @@ mod tests {
                 GpuModel::open_with_budget(&folder, Some(budget)).expect("the drafter model opens");
             let plain = GpuModel::open_with_budget(&plain_folder, Some(budget))
                 .expect("the 4-bit model opens");
-            let drafter = model
-                .gpu
-                .experts
+            let experts = model.gpu.experts.borrow();
+            let drafter = experts
                 .get("mtp.layers.0.mlp.experts")
                 .expect("the drafter experts are on the card");
             assert!(
@@ -6048,6 +6076,7 @@ mod tests {
                 .homes
                 .to_host_vec(&model.gpu.stream)
                 .expect("read the homes");
+            drop(experts);
             assert_eq!(
                 homes,
                 (0..TINY_EXPERTS).collect::<Vec<u32>>(),
@@ -6911,7 +6940,7 @@ mod tests {
                 "{name} is on the card"
             );
         }
-        for name in with.gpu.experts.keys() {
+        for name in with.gpu.experts.borrow().keys() {
             assert!(
                 !name.starts_with(crate::gpu::MTP_PREFIX),
                 "{name} is in the experts"
@@ -8262,12 +8291,12 @@ mod tests {
     }
 
     #[test]
-    fn paged_kv_allocates_host_spill_past_vram_page_cap() {
+    fn paged_kv_allocates_last_page_in_vram_without_page_cap() {
         let gpu = crate::gpu::Gpu::start().expect("start GPU");
         let mut kv = super::PagedAttentionLayer::new(&gpu.stream, 512);
         kv.ensure_positions(&gpu.stream, &[0, 32_768, (CONTEXT_LIMIT - 1) as u32]);
-        assert_eq!(kv.vram_pages(), 2);
-        assert_eq!(kv.host_pages(), 1);
+        assert_eq!(kv.vram_pages(), 3);
+        assert_eq!(kv.host_pages(), 0);
         assert_eq!(kv.allocated_pages(), 3);
     }
 
