@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Start (or stop/check) the local-llm OpenAI-compatible server in WSL2.
-# Usage: bash scripts/start-serve.sh [start|stop|status|restart]
+# Run the local-llm OpenAI-compatible server in the foreground, streaming logs.
+# Usage: bash scripts/start-serve.sh [start|stop|status]
+#   start (default): hold this terminal, show logs live (also appended to
+#                    /home/user/serve.log). Press Ctrl+C to stop.
+#   status:          print health + PID.
+#   stop:            stop the running server by its exact PID (from another terminal).
 set -euo pipefail
 
 # If this script is run from Windows Git Bash / MSYS, hand off to WSL.
@@ -22,11 +26,17 @@ STEPS=${LOCAL_LLM_STEPS:-stage_rows,attention,delta,dense,expert_tiles}
 URL=http://127.0.0.1:8000
 HEALTH="$URL/health"
 
+is_serve_pid() {
+  local pid=$1
+  [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] &&
+    tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q "serve"
+}
+
 running_pid() {
+  local pid
   if [ -f "$PID_FILE" ]; then
-    local pid
     pid=$(cat "$PID_FILE" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    if is_serve_pid "$pid" && kill -0 "$pid" 2>/dev/null; then
       printf '%s' "$pid"
       return 0
     fi
@@ -40,12 +50,13 @@ is_healthy() {
 
 start_server() {
   local pid
-  if pid=$(running_pid) && is_healthy; then
+  if pid=$(running_pid); then
     echo "serve already running (PID $pid) at $URL/v1"
+    echo "stop it first: bash ${BASH_SOURCE[0]} stop"
     return 0
   fi
-  if curl -sf -m 2 "$HEALTH" >/dev/null 2>&1; then
-    echo "something is already serving at $URL (not tracked in $PID_FILE)" >&2
+  if is_healthy; then
+    echo "a server is already answering at $URL (not tracked in $PID_FILE)" >&2
     return 1
   fi
   if [ ! -x "$BIN" ]; then
@@ -57,33 +68,23 @@ start_server() {
     (cd "$REPO_DIR" && cargo oxide build --arch sm_120a -- --release --bin serve)
   fi
   touch "$LOG"
-  echo "starting serve (steps=$STEPS, log=$LOG)"
-  setsid nohup env LOCAL_LLM_STEPS="$STEPS" "$BIN" >> "$LOG" 2>&1 < /dev/null &
+  echo "starting serve (steps=$STEPS)"
+  echo "logs: this terminal + $LOG — press Ctrl+C to stop"
+  LOCAL_LLM_STEPS="$STEPS" "$BIN" > >(tee -a "$LOG") 2>&1 &
   pid=$!
   echo "$pid" > "$PID_FILE"
-  for _ in $(seq 1 240); do
-    if is_healthy; then
-      echo "ready: $URL/v1 (PID $pid, log $LOG)"
-      return 0
-    fi
-    if ! kill -0 "$pid" 2>/dev/null; then
-      echo "serve stopped before it was ready; last log lines:" >&2
-      tail -n 20 "$LOG" >&2
-      rm -f "$PID_FILE"
-      return 1
-    fi
-    sleep 1
-  done
-  echo "serve did not become healthy within 240 s; last log lines:" >&2
-  tail -n 20 "$LOG" >&2
-  return 1
+  trap 'kill "$pid" 2>/dev/null || true' INT TERM
+  wait "$pid"
+  local status=$?
+  rm -f "$PID_FILE"
+  exit "$status"
 }
 
 stop_server() {
   local pid
   if ! pid=$(running_pid); then
-    if curl -sf -m 2 "$HEALTH" >/dev/null 2>&1; then
-      echo "serve is running at $URL but $PID_FILE is missing; stop it by its exact PID" >&2
+    if is_healthy; then
+      echo "serve is answering at $URL but $PID_FILE is missing; stop it by its exact PID" >&2
       return 1
     fi
     echo "serve is not running"
@@ -121,6 +122,5 @@ case "${1:-start}" in
   start) start_server ;;
   stop) stop_server ;;
   status) status_server ;;
-  restart) stop_server && start_server ;;
-  *) echo "usage: bash scripts/start-serve.sh [start|stop|status|restart]" >&2; exit 2 ;;
+  *) echo "usage: bash scripts/start-serve.sh [start|stop|status]" >&2; exit 2 ;;
 esac

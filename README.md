@@ -206,22 +206,21 @@ See [docs/human/README.md](docs/human/README.md) for every individual version no
 
 ## Quick start
 
-One script starts the server persistently (background, PID in `/home/user/serve.pid`, log in `/home/user/serve.log`, builds the release binary if missing, waits for health):
+One script runs the server **in the foreground**, holding the terminal and streaming logs live (also appended to `/home/user/serve.log`; builds the release binary if missing; Ctrl+C stops it):
 
 ```bash
 # Inside WSL2 Ubuntu 24.04
 bash /mnt/d/Local-LLM/scripts/start-serve.sh
 
-# From Windows CMD / PowerShell
+# From Windows CMD / PowerShell (keeps this terminal open with live logs)
 wsl -d Ubuntu-24.04 -- bash /mnt/d/Local-LLM/scripts/start-serve.sh
 ```
 
-It also accepts `status`, `stop`, `restart` (or no argument = `start`):
+From another terminal you can check or stop it (exact PID from `/home/user/serve.pid`):
 
 ```bash
 bash scripts/start-serve.sh status    # health + PID
-bash scripts/start-serve.sh stop      # stops the exact PID from /home/user/serve.pid
-bash scripts/start-serve.sh restart
+bash scripts/start-serve.sh stop      # stops the running server
 ```
 
 Manual build and foreground run (alternative):
