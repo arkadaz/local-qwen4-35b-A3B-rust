@@ -29,7 +29,7 @@ use expert_use::{ExpertUse, placing_order};
 use host_experts::HostExperts;
 use kv::{DFLASH_WINDOW, KV_PAGE_MASK, KV_PAGE_SHIFT, KV_PAGE_TOKENS};
 use rayon::prelude::*;
-use std::cell::{OnceCell, Ref, RefCell};
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -61,9 +61,9 @@ const VRAM_RESERVE_BYTES: usize = 3456 * MIB;
 const VRAM_RESERVE_LOW_BYTES: usize = 600 << 20;
 const DFLASH_RESERVE_BYTES: usize = 256 * MIB;
 const SPARE_SLOTS_PER_LAYER: usize = 10;
-const KV_ROOM_MARGIN: usize = 128 << 20;
+const KV_ROOM_MARGIN: usize = 64 << 20;
 const KV_ROOM_STEP: usize = 512 << 20;
-const RESTORE_VRAM_MARGIN: usize = 192 << 20;
+const RESTORE_VRAM_MARGIN: usize = 128 << 20;
 const INJECT_MAX: f32 = 2.0;
 const L2_NORM_EPS: f32 = 1e-6;
 const SOFTPLUS_THRESHOLD: f32 = 20.0;
@@ -6555,6 +6555,7 @@ pub struct Gpu {
     experts: RefCell<HashMap<String, ExpertLayer>>,
     expert_order: Vec<(String, usize)>,
     full_expert_vram_bytes: usize,
+    expert_vram_generation: Cell<u64>,
     placement: Placement,
     options: PlacementOptions,
     stand_in: DeviceBuffer<u32>,
@@ -6860,6 +6861,7 @@ impl Gpu {
             experts: RefCell::new(HashMap::new()),
             expert_order: Vec::new(),
             full_expert_vram_bytes: 0,
+            expert_vram_generation: Cell::new(0),
             placement: Placement::default(),
             options: PlacementOptions::default(),
             stand_in,
@@ -7365,7 +7367,15 @@ impl Gpu {
             layer.vram_numbers = want;
             changed += 1;
         }
+        if changed > 0 {
+            self.expert_vram_generation
+                .set(self.expert_vram_generation.get() + 1);
+        }
         changed
+    }
+
+    pub fn expert_vram_generation(&self) -> u64 {
+        self.expert_vram_generation.get()
     }
 
     pub fn make_room_for_kv(&self, needed_bytes: usize) {

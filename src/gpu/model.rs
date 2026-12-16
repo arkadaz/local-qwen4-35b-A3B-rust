@@ -148,6 +148,7 @@ pub struct GpuState {
     logits: DeviceBuffer<f32>,
     block: Option<Block>,
     chunk: Option<ChunkScratch>,
+    graphs_generation: u64,
 }
 
 struct ChunkMicro {
@@ -819,6 +820,7 @@ impl GpuModel {
             logits: self.zeroed(self.config.vocab_size),
             block: None,
             chunk: None,
+            graphs_generation: 0,
         }
     }
 
@@ -1481,6 +1483,37 @@ impl GpuModel {
         let width = key_value_width(&self.config);
         let slab = self.kv_format().slab_bytes(width, self.config.head_dim);
         layers * tokens.div_ceil(KV_PAGE_TOKENS) * 2 * slab
+    }
+
+    fn sync_graph_generation(&self, state: &mut GpuState) {
+        let generation = self.gpu.expert_vram_generation();
+        if state.graphs_generation == generation {
+            return;
+        }
+        state.graphs_generation = generation;
+        state.round.graph = None;
+        state.round.tail = None;
+        state.round.draft_graph = None;
+        for round in state.rounds.values_mut() {
+            round.graph = None;
+            round.tail = None;
+            round.draft_graph = None;
+        }
+        for round in state.checks.values_mut() {
+            round.graph = None;
+            round.tail = None;
+            round.draft_graph = None;
+        }
+        if let Some(block) = state.block.as_mut() {
+            block.graph = None;
+        }
+        if let Some(chunk) = state.chunk.as_mut() {
+            chunk.full_graph = None;
+            chunk.dflash_graph = None;
+            chunk.round.graph = None;
+            chunk.round.tail = None;
+            chunk.round.draft_graph = None;
+        }
     }
 
     fn attention_layer(&self, width: usize) -> PagedAttentionLayer {
@@ -3598,6 +3631,7 @@ impl GpuModel {
         check_round_limit(state.kept.position, tokens.len());
         self.settle(state);
         self.ensure_kv_pages(&mut state.kept, tokens.len());
+        self.sync_graph_generation(state);
         state.kept.fed_tokens.extend_from_slice(tokens);
         if self.captures {
             self.feed_in_round(state, tokens, capture);
@@ -3893,6 +3927,7 @@ impl GpuModel {
         if state.chunk.is_none() {
             self.gpu.make_room_for_kv(CHUNK_SCRATCH_RESERVE_BYTES);
         }
+        self.sync_graph_generation(state);
         let mut chunk = match state.chunk.take() {
             Some(c) => c,
             None => self.new_chunk_scratch(),
@@ -4099,6 +4134,7 @@ impl GpuModel {
         check_round_limit(state.kept.position, tokens.len());
         self.settle(state);
         self.ensure_kv_pages(&mut state.kept, tokens.len());
+        self.sync_graph_generation(state);
         let columns = tokens.len();
         let mut round = state
             .checks
@@ -4300,6 +4336,7 @@ impl GpuModel {
     fn draft_with(&self, state: &mut GpuState, token: u32, capture: bool) -> u32 {
         assert!(self.has_drafter(), "the model has no drafter");
         self.ensure_kv_pages(&mut state.kept, 1);
+        self.sync_graph_generation(state);
         let GpuState {
             kept,
             streams,
@@ -4701,6 +4738,7 @@ impl GpuModel {
             .dflash
             .as_ref()
             .expect("the model has no DFlash drafter");
+        self.sync_graph_generation(state);
         let GpuState { kept, block, .. } = state;
         let block = block.get_or_insert_with(|| self.new_block(drafter));
         self.gpu.host_time(Part::Stage, || {
@@ -4744,6 +4782,7 @@ impl GpuModel {
         check_round_limit(state.kept.position, 1);
         self.settle(state);
         self.ensure_kv_pages(&mut state.kept, 1);
+        self.sync_graph_generation(state);
         self.stage_round(&mut state.kept, &mut state.round, &[token]);
         self.upload_inputs(&mut state.round);
         let mut after_each_layer = Vec::new();
@@ -8298,6 +8337,35 @@ mod tests {
         assert_eq!(kv.vram_pages(), 3);
         assert_eq!(kv.host_pages(), 0);
         assert_eq!(kv.allocated_pages(), 3);
+    }
+
+    #[test]
+    fn graph_recaptures_after_expert_vram_rebalance() {
+        let folder = four_bit_tiny_folder("local-llm-graph-rebalance-model");
+        let mut model =
+            GpuModel::open_with_budget(&folder, Some(usize::MAX)).expect("the 4-bit model opens");
+        model.steps = Steps::from_names("stage_rows,attention,delta,dense,expert_tiles")
+            .expect("valid steps");
+        let tokens: Vec<u32> = (0..8).map(|i| (i % 7) as u32 + 1).collect();
+        let mut want_state = model.new_state();
+        for token in &tokens {
+            model.feed_round(&mut want_state, &[*token]);
+        }
+        let want = model.scores(&mut want_state);
+
+        let mut state = model.new_state();
+        model.feed_round(&mut state, &[tokens[0]]);
+        assert!(
+            state.round.graph.is_some(),
+            "the first decode round is captured"
+        );
+        assert!(model.gpu.rebalance_expert_vram(0) > 0);
+        for token in &tokens[1..] {
+            model.feed_round(&mut state, &[*token]);
+        }
+        let got = model.scores(&mut state);
+        assert_close(&got, &want, "rebalanced experts vs reference");
+        std::fs::remove_dir_all(&folder).expect("remove the test folder");
     }
 
     #[test]
