@@ -530,7 +530,11 @@ fn streamed_answer(
             return;
         }
         loop {
-            match received.recv().await {
+            let event = tokio::select! {
+                _ = tx.closed() => return,
+                event = received.recv() => event,
+            };
+            match event {
                 Some(Event::Cached(cached)) => state.cached_tokens = cached,
                 Some(Event::Piece(piece)) => {
                     for ev in state.parser.push(&piece) {
@@ -1081,8 +1085,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, BODY_LIMIT_BYTES, Event, Job, drafts_to_check, on_progress, parse_request, router,
-        run_job,
+        App, BODY_LIMIT_BYTES, Event, Job, Reply, drafts_to_check, on_progress, parse_request,
+        router, run_job, streamed_answer,
     };
     use axum::Router;
     use axum::body::Body;
@@ -1095,6 +1099,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
+    use std::time::Duration;
     use tower::ServiceExt;
 
     const FRANCE: &str = r#"{"messages":[{"role":"user","content":"Reply with one word: what is the capital of France?"}],"max_tokens":1}"#;
@@ -1325,6 +1330,23 @@ mod tests {
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         let (status, _, _) = run(send(server, chat_request("not json")));
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_dropped_stream_releases_the_job_receiver_while_prefilling() {
+        run(async {
+            let (events, received) = tokio::sync::mpsc::unbounded_channel();
+            let reply = Reply { id: 1, created: 0 };
+            let response = streamed_answer(reply, 1, false, false, Vec::new(), received);
+            drop(response);
+            for _ in 0..100 {
+                if events.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the job's event receiver stays open after the stream is dropped");
+        });
     }
 
     #[test]
