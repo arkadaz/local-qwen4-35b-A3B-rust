@@ -2,11 +2,11 @@
 
 A from-scratch Rust inference engine and OpenAI-compatible local API for **Qwen4-35B-A3B** (4-bit NVFP4 experts, hybrid DeltaNet + sparse attention) running on an RTX 5070 Ti 16 GB under WSL2 Ubuntu 24.04.
 
-**Current status: v33 complete** — 500K–1M context support: all experts pinned in host RAM with dynamic VRAM rebalancing between experts and KV pages, full 4096-page/layer (`1,048,576`-token) KV table in VRAM, long-context checkpoint hygiene, on top of v30–v32's preemptible prefills, background checkpoint saves, host-KV promotion, FP8 KV + CoW sharing, RadixCache, 8-column `cp.async` FP8 prefill attention, and live Pi API integration.
+**Current status: v33 complete** — 500K–1M context support: all experts pinned in host RAM with dynamic VRAM rebalancing between experts and KV pages, full 4096-page/layer (`1,048,576`-token) KV table in VRAM, long-context checkpoint hygiene, CUDA-graph recapture on expert buffer changes (`sync_graph_generation`), and a fast `≤200K` path that restores all `5,234` hot experts after prefill, on top of v30–v32's preemptible prefills, background checkpoint saves, host-KV promotion, FP8 KV + CoW sharing, RadixCache, 8-column `cp.async` FP8 prefill attention, and live Pi API integration.
 
 ## Optimization Techniques
 
-Every layer of the engine is tuned end-to-end across `v1`–`v32` for a **16 GB RTX 5070 Ti (`sm_120a`, `896 GB/s` VRAM)** paired with pinned host RAM over PCIe. Think of execution **as if you live inside the GPU**:
+Every layer of the engine is tuned end-to-end across `v1`–`v33` for a **16 GB RTX 5070 Ti (`sm_120a`, `896 GB/s` VRAM)** paired with pinned host RAM over PCIe. Think of execution **as if you live inside the GPU**:
 
 ### Living Inside the GPU: First Token → `<|im_end|>`
 
@@ -15,7 +15,7 @@ flowchart TB
     subgraph OUTSIDE["OUTSIDE WORLD — NVMe / Linux OS Page Cache / CPU RAM"]
         NVME["NVMe safetensors<br/>47.5 GB NVFP4"]
         OSCACHE["OS page cache (~7.5 GB cap)<br/>read_through keeps 1.91 GB scales + DFlash codebooks warm"]
-        PINNED["PinnedHostBuffer<br/>5,006 cold experts · 8,447 MiB"]
+        PINNED["PinnedHostBuffer (v33: all 10,240 experts · ~17.3 GiB)<br/>5,006 cold · 5,234 hot demotion copies"]
         PLE["N-gram PLE shards 20.5 GB<br/>CPU rayon decodes FP8 rows"]
         HOSTCKPT["RadixCache + Host RAM LRU/Rings + NVMe .ckpt<br/>4 GiB KV ring · 6 GiB 4-session LRU · LLMCKPT2<br/>static-prefix.ckpt / session-kv.ckpt"]
     end
@@ -24,6 +24,7 @@ flowchart TB
         subgraph BOOT["0. BOOT (once)"]
             DENSE["VRAM Static: dense + lm_head + DFlash<br/>Int8Rows ~2.3 GB vs 4.63 GB BF16"]
             HOT["VRAM Static: 5,234 hot NVFP4 experts<br/>8,832 MiB · 95.6% held-out picks"]
+            DEMOTE["v33 Expert ↔ KV VRAM rebalance<br/>make_room_for_kv: demote hot experts 512 MiB steps → pinned host<br/>restore_expert_vram: all 5,234 back when ≤200K fits (64 MiB margin)<br/>expert_vram_generation → sync_graph_generation recaptures CUDA graphs"]
         end
         subgraph ARRIVE["1. TOKEN 1 ARRIVES — Prefill / Cache Hit"]
             HOSTENC["Host encodes ChatML + matches prefix"]
@@ -39,7 +40,7 @@ flowchart TB
             ATTN["10 Attention layers<br/>8×64 FP8 cp.async double-buffered prefill tiles<br/>split-K FP8 decode"]
             MOE["MoE 40 layers<br/>GPU pick_experts_chunk sorts 3,072 tokens in global scratch"]
             VRAMDELTA["VRAM delta_pool.memory / history"]
-            VRAMKV["VRAM Paged KV (FP8 E4M3 + per-head scale)<br/>Arc&lt;PagePair&gt; CoW shared · ~160K tokens in VRAM"]
+            VRAMKV["VRAM Paged KV (FP8 E4M3 + per-head scale)<br/>Arc&lt;PagePair&gt; CoW shared · 4096 pages/layer = 1,048,576 tokens (v33)"]
         end
         subgraph DECODE["3. SPECULATIVE DECODE LOOP — per step until end-of-turn / max_tokens"]
             LMHEAD["lm_head → DtoH logits/top-1"]
@@ -47,7 +48,7 @@ flowchart TB
             VERIFY["Verify 8 tokens in 1 CUDA Graph: feed_overlapped<br/>DFlash chunk graph captured"]
             OVERLAP["Head Graph runs in GPU ∥ CPU rayon decodes PLE rows → Tail Graph"]
             COLD["Cold pinned experts read ONCE for all 8 cols<br/>-46% PCIe bytes"]
-            FLASHDEC["Split-K FlashDecoding reads FP8 VRAM Paged KV<br/>~2× less KV bandwidth · 0 host spill to 104K+"]
+            FLASHDEC["Split-K FlashDecoding reads FP8 VRAM Paged KV<br/>~2× less KV bandwidth · long context demotes experts to keep KV in VRAM"]
             WINDOW["DeltaNet evaluates drafts in VRAM Window Buffers<br/>state memory untouched until keep"]
             KEEP["keep(accepted + 1): commit winning columns<br/>DFlash appends accepted pieces → SSE Stream"]
         end
@@ -56,8 +57,11 @@ flowchart TB
     NVME -->|"mmap + DONTNEED"| OSCACHE
     NVME -->|"dense 2D BF16 HtoD → quantize"| DENSE
     NVME -->|"top 5,234 hot experts HtoD"| HOT
-    NVME -->|"cold 5,006 experts"| PINNED
+    NVME -->|"all 10,240 experts pinned (v33)"| PINNED
     PINNED -.->|"pinned_view UVA · 0 copy"| MOE
+    HOT -.->|"KV needs VRAM"| DEMOTE
+    DEMOTE -.->|"expert record already pinned"| PINNED
+    PINNED -.->|"promote experts back after prefill"| HOT
 
     HOSTENC -->|"live_lcp hit"| LIVEKV
     HOSTENC -->|"disk/LRU/ring ckpt hit · HtoD restore"| RESTORE
@@ -92,13 +96,13 @@ flowchart TB
 | Data | Physical Home | Bandwidth / Cap | How It Moves During Inference |
 |---|---|---|---|
 | **Dense weights + `lm_head` + DFlash** | **GPU VRAM** (`Int8Rows`) | `896 GB/s` | Quantized at open once (`4.63 GB → ~2.3 GB`); never leaves VRAM |
-| **5,234 hot NVFP4 experts** | **GPU VRAM** (packed `u32`) | `8,832 MiB`, `896 GB/s` | Read on-die by WMMA kernels (`95.6%` held-out picks) |
-| **5,006 cold NVFP4 experts** | **Pinned Host RAM** (`PinnedHostBuffer`) | `8,447 MiB` over PCIe | Direct UVA `pinned_view` read (once/round or once/3K chunk) |
+| **5,234 hot NVFP4 experts** | **GPU VRAM** (packed `u32`) + pinned copy in host (v33) | `8,832 MiB` VRAM, `896 GB/s` | Read on-die by WMMA kernels (`95.6%` held-out picks); demoted to the pinned copy in `512 MiB` steps when long-context KV needs VRAM and restored after prefill/clear (all `5,234` back at `≤200K`, `free ≈ 150 MiB`) |
+| **5,006 cold NVFP4 experts** | **Pinned Host RAM** (`PinnedHostBuffer`) | `8,447 MiB` over PCIe | Direct UVA `pinned_view` read (once/round or once/3K chunk); v33 pins all `10,240` experts (`~17.3 GiB` total) so any hot expert can be demoted without disk I/O |
 | **KV Cache (`PagedAttentionLayer`)** | **GPU VRAM** first → **Pinned RAM** overflow | `256`-tok FP8 pages + per-head `f32` scale (`4096` pages/layer = `1,048,576` tokens; v33) | `Arc<PagePair>` CoW pages shared across checkpoints/RadixCache (0 copy); written/read in VRAM (`~632 MiB` free at 104K); hot experts are demoted to pinned host (`512 MiB` steps) to keep long-context KV in VRAM, then restored after prefill/clear; host-spilled tail pages promoted back after prefill frees chunk scratch |
 | **DeltaNet recurrent memory & conv** | **GPU VRAM** (`delta_pool`) | `30` layers, `128` blks | Window buffer during draft verify; committed in-place on `keep()` |
 | **Hidden streams & norm/MLP intermediates** | **GPU VRAM** → **Shared Mem / Regs** | Fused INT8 blocks | Quantized in registers (`scaled_silu_quantize`, `0` spills) before write |
 | **N-gram PLE shards (20.5 GB)** | **NVMe / Linux OS Page Cache** | `Advice::Random`, `rayon` | `1.91 GB` scales prewarmed via `read_through`; rows staged HtoD overlapped |
-| **Prefix / Session / Ring Checkpoints** | **Host RAM RadixCache/LRU/Rings + NVMe `.ckpt`** | `32` radix leaves · `4 GiB` KV ring + `6 GiB` LRU | `RadixCache` shares `Arc<PagePair>` pages zero-copy; `LLMCKPT2` disk saves encode on a background stream (`DiskWriter`) so the next request never waits |
+| **Prefix / Session / Ring Checkpoints** | **Host RAM RadixCache/LRU/Rings + NVMe `.ckpt`** | `32` radix leaves · `4 GiB` KV ring + `6 GiB` LRU · `65,536`-token disk cap | `RadixCache` shares `Arc<PagePair>` pages zero-copy; `LLMCKPT2` disk saves encode on a background stream (`DiskWriter`) so the next request never waits; v33 protects paused-job KV ring checkpoints and drops unmatched snapshots when free VRAM cannot cover the next prompt |
 
 ### 1. Disk, `mmap` & OS Page-Cache Movement
 - **Zero-OOM streaming load (`madvise` + `posix_fadvise`)**
@@ -125,7 +129,7 @@ flowchart TB
   - *Measured*: Vectorized INT8 matvec cut 634 dense launches **`6.540 → 3.638 ms`** (note: scalar loads regressed to `7.020 ms`), halved dense VRAM/traffic, freed VRAM for 5 more expert layers (in v13), cut decode **`18–20 → 13.7 ms/tok`**, and improved `check_model` parity **`79.6% → 84.9%`** top-1 (`0.1976 → 0.1772` mean KL).
 - **Fixed VRAM/pinned-RAM split + profile-guided hot placement (`expert-use.txt`)**
   - *Why*: Early disk streaming + cache flushing took **`12.4 s/tok`** (`v8`), and layer-order VRAM placement kept cold experts in VRAM while active experts spilled over PCIe.
-  - *How*: `record_expert_use` counts expert picks over 24 English/Thai prompts; `place_by_budget` packs each expert's `gate_up` + `down` codes/scales contiguously as `u32` records—the `5,234` hottest experts into **`8,832 MiB` VRAM** (up to `VRAM_RESERVE_BYTES = 3456 MiB`) and `5,006` cold experts into page-locked `PinnedHostBuffer` (**`8,447 MiB`**), indexed via GPU `homes`.
+  - *How*: `record_expert_use` counts expert picks over 24 English/Thai prompts; `place_by_budget` packs each expert's `gate_up` + `down` codes/scales contiguously as `u32` records—the `5,234` hottest experts into **`8,832 MiB` VRAM** (up to `VRAM_RESERVE_BYTES = 3456 MiB`) and `5,006` cold experts into page-locked `PinnedHostBuffer` (**`8,447 MiB`**), indexed via GPU `homes`; v33 `pin_all` also pins the hot records (`~17.3 GiB` total pinned) and `rebalance_expert_vram` rewrites the compact VRAM buffer + `homes` at runtime.
   - *Measured*: Pinning once at open cut latency **`12.4 s → 0.94 s/tok` (`13×`)** (`v8`); profile-guided ordering achieved **`95.6%`** held-out expert picks in VRAM (`v14`), cutting decode **`13.7–14 → 10 ms/tok`**.
 
 ### 3. Zero-Copy PCIe Access, Activation Compression & Chunk Batching
@@ -288,7 +292,7 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 | `STEP_CONFIDENCE_FLOOR` / `CUM_CONFIDENCE_FLOOR` | `0.20` / `0.10` | adaptive DFlash pruning → buckets `1 / 3 / 7` drafts |
 | `LOCAL_LLM_ADAPTIVE_DRAFTS` | default on (`0` = off) | switch adaptive pruning vs fixed 7-token DFlash drafts |
 | `CHECKPOINT_STRIDE` | `3072` | delta/PLE/DFlash ring checkpoint every chunk (`48` entries) |
-| `KV_CHECKPOINT_STRIDE` / `MAX_KV_RING_BYTES` | `8192` / `4 GiB` | bounded KV snapshot ring (`8` entries max, evicted by byte cap) |
+| `KV_CHECKPOINT_STRIDE` / `MAX_KV_RING_BYTES` | `8192` / `4 GiB` | bounded KV snapshot ring (`8` entries max, evicted by byte cap); v33 protects paused-job checkpoints (`paused_kv_tokens`) and drops unmatched snapshots when free VRAM cannot cover the next prompt |
 | `MAX_SESSION_CHECKPOINTS` / `MAX_SESSION_KV_BYTES` | `4` / `6 GiB` | multi-session LRU + disk persistence (`session-kv.ckpt`) |
 | `MAX_KV_CHECKPOINT_TOKENS` | `65536` | session/static disk KV snapshot threshold |
 | `LOCAL_LLM_PROFILE_CHUNK=1` | optional | prints per-chunk dense/ple/mix/delta/attn/moe/experts timings |
@@ -305,12 +309,14 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 | 200K prefill (`101,389` hit, `98,635` new, v31) | `239.4 s` | `412.0 tok/s` new (`835.6` total) |
 | 200K-context 64-tok decode (v31) | `3.0 s` server (`3.120 s` wall, `200,024` hit) | ~`20.5 tok/s` wall |
 | `200K` promotion (v32) | `promoted 1206 KV pages` (`0` host pages left); decode `2.990 s` wall / `2.9 s` server | prefill `245.6 s` (`401.6 tok/s` new), `21.4 tok/s` wall |
+| v33 live serve requests (pre-fix run) | `95,537` tok (hit `57,410`, `5,110` new) `262.0 s` · `100,918` tok (`8,370` new) `316.7 s` · `109,538` tok (`2,899` new) `109.5 s` · `112,603` tok (`1,406` new) `57.8 s` | first demotion at `114,144` tok (`moved 513 MiB of experts to pinned host for KV`) crashed on stale CUDA graph; fixed in `dcb2b23` + regression test |
+| v33 `≤200K` fast path | `200K` restores all `5,234` hot experts to VRAM (`64 MiB` restore margin, `free ≈ 150 MiB`) | decode speed same as v32 (`~21.4 tok/s` wall); demotion stays active only above ~200K |
 | Live serve with v33 `pin_all` (cold start) | `95,537`-token request prefilled and decoded on the new binary | no OOM; RAM `22.5 GB` used / `33.8 GB` available of `54.9 GiB`; GPU `14.8 GB` used |
 | Long-context projections (v33) | `1M` FP8 KV `9.70 GiB` in VRAM after demoting all hot experts | `~30–40 ms/token` decode (`25–30 tok/s`) expected; prefill still O(N²) (`~10–15 min` at 500K, `~40–60 min` at 1M) |
 | Preemption: short side request during 52K cold prefill (v32) | `1.637 s` wall (`0.4 s` server, answer `391`) | long job paused at `6,157`, resumed `cache hit 6157`, total `78.49 s`; repeat `0.366 s` |
 | 100,524 tokens cold (v28 baseline) | `338.94 s` | `296.6 tok/s` |
 
-- `104K` context finishes with FP8 KV in VRAM (`632 MiB` free at end, vs `264 MiB` in v29); `200K` spills the tail KV pages to pinned host during prefill, then after freeing chunk scratch v32 promotion returns them all (`0` host pages left, `150 MiB` free at end).
+- `104K` context finishes with FP8 KV in VRAM (`632 MiB` free at end, vs `264 MiB` in v29). At `200K` v31/v32 spilled the tail KV pages to pinned host during prefill and promoted them back after freeing chunk scratch (`0` host pages left, `150 MiB` free at end); v33 instead demotes hot experts one `512 MiB` step during prefill, then `release_chunk_and_promote` frees chunk scratch and `restore_expert_vram` returns all `5,234` experts to VRAM (`free ≈ 150 MiB`), keeping 200K decode at the v32 speed.
 - `check_model ours gpu`: `82.8%` top-1 match (93 positions), `0.1688` mean KL (FP8 KV trades a little top-1 for 2× context headroom).
 - Pi E2E (`LOCAL_V30_OK`, exit `0`): `9.17 s` wall / `2.2 s` server (`22,301`-token static prefix hit, `32/52` drafts) then `6.89 s` wall / `1.2 s` server (`22,317/22,321` cached, `21/42` drafts, `25` tokens); `static-prefix.ckpt` (`22,301`) and `session-kv.ckpt` (`22,321`) reused.
 - Adaptive DFlash on a 220-token coding prompt: adaptive `12.86–13.13 ms/tok` (`177/256` drafts accepted) vs fixed-7 `14.59 ms/tok` (`180/301`).
@@ -325,7 +331,7 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 | GPU / VRAM | RTX 5070 Ti 16 GB (`sm_120a`), `16,303 MiB` · peak `896 GB/s` |
 | Model | Qwen4-35B-A3B: `40` layers (`30` DeltaNet + `10` full attention), hidden `2,048`, `16` Q heads / `2` KV heads, head dim `256`, vocab `248,320`, `256` experts/layer top-8 = `10,240` experts, context limit `1,048,576` tokens |
 | Weights on disk | `47.5 GB` NVFP4 (33 files, `1,466` tensors) vs `113.6 GB` BF16 |
-| Placement at open | `5,234` hot experts in VRAM (`8,832 MiB`), `5,006` cold in pinned RAM (`8,447 MiB`); dense + `lm_head` + DFlash `Int8Rows` ~`2.3 GB` (vs `4.63 GB` BF16); DFlash 2 drafter `790 MB`; PLE n-gram shards `20.5 GB` mmap (`1.91 GB` scales/codebooks prewarmed) |
+| Placement at open | `5,234` hot experts in VRAM (`8,832 MiB`), `5,006` cold in pinned RAM (`8,447 MiB`); v33 pins copies of all `10,240` experts in host RAM (`~17.3 GiB`) for runtime demotion; dense + `lm_head` + DFlash `Int8Rows` ~`2.3 GB` (vs `4.63 GB` BF16); DFlash 2 drafter `790 MB`; PLE n-gram shards `20.5 GB` mmap (`1.91 GB` scales/codebooks prewarmed) |
 | Measured VRAM copy (`bench/results.csv`) | `706.5–759.8 GB/s` (peak `896 GB/s`) |
 | Measured RAM read | `52.8–53.8 GB/s` |
 | Pinned upload (HtoD) / pageable upload | `54.8–55.4 GB/s` / `17.0–18.0 GB/s` |
@@ -378,7 +384,7 @@ Long-context changes: 52K decode wall `2.52 → 1.74 s`, 104K decode `1.676 → 
 | Quantization relative error (`compare_radixark`) | `gate_proj` `0.0942` (RadixArk `0.0884`), `up_proj` `0.0944` (`0.0887`), `down_proj` `0.0947` (`0.0849`); sampled experts `0.094–0.095`; n-gram tables `0.0257`; tensor scales identical |
 | Deterministic checks | `17 * 23 → 391`; capital of France → `Paris`; count `1..50` exact |
 | Expert placement hit | `5,234` VRAM / `5,006` pinned (`51.1%` / `48.9%` of experts); held-out router picks `95.6%` VRAM; count-prompt profile picks `41,611` VRAM vs `7,029` pinned (`85.5%` / `14.5%`) |
-| Prefix cache hits | static `22,301/22,321`; session `52,024`; 104K extension `49,165/104,024`; 200K `101,389/200,024`; Pi repeat `22,317/22,321`; 52K repeat `52,020/52,024` |
+| Prefix cache hits | static `22,250` tokens; session `57,410` tokens; earlier runs: `22,301/22,321`, `52,024`, 104K extension `49,165/104,024`, 200K `101,389/200,024`, Pi repeat `22,317/22,321`, 52K repeat `52,020/52,024` |
 | 200K KV promotion | `promoted 1206 KV pages from pinned host to VRAM (0 host pages left)` |
 
 ### VRAM, KV & memory metrics
@@ -392,10 +398,10 @@ Long-context changes: 52K decode wall `2.52 → 1.74 s`, 104K decode `1.676 → 
 | Pinned expert host memory (v33) | all `10,240` experts `~17.3 GiB` pinned (`5,234` hot `8.6 GiB` demoted on demand); RAM `54.9 GiB` total |
 | Free VRAM after 52K | `~1,085 MiB` |
 | Free VRAM after 104K | `632 MiB` |
-| Free VRAM after 200K (post-promotion) | `150 MiB`, `0` host KV pages left |
-| Host KV spill | `200K` prefill spills tail pages to pinned host; `release_chunk_and_promote` frees chunk scratch then promotes them all back |
-| Chunk scratch | `PREFILL_CHUNK = 3072` tokens × `CHUNK_COLUMNS = 64` micro-batches, full 40-layer CUDA graph |
-| Checkpoint files (`LLMCKPT2`) | `static-prefix.ckpt` (`22,301` tokens), `session-kv.ckpt` (`52,024` tokens); background `DiskWriter` thread on a dedicated CUDA stream |
+| Free VRAM after 200K (post-promotion) | `150 MiB`, `0` host KV pages left; v33 restores all `5,234` hot experts (`64 MiB` restore margin), so 200K decode matches v32 |
+| Host KV spill | v33 demotes hot experts to pinned host first (`512 MiB` steps) so KV stays in VRAM as long as possible; host spill only if all experts are already demoted; `release_chunk_and_promote` frees chunk scratch then promotes any host KV pages back |
+| Chunk scratch | `PREFILL_CHUNK = 3072` tokens × `CHUNK_COLUMNS = 64` micro-batches, full 40-layer CUDA graph; `feed_chunk` reserves `512 MiB` before allocating it |
+| Checkpoint files (`LLMCKPT2`) | `static-prefix.ckpt` (`22,250` tokens loaded), `session-kv.ckpt` (`57,410` tokens loaded; cap `65,536`); background `DiskWriter` thread on a dedicated CUDA stream |
 
 ### Bandwidth & per-part profile (decode, `149` tokens, `19` rounds, `8.10 ms/tok`)
 
