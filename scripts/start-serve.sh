@@ -23,6 +23,8 @@ BIN=${LOCAL_LLM_SERVE_BIN:-/home/user/target/local-llm/release/serve}
 LOG=${LOCAL_LLM_SERVE_LOG:-/home/user/serve.log}
 PID_FILE=${LOCAL_LLM_SERVE_PID:-/home/user/serve.pid}
 STEPS=${LOCAL_LLM_STEPS:-stage_rows,attention,delta,dense,expert_tiles}
+export LOCAL_LLM_TEMPERATURE=${LOCAL_LLM_TEMPERATURE:-0.7}
+export LOCAL_LLM_PRESENCE_PENALTY=${LOCAL_LLM_PRESENCE_PENALTY:-0.5}
 URL=http://127.0.0.1:8000
 HEALTH="$URL/health"
 

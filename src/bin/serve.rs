@@ -86,6 +86,8 @@ struct ChatRequest {
     enable_thinking: Option<bool>,
     temperature: Option<f64>,
     top_p: Option<f64>,
+    presence_penalty: Option<f64>,
+    frequency_penalty: Option<f64>,
     seed: Option<u64>,
     stop: Option<StopParam>,
     stream: Option<bool>,
@@ -179,15 +181,29 @@ fn parsed_of(request: ChatRequest) -> Result<Parsed, String> {
             return Err(format!("temperature must be >= 0, got {t}"));
         }
         Some(t) => t as f32,
-        None => 1.0,
+        None => env_default("LOCAL_LLM_TEMPERATURE")
+            .filter(|t| *t >= 0.0)
+            .unwrap_or(1.0),
     };
     let top_p = match request.top_p {
         Some(p) if !p.is_finite() || p <= 0.0 || p > 1.0 => {
             return Err(format!("top_p must be in (0, 1], got {p}"));
         }
         Some(p) => p as f32,
-        None => 0.95,
+        None => env_default("LOCAL_LLM_TOP_P")
+            .filter(|p| *p > 0.0 && *p <= 1.0)
+            .unwrap_or(0.95),
     };
+    let presence_penalty = penalty_of(
+        "presence_penalty",
+        request.presence_penalty,
+        "LOCAL_LLM_PRESENCE_PENALTY",
+    )?;
+    let frequency_penalty = penalty_of(
+        "frequency_penalty",
+        request.frequency_penalty,
+        "LOCAL_LLM_FREQUENCY_PENALTY",
+    )?;
     let stop = match request.stop {
         Some(StopParam::One(s)) => vec![s],
         Some(StopParam::Many(v)) => v,
@@ -206,6 +222,8 @@ fn parsed_of(request: ChatRequest) -> Result<Parsed, String> {
         sample: SampleOptions {
             temperature,
             top_p,
+            presence_penalty,
+            frequency_penalty,
             seed: request.seed,
             stop,
         },
@@ -213,6 +231,30 @@ fn parsed_of(request: ChatRequest) -> Result<Parsed, String> {
         include_usage,
         max_tokens,
     })
+}
+
+fn env_default(name: &str) -> Option<f32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|text| text.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+}
+
+fn penalty_of(name: &str, value: Option<f64>, env: &str) -> Result<f32, String> {
+    let raw = match value {
+        Some(v) => v,
+        None => match std::env::var(env)
+            .ok()
+            .and_then(|text| text.trim().parse::<f64>().ok())
+        {
+            Some(v) if v.is_finite() && (-2.0..=2.0).contains(&v) => v,
+            _ => 0.0,
+        },
+    };
+    if !raw.is_finite() || !(-2.0..=2.0).contains(&raw) {
+        return Err(format!("{name} must be between -2 and 2, got {raw}"));
+    }
+    Ok(raw as f32)
 }
 
 fn parse_tools(raw: Option<Vec<Value>>) -> Result<Vec<ToolDef>, String> {
@@ -1650,5 +1692,24 @@ mod tests {
         assert!(text.contains("\"finish_reason\":\"tool_calls\""));
         assert!(text.contains("\"cached_tokens\":42"));
         assert!(text.contains("\"name\":\"bash\""));
+    }
+
+    #[test]
+    fn penalties_are_validated_and_parsed() {
+        let body = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.25
+        });
+        let parsed = parse_request(body).expect("valid request");
+        assert_eq!(parsed.sample.presence_penalty, 0.5);
+        assert_eq!(parsed.sample.frequency_penalty, 0.25);
+        for bad in [json!(-2.5), json!(2.5), json!("0.5")] {
+            let body = json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "presence_penalty": bad
+            });
+            assert!(parse_request(body).is_err());
+        }
     }
 }

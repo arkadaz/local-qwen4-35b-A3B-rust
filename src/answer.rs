@@ -6,7 +6,7 @@ use crate::gpu::kv::DFLASH_WINDOW;
 use crate::gpu::model::{GpuModel, GpuState, PrefixCheckpoint};
 use crate::gpu::{PREFILL_CHUNK, PickHomes, ROUND_WIDTH};
 use cuda_core::Stream;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
@@ -780,6 +780,8 @@ fn pick_best_checkpoint<'a>(
 pub struct SampleOptions {
     pub temperature: f32,
     pub top_p: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
 }
@@ -789,8 +791,37 @@ impl Default for SampleOptions {
         Self {
             temperature: 0.0,
             top_p: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: None,
             stop: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct GeneratedCounts {
+    counts: HashMap<u32, u32>,
+}
+
+impl GeneratedCounts {
+    fn add(&mut self, token: u32) {
+        *self.counts.entry(token).or_insert(0) += 1;
+    }
+
+    fn apply(&self, row: &mut [f32], options: &SampleOptions) {
+        if options.presence_penalty == 0.0 && options.frequency_penalty == 0.0 {
+            return;
+        }
+        for (&token, &count) in &self.counts {
+            if let Some(logit) = row.get_mut(token as usize) {
+                if options.presence_penalty != 0.0 {
+                    *logit -= options.presence_penalty;
+                }
+                if options.frequency_penalty != 0.0 {
+                    *logit -= options.frequency_penalty * count as f32;
+                }
+            }
         }
     }
 }
@@ -908,6 +939,8 @@ pub fn answer_with(
 ) -> Option<(Answer, usize)> {
     let cached_tokens = engine.prefill_cached(ids, static_prefix_len, on)?;
     let mut scores = engine.scores();
+    let mut generated = GeneratedCounts::default();
+    generated.apply(&mut scores, options);
     let mut fed = ids.len();
     let mut stop_hold = String::new();
     let max_stop = options.stop.iter().map(|s| s.len()).max().unwrap_or(0);
@@ -991,10 +1024,12 @@ pub fn answer_with(
                     return None;
                 }
             }
+            generated.add(token);
             let width = engine.draft_width();
             if width == 0 || fed + 1 + width > CONTEXT_LIMIT {
                 engine.feed(token);
                 scores = engine.scores();
+                generated.apply(&mut scores, options);
                 fed += 1;
                 continue;
             }
@@ -1004,9 +1039,15 @@ pub fn answer_with(
             let mut rows = engine.check(&checked);
             drafted += drafts.len();
             let kept = if options.temperature > 0.0 {
-                accept_stochastic_drafts(&drafts, &mut rows, options, &mut rng_state)
+                accept_stochastic_drafts(
+                    &drafts,
+                    &mut rows,
+                    options,
+                    &mut rng_state,
+                    &mut generated,
+                )
             } else {
-                leading_matches(&drafts, &rows)
+                leading_matches(&drafts, &mut rows, options, &mut generated)
             };
             engine.keep(kept + 1);
             accepted += kept;
@@ -1021,6 +1062,9 @@ pub fn answer_with(
                 }
             }
             fed += kept + 1;
+            if kept == drafts.len() {
+                generated.apply(&mut rows[kept], options);
+            }
             scores = rows.remove(kept);
         }
     };
@@ -1127,15 +1171,18 @@ fn accept_stochastic_drafts(
     rows: &mut [Vec<f32>],
     options: &SampleOptions,
     rng_state: &mut u64,
+    generated: &mut GeneratedCounts,
 ) -> usize {
     let mut kept = 0usize;
     for (&draft, row) in drafts.iter().zip(rows.iter_mut()) {
+        generated.apply(row, options);
         let probs = candidate_probs(row, options);
         let p = probs
             .iter()
             .find(|&&(idx, _)| idx == draft as usize)
             .map_or(0.0, |&(_, p)| p);
         if next_u01(rng_state) < p {
+            generated.add(draft);
             kept += 1;
         } else {
             if let Some(slot) = row.get_mut(draft as usize) {
@@ -1167,12 +1214,19 @@ fn send_piece(on: &mut dyn FnMut(Progress) -> bool, piece: &str) -> bool {
     piece.is_empty() || on(Progress::Piece(piece))
 }
 
-fn leading_matches(drafts: &[u32], rows: &[Vec<f32>]) -> usize {
+fn leading_matches(
+    drafts: &[u32],
+    rows: &mut [Vec<f32>],
+    options: &SampleOptions,
+    generated: &mut GeneratedCounts,
+) -> usize {
     let mut matches = 0;
-    for (draft, row) in drafts.iter().zip(rows) {
+    for (draft, row) in drafts.iter().zip(rows.iter_mut()) {
+        generated.apply(row, options);
         if argmax(row) != *draft {
             break;
         }
+        generated.add(*draft);
         matches += 1;
     }
     matches
@@ -2308,19 +2362,54 @@ mod tests {
         let options = super::SampleOptions {
             temperature: 1.0,
             top_p: 0.95,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: Some(7),
             stop: Vec::new(),
         };
         let drafts = vec![2u32, 1u32];
         let mut rows = vec![vec![-30.0, -30.0, 20.0], vec![20.0, -30.0, -30.0]];
         let mut rng = 42u64;
-        let kept = super::accept_stochastic_drafts(&drafts, &mut rows, &options, &mut rng);
+        let mut generated = super::GeneratedCounts::default();
+        let kept =
+            super::accept_stochastic_drafts(&drafts, &mut rows, &options, &mut rng, &mut generated);
         assert_eq!(
             kept, 1,
             "token 2 has p=1 so accepted; token 1 has p=0 so rejected"
         );
         assert!(rows[1][1].is_infinite() && rows[1][1].is_sign_negative());
         assert_eq!(super::select_token(&rows[1], &options, &mut rng), 0);
+    }
+
+    #[test]
+    fn presence_and_frequency_penalties_discourage_repeats() {
+        let options = super::SampleOptions {
+            temperature: 0.0,
+            top_p: 1.0,
+            presence_penalty: 1.0,
+            frequency_penalty: 0.5,
+            seed: None,
+            stop: Vec::new(),
+        };
+        let mut generated = super::GeneratedCounts::default();
+        let mut row = vec![2.0f32, 0.8, 0.2];
+        assert_eq!(argmax(&row), 0);
+        generated.add(0);
+        generated.apply(&mut row, &options);
+        assert_eq!(argmax(&row), 1, "presence + frequency push token 0 below 1");
+        let mut only_presence = super::SampleOptions {
+            frequency_penalty: 0.0,
+            ..options
+        };
+        only_presence.presence_penalty = 1.0;
+        let mut row = vec![2.0f32, 0.8, 0.2];
+        generated.add(0);
+        generated.apply(&mut row, &only_presence);
+        assert_eq!(argmax(&row), 0, "2.0 - 1.0 stays above 0.8");
+        generated.add(0);
+        let mut row = vec![2.0f32, 0.8, 0.2];
+        generated.apply(&mut row, &only_presence);
+        assert_eq!(argmax(&row), 0, "presence is one-time regardless of count");
     }
 
     #[test]
