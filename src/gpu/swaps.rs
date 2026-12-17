@@ -124,6 +124,10 @@ impl Swaps {
         }
     }
 
+    pub fn copy_stream(&self) -> Arc<Stream> {
+        Arc::clone(&self.copy)
+    }
+
     pub fn add_layer(&mut self, layer: SwapLayer) {
         let experts = layer.homes.len();
         self.layers.push(layer);

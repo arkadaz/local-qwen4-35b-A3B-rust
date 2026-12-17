@@ -6,7 +6,7 @@ use tokenizers::Tokenizer;
 const IM_START: u32 = 248045;
 const IM_END: u32 = 248046;
 const THINK_OPEN_ID: u32 = 248068;
-const THINK_CLOSE_ID: u32 = 248069;
+pub const THINK_CLOSE_ID: u32 = 248069;
 const TOOL_CALL_OPEN_ID: u32 = 248058;
 const TOOL_CALL_CLOSE_ID: u32 = 248059;
 
@@ -50,6 +50,26 @@ pub fn normalize_reasoning_effort(
         },
     };
     Ok(norm)
+}
+
+pub fn thinking_tokens(effort: &str) -> usize {
+    match effort {
+        "low" => 1024,
+        "high" => 4096,
+        _ => 16384,
+    }
+}
+
+pub fn closing_thought(plain: &Tokenizer) -> Vec<u32> {
+    let mut ids = Vec::new();
+    extend_plain(
+        &mut ids,
+        plain,
+        "\n\nI have thought long enough. I will take the next step now with what I know.\n",
+    );
+    ids.push(THINK_CLOSE_ID);
+    extend_plain(&mut ids, plain, "\n\n");
+    ids
 }
 
 pub fn encode_openai_prompt(

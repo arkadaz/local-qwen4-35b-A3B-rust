@@ -5,6 +5,7 @@ use crate::gpu::expert_use::ExpertUse;
 use crate::gpu::kv::DFLASH_WINDOW;
 use crate::gpu::model::{GpuModel, GpuState, PrefixCheckpoint};
 use crate::gpu::{PREFILL_CHUNK, PickHomes, ROUND_WIDTH};
+use crate::tool_calls::THINK_CLOSE_ID;
 use cuda_core::Stream;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -228,6 +229,7 @@ impl<'a> GpuEngine<'a> {
             self.model.feed_chunk(
                 &mut self.state,
                 &ids[cursor..chunk_end],
+                &ids[chunk_end..end],
                 is_last,
                 run_dflash,
             );
@@ -777,6 +779,12 @@ fn pick_best_checkpoint<'a>(
 }
 
 #[derive(Clone, Debug)]
+pub struct ThinkingLimit {
+    pub tokens: usize,
+    pub closing_ids: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
 pub struct SampleOptions {
     pub temperature: f32,
     pub top_p: f32,
@@ -784,6 +792,7 @@ pub struct SampleOptions {
     pub frequency_penalty: f32,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
+    pub thinking: Option<ThinkingLimit>,
 }
 
 impl Default for SampleOptions {
@@ -795,6 +804,7 @@ impl Default for SampleOptions {
             frequency_penalty: 0.0,
             seed: None,
             stop: Vec::new(),
+            thinking: None,
         }
     }
 }
@@ -891,15 +901,15 @@ impl Run {
         Step::Go
     }
 
-    fn choose_drafts(
+    fn choose_all(
         &mut self,
         full: &Tokenizer,
         on: &mut dyn FnMut(Progress) -> bool,
-        drafts: &[u32],
+        tokens: &[u32],
         fed: usize,
     ) -> Step {
-        for (index, draft) in drafts.iter().enumerate() {
-            match self.choose(full, on, *draft, fed + 1 + index) {
+        for (index, token) in tokens.iter().enumerate() {
+            match self.choose(full, on, *token, fed + index) {
                 Step::Go => {}
                 Step::Done(finish) => return Step::Done(finish),
                 Step::Refused => return Step::Refused,
@@ -1012,8 +1022,33 @@ pub fn answer_with(
                 }
             }
         };
+        let mut thinking = options.thinking.as_ref();
         loop {
+            if let Some(limit) = thinking
+                && run.chosen >= limit.tokens
+            {
+                match run.choose_all(full, &mut emit, &limit.closing_ids, fed) {
+                    Step::Go => {}
+                    Step::Done(finish) => break finish,
+                    Step::Refused => {
+                        if stop_hit {
+                            break Finish::Stop;
+                        }
+                        return None;
+                    }
+                }
+                for round in limit.closing_ids.chunks(ROUND_WIDTH) {
+                    engine.feed_round(round);
+                }
+                fed += limit.closing_ids.len();
+                scores = engine.scores();
+                generated.apply(&mut scores, options);
+                thinking = None;
+            }
             let token = select_token(&scores, options, &mut rng_state);
+            if token == THINK_CLOSE_ID {
+                thinking = None;
+            }
             match run.choose(full, &mut emit, token, fed) {
                 Step::Go => {}
                 Step::Done(finish) => break finish,
@@ -1051,7 +1086,10 @@ pub fn answer_with(
             };
             engine.keep(kept + 1);
             accepted += kept;
-            match run.choose_drafts(full, &mut emit, &drafts[..kept], fed) {
+            if drafts[..kept].contains(&THINK_CLOSE_ID) {
+                thinking = None;
+            }
+            match run.choose_all(full, &mut emit, &drafts[..kept], fed + 1) {
                 Step::Go => {}
                 Step::Done(finish) => break finish,
                 Step::Refused => {
@@ -1661,6 +1699,64 @@ mod tests {
         );
         assert_eq!(finished, None);
         assert_eq!(engine.fed, [a]);
+    }
+
+    struct ThinkingCase {
+        name: &'static str,
+        replies: Vec<u32>,
+        rounds: Vec<Vec<u32>>,
+        fed: Vec<u32>,
+        new_tokens: usize,
+    }
+
+    #[test]
+    fn thinking_past_its_limit_is_closed_once() {
+        let tokenizers = shared_tokenizers();
+        let a = token_id(&tokenizers.full, "a");
+        let b = token_id(&tokenizers.full, "b");
+        let close = super::THINK_CLOSE_ID;
+        let cases = [
+            ThinkingCase {
+                name: "two thinking tokens reach the limit, the closing text is fed, the answer goes on",
+                replies: vec![a, a, b, b, b, IM_END],
+                rounds: vec![vec![QUESTION_ID], vec![b, close]],
+                fed: vec![a, a, b, b],
+                new_tokens: 6,
+            },
+            ThinkingCase {
+                name: "the model closed its thinking itself, nothing is fed for it",
+                replies: vec![a, close, b, b, IM_END],
+                rounds: vec![vec![QUESTION_ID]],
+                fed: vec![a, close, b, b],
+                new_tokens: 4,
+            },
+        ];
+        for case in cases {
+            let mut engine = Replies {
+                replies: case.replies,
+                ..Default::default()
+            };
+            let options = super::SampleOptions {
+                thinking: Some(super::ThinkingLimit {
+                    tokens: 2,
+                    closing_ids: vec![b, close],
+                }),
+                ..Default::default()
+            };
+            let (finished, _) = super::answer_with(
+                &tokenizers.full,
+                &[QUESTION_ID],
+                None,
+                None,
+                &options,
+                &mut engine,
+                &mut |_| true,
+            )
+            .expect("the closure never stops the run");
+            assert_eq!(engine.rounds, case.rounds, "{}", case.name);
+            assert_eq!(engine.fed, case.fed, "{}", case.name);
+            assert_eq!(finished.new_tokens, case.new_tokens, "{}", case.name);
+        }
     }
 
     #[test]
@@ -2366,6 +2462,7 @@ mod tests {
             frequency_penalty: 0.0,
             seed: Some(7),
             stop: Vec::new(),
+            thinking: None,
         };
         let drafts = vec![2u32, 1u32];
         let mut rows = vec![vec![-30.0, -30.0, 20.0], vec![20.0, -30.0, -30.0]];
@@ -2390,6 +2487,7 @@ mod tests {
             frequency_penalty: 0.5,
             seed: None,
             stop: Vec::new(),
+            thinking: None,
         };
         let mut generated = super::GeneratedCounts::default();
         let mut row = vec![2.0f32, 0.8, 0.2];

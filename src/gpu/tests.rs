@@ -2,11 +2,11 @@ use super::expert_use::ExpertUse;
 use super::timer::Part;
 use super::{
     BLOCK_THREADS, Bf16Kernel, CHOSEN_EXPERTS, CHUNK_COLUMNS, CODES_PER_BYTE, CONV_STAGES,
-    DELTA_COMMIT, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_RESERVE_BYTES, ExpertWork,
-    FACTOR_DOWN, FACTOR_WEIGHT, FACTORS, Gpu, Int8Kernel, LayerPlacement, MOST_DISTINCT, NO_RANK,
-    NVFP4_BLOCK, PINNED_HOME, PLAN_COLUMNS, PLAN_COUNT, PLAN_HOMES, PLAN_LEN, PLAN_RANKS,
-    ROUND_WIDTH, VRAM_RESERVE_BYTES, int8_kernel_for, is_matrix_in_vram, launch_blocks,
-    reserve_bytes,
+    DELTA_COMMIT, DELTA_LOG_COLUMNS, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_RESERVE_BYTES,
+    ExpertWork, FACTOR_DOWN, FACTOR_WEIGHT, FACTORS, Gpu, Int8Kernel, LayerPlacement,
+    MOST_DISTINCT, NO_RANK, NVFP4_BLOCK, PINNED_HOME, PLAN_COLUMNS, PLAN_COUNT, PLAN_HOMES,
+    PLAN_LEN, PLAN_RANKS, ROUND_WIDTH, UNIT_HEAD_THREADS, VRAM_RESERVE_BYTES, int8_kernel_for,
+    is_matrix_in_vram, launch_blocks, reserve_bytes,
 };
 use crate::cpu::check::{TINY_KEY_DIR, check};
 use crate::cpu::config::Config;
@@ -2411,17 +2411,17 @@ fn stepped_one_by_one(gpu: &Gpu, layer: &DeltaLayer, columns: usize) -> Stepped 
     stepped
 }
 
-fn padded(values: &[f32], per_column: usize) -> Vec<f32> {
+fn padded(values: &[f32], len: usize) -> Vec<f32> {
     let mut out = values.to_vec();
-    out.resize(CHUNK_COLUMNS * per_column, 0.0);
+    out.resize(len, 0.0);
     out
 }
 
 fn heads_block(layer: &DeltaLayer) -> Vec<f32> {
     let mut heads = layer.a_log.clone();
     heads.extend(&layer.dt_bias);
-    heads.extend(padded(&layer.beta, DELTA_VALUE_HEADS));
-    heads.extend(padded(&layer.decay, DELTA_VALUE_HEADS));
+    heads.extend(padded(&layer.beta, CHUNK_COLUMNS * DELTA_VALUE_HEADS));
+    heads.extend(padded(&layer.decay, CHUNK_COLUMNS * DELTA_VALUE_HEADS));
     heads
 }
 
@@ -2432,7 +2432,7 @@ fn check_delta_columns(gpu: &Gpu, layers: &[DeltaLayer], stepped: &[Stepped], co
     let start_history: Vec<f32> = layers.iter().flat_map(|l| l.history.clone()).collect();
     let qkv_log: Vec<f32> = layers
         .iter()
-        .flat_map(|l| padded(&l.qkv, DELTA_CHANNELS))
+        .flat_map(|l| padded(&l.qkv, DELTA_LOG_COLUMNS * DELTA_CHANNELS))
         .collect();
     let heads_log: Vec<f32> = layers.iter().flat_map(heads_block).collect();
     let shape = DeviceBuffer::from_host(
@@ -2449,49 +2449,67 @@ fn check_delta_columns(gpu: &Gpu, layers: &[DeltaLayer], stepped: &[Stepped], co
     let heads = up(&heads_log);
     let history = up(&start_history);
     let memory = up(&start_memory);
-    let conv = blank(DELTA_LAYERS * CHUNK_COLUMNS * DELTA_CHANNELS);
+    let conv = blank(DELTA_LAYERS * DELTA_LOG_COLUMNS * DELTA_CHANNELS);
     for (index, layer) in layers.iter().enumerate() {
         let taps = up(&layer.taps);
         let qkv_layer = gpu.view_of(
             &qkv,
-            index * CHUNK_COLUMNS * DELTA_CHANNELS,
+            index * DELTA_LOG_COLUMNS * DELTA_CHANNELS,
             columns * DELTA_CHANNELS,
         );
         let mut conv_layer = gpu.view_of(
             &conv,
-            index * CHUNK_COLUMNS * DELTA_CHANNELS,
+            index * DELTA_LOG_COLUMNS * DELTA_CHANNELS,
             columns * DELTA_CHANNELS,
         );
         let history_layer = gpu.view_of(&history, index * DELTA_HISTORY, DELTA_HISTORY);
         unsafe {
-            gpu.module.delta_conv_columns(
+            gpu.module.conv_silu_columns(
                 &gpu.stream,
                 LaunchConfig::for_num_elems((columns * DELTA_CHANNELS) as u32),
                 &qkv_layer,
                 &taps,
                 DELTA_KERNEL_TAPS as u32,
+                1,
                 &history_layer,
                 columns as u32,
                 &mut conv_layer,
             )
         }
-        .expect("launch delta_conv_columns");
+        .expect("launch conv_silu_columns");
     }
     let conv_host = conv.to_host_vec(&gpu.stream).expect("copy conv back");
     for (index, want) in stepped.iter().enumerate() {
-        let first = index * CHUNK_COLUMNS * DELTA_CHANNELS;
+        let first = index * DELTA_LOG_COLUMNS * DELTA_CHANNELS;
         assert_eq!(
             bits_of(&conv_host[first..][..columns * DELTA_CHANNELS]),
             bits_of(&want.conv),
             "layer {index}: the conv of {columns} columns"
         );
     }
+    for index in 0..layers.len() {
+        let mut conv_layer = gpu.view_of(
+            &conv,
+            index * DELTA_LOG_COLUMNS * DELTA_CHANNELS,
+            columns * DELTA_CHANNELS,
+        );
+        unsafe {
+            gpu.module.delta_unit_heads(
+                &gpu.stream,
+                launch_blocks(columns * 2 * DELTA_KEY_HEADS, UNIT_HEAD_THREADS),
+                &shape,
+                columns as u32,
+                &mut conv_layer,
+            )
+        }
+        .expect("launch delta_unit_heads");
+    }
     for mode in [DELTA_WINDOW, DELTA_STEP] {
         for (index, want) in stepped.iter().enumerate() {
             let conv_layer = gpu.view_of(
                 &conv,
-                index * CHUNK_COLUMNS * DELTA_CHANNELS,
-                CHUNK_COLUMNS * DELTA_CHANNELS,
+                index * DELTA_LOG_COLUMNS * DELTA_CHANNELS,
+                DELTA_LOG_COLUMNS * DELTA_CHANNELS,
             );
             let heads_layer = gpu.view_of(&heads, index * DELTA_HEADS_STRIDE, DELTA_HEADS_STRIDE);
             let mut memory_layer = gpu.view_of(&memory, index * DELTA_MEMORY, DELTA_MEMORY);
@@ -2534,18 +2552,18 @@ fn check_delta_columns(gpu: &Gpu, layers: &[DeltaLayer], stepped: &[Stepped], co
     for count in 1..=columns {
         let mut history_after = up(&start_history);
         unsafe {
-            gpu.module.delta_history_commit(
+            gpu.module.history_commit(
                 &gpu.stream,
                 LaunchConfig::for_num_elems((DELTA_LAYERS * DELTA_CHANNELS) as u32),
                 &qkv,
-                DELTA_KERNEL_TAPS as u32,
+                DELTA_KERNEL_TAPS as u32 - 1,
                 DELTA_CHANNELS as u32,
                 count as u32,
                 DELTA_LAYERS as u32,
                 &mut history_after,
             )
         }
-        .expect("launch delta_history_commit");
+        .expect("launch history_commit");
         let got = history_after
             .to_host_vec(&gpu.stream)
             .expect("copy history back");
@@ -2880,6 +2898,6 @@ fn rebalancing_experts_between_vram_and_pinned_keeps_the_same_outputs() {
     gpu.make_room_for_kv(usize::MAX);
     assert_eq!(gpu.current_expert_vram_bytes(), 0);
     gpu.restore_expert_vram();
-    assert_eq!(gpu.current_expert_vram_bytes(), 8 * RECORD_BYTES);
+    assert_eq!(gpu.current_expert_vram_bytes(), ALL_EXPERTS * RECORD_BYTES);
     std::fs::remove_dir_all(&dir).expect("remove the test folder");
 }

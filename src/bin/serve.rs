@@ -6,12 +6,13 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use local_llm::answer::{
-    Answer, Finish, GpuEngine, Progress, SampleOptions, answer_with, command_of, open_model,
+    Answer, Finish, GpuEngine, Progress, SampleOptions, ThinkingLimit, answer_with, command_of,
+    open_model,
 };
 use local_llm::chat::{Tokenizers, load_tokenizers, too_long};
 use local_llm::tool_calls::{
-    ChatTurn, Qwen4StreamParser, StreamEvent, ToolCall, ToolCallFunction, ToolDef,
-    encode_openai_prompt, normalize_reasoning_effort, parse_full_response,
+    ChatTurn, Qwen4StreamParser, StreamEvent, ToolCall, ToolCallFunction, ToolDef, closing_thought,
+    encode_openai_prompt, normalize_reasoning_effort, parse_full_response, thinking_tokens,
 };
 use serde::Deserialize;
 use serde_json::{Number, Value, json};
@@ -226,11 +227,19 @@ fn parsed_of(request: ChatRequest) -> Result<Parsed, String> {
             frequency_penalty,
             seed: request.seed,
             stop,
+            thinking: None,
         },
         stream: request.stream == Some(true),
         include_usage,
         max_tokens,
     })
+}
+
+fn thinking_limit_of(effort: &str) -> usize {
+    std::env::var("LOCAL_LLM_THINKING_TOKENS")
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .unwrap_or(thinking_tokens(effort))
 }
 
 fn env_default(name: &str) -> Option<f32> {
@@ -427,7 +436,7 @@ async fn models() -> Json<Value> {
 
 async fn completions(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
     let id = app.last_id.fetch_add(1, Ordering::Relaxed) + 1;
-    let request = match parse_request(body) {
+    let mut request = match parse_request(body) {
         Ok(request) => request,
         Err(message) => return refuse(id, message),
     };
@@ -436,6 +445,12 @@ async fn completions(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Re
             Ok(encoded) => encoded,
             Err(message) => return refuse(id, message),
         };
+    if encoded.starts_in_think {
+        request.sample.thinking = Some(ThinkingLimit {
+            tokens: thinking_limit_of(request.effort),
+            closing_ids: closing_thought(&app.plain),
+        });
+    }
     match too_long("conversation", encoded.ids.len()) {
         Some(message) => refuse(id, message),
         None => {

@@ -6,12 +6,13 @@ use super::selector;
 use super::tiles::tiles_fit;
 use super::timer::{Part, Timings};
 use super::{
-    ATTN_SPLIT_STRIDE, ATTN_SPLITS, BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CHUNK_COLUMNS,
-    CONV_STAGES, DELTA_COMMIT, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_PREFIX,
-    ExpertChunkWork, ExpertWork, F32_BYTES, Gpu, MAX_GQA_GROUP, MAX_HEAD_DIM, MIB, MTP_PREFIX,
-    PREFILL_ATTN_MIN_COLS, PREFILL_ATTN_THREADS, PREFILL_CHUNK, PREFILL_Q_COLS,
-    PREFILL8_ATTN_THREADS, PREFILL8_Q_COLS, PickHomes, Placement, PlacementOptions, ROUND_WIDTH,
-    SPARE_SLOTS_PER_LAYER, STATE_SLICE, TokenGraph, launch_blocks,
+    ATTN_SPLIT_STRIDE, BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CHUNK_COLUMNS, CONV_STAGES,
+    DELTA_COMMIT, DELTA_LOG_COLUMNS, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_PREFIX,
+    ExpertChunkWork, ExpertWork, F32_BYTES, Gpu, MAX_GQA_GROUP, MAX_HEAD_DIM, MIB,
+    MOST_ATTN_SPLITS, MTP_PREFIX, PREFILL_ATTN_MIN_COLS, PREFILL_ATTN_THREADS, PREFILL_CHUNK,
+    PREFILL_Q_COLS, PREFILL8_ATTN_THREADS, PREFILL8_Q_COLS, PickHomes, Placement, PlacementOptions,
+    RING_THREADS, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER, STATE_SLICE, TokenGraph, UNIT_HEAD_THREADS,
+    attn_splits, launch_blocks,
 };
 use crate::cpu::check::top_index;
 use crate::cpu::config::{Config, LayerKind};
@@ -23,12 +24,14 @@ use crate::formats::bf16_bytes_to_f32;
 use crate::weights::{Dtype, Tensor, WeightSet};
 use cuda_core::memory::{memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async};
 use cuda_core::{DeviceBuffer, DeviceCopy, LaunchConfig, PinnedHostBuffer, Stream};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 const NO_DILATION: u32 = 1;
-const CHUNK_SCRATCH_RESERVE_BYTES: usize = 512 << 20;
+const CHUNK_SCRATCH_RESERVE_BYTES: usize = 640 << 20;
+const LENT_ALIGN: usize = 64;
 const DENSE_INPUT_VALUES: usize = 8192 * CHUNK_COLUMNS;
 const NGRAM_SHARD: &str = "ple_embedding.ngram_embedding.shard_";
 const MTP_LAYER: usize = usize::MAX;
@@ -130,6 +133,7 @@ pub struct GpuModel {
     config: Config,
     weights: WeightSet,
     gpu: Gpu,
+    lent: RefCell<Option<Lent>>,
     small: HashMap<String, DeviceBuffer<f32>>,
     inv_freq: DeviceBuffer<f32>,
     captures: bool,
@@ -148,7 +152,23 @@ pub struct GpuState {
     logits: DeviceBuffer<f32>,
     block: Option<Block>,
     chunk: Option<ChunkScratch>,
+    next_rows: Option<ChunkRows>,
     graphs_generation: u64,
+}
+
+struct ChunkRows {
+    tokens: Vec<u32>,
+    layers: HashMap<usize, LayerRows>,
+}
+
+struct LayerRows {
+    ids_before: Vec<u32>,
+    rows: Vec<Vec<f32>>,
+}
+
+struct Lent {
+    space: DeviceBuffer<f32>,
+    used: usize,
 }
 
 struct ChunkMicro {
@@ -167,6 +187,7 @@ struct ChunkScratch {
     moe_out: DeviceBuffer<f32>,
     work: ExpertChunkWork,
     round: Round,
+    tail: Option<Round>,
     micro: Vec<ChunkMicro>,
     tail_micro: Option<ChunkMicro>,
     full_graph: Option<TokenGraph>,
@@ -278,7 +299,7 @@ impl PrefixCheckpoint {
         tag: &str,
         stream: &Stream,
     ) -> Result<(), String> {
-        w.write_all(b"LLMCKPT2")
+        w.write_all(b"LLMCKPT3")
             .map_err(|e| format!("write magic: {e}"))?;
         write_str(&mut w, tag)?;
         write_u32_slice(&mut w, &self.tokens)?;
@@ -354,7 +375,7 @@ impl PrefixCheckpoint {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)
             .map_err(|e| format!("read magic: {e}"))?;
-        if &magic != b"LLMCKPT2" {
+        if &magic != b"LLMCKPT3" {
             return Err("prefix cache version mismatch".to_string());
         }
         let tag = read_str(&mut r)?;
@@ -800,6 +821,7 @@ impl GpuModel {
             config,
             weights,
             gpu,
+            lent: RefCell::new(None),
             small,
             inv_freq,
             captures,
@@ -820,6 +842,7 @@ impl GpuModel {
             logits: self.zeroed(self.config.vocab_size),
             block: None,
             chunk: None,
+            next_rows: None,
             graphs_generation: 0,
         }
     }
@@ -875,7 +898,6 @@ impl GpuModel {
             .stream
             .synchronize()
             .expect("sync after clearing KV pages");
-        self.gpu.restore_expert_vram();
     }
 
     pub fn checkpoint_stream(&self) -> Result<Arc<Stream>, String> {
@@ -1332,7 +1354,7 @@ impl GpuModel {
             let mut dt_bias = self.gpu.view_of(&heads, first + value_heads, value_heads);
             self.copy_back(&self.small[&delta_name(*layer, "dt_bias")], &mut dt_bias);
         }
-        let logs = layers.len() * CHUNK_COLUMNS * self.delta_channels();
+        let logs = layers.len() * DELTA_LOG_COLUMNS * self.delta_channels();
         DeltaPool {
             memory: self.zeroed(layers.len() * self.delta_memory_len()),
             history: self.zeroed(layers.len() * self.delta_history_len()),
@@ -1510,6 +1532,10 @@ impl GpuModel {
         if let Some(chunk) = state.chunk.as_mut() {
             chunk.full_graph = None;
             chunk.dflash_graph = None;
+            if chunk.work.stage.is_some() {
+                chunk.work.stage = None;
+                chunk.work.stage = Some(self.gpu.expert_stage());
+            }
             chunk.round.graph = None;
             chunk.round.tail = None;
             chunk.round.draft_graph = None;
@@ -1556,7 +1582,10 @@ impl GpuModel {
             gated: self.zeroed(query),
             block: self.zeroed(self.config.hidden_size * columns),
             split_work: self.zeroed(
-                columns * self.config.num_attention_heads * ATTN_SPLITS * ATTN_SPLIT_STRIDE,
+                columns
+                    * self.config.num_attention_heads
+                    * attn_splits(columns)
+                    * ATTN_SPLIT_STRIDE,
             ),
             quantized: self.gpu.quantized(DENSE_INPUT_VALUES),
         }
@@ -1588,7 +1617,30 @@ impl GpuModel {
     }
 
     fn zeroed(&self, len: usize) -> DeviceBuffer<f32> {
-        DeviceBuffer::<f32>::zeroed(&self.gpu.stream, len).expect("allocate a buffer on the GPU")
+        match self.lent_buffer(len) {
+            Some(buffer) => buffer,
+            None => DeviceBuffer::<f32>::zeroed(&self.gpu.stream, len)
+                .expect("allocate a buffer on the GPU"),
+        }
+    }
+
+    fn lent_buffer(&self, len: usize) -> Option<DeviceBuffer<f32>> {
+        match self.lent.borrow_mut().as_mut() {
+            Some(lent) if lent.used + len <= lent.space.len() => {
+                let buffer = self.gpu.view_of(&lent.space, lent.used, len);
+                lent.used = (lent.used + len).next_multiple_of(LENT_ALIGN);
+                Some(buffer)
+            }
+            _ => None,
+        }
+    }
+
+    fn new_batch_round(&self, work: &ExpertChunkWork, columns: usize) -> Round {
+        let space = self.gpu.view_of(&work.space, 0, work.space.len());
+        *self.lent.borrow_mut() = Some(Lent { space, used: 0 });
+        let round = self.new_round(columns, false);
+        *self.lent.borrow_mut() = None;
+        round
     }
 
     fn column<T: DeviceCopy>(
@@ -1673,6 +1725,10 @@ impl GpuModel {
             &mut scratch.conv_input,
         );
         let taps = &self.small[&ple_name(layer, "conv1d.weight")];
+        if !scratch.saves {
+            self.ple_conv_at_once(taps, state, scratch, columns);
+            return;
+        }
         for index in 0..columns {
             let conv_input = self.column(&scratch.conv_input, index, columns);
             let mut conv = self.column(&scratch.conv, index, columns);
@@ -1700,10 +1756,47 @@ impl GpuModel {
             }
             .expect("launch shift_history");
             self.copy_back(&scratch.next_history, &mut state.history);
-            if scratch.saves && index + 1 < columns {
+            if index + 1 < columns {
                 self.copy_back(&state.history, &mut state.saved[index]);
             }
         }
+    }
+
+    fn ple_conv_at_once(
+        &self,
+        taps: &DeviceBuffer<f32>,
+        state: &mut PleState,
+        scratch: &mut PleScratch,
+        columns: usize,
+    ) {
+        let channels = self.streams_len();
+        unsafe {
+            self.gpu.module.conv_silu_columns(
+                &self.gpu.stream,
+                LaunchConfig::for_num_elems(scratch.conv.len() as u32),
+                &scratch.conv_input,
+                taps,
+                self.config.ple_conv_kernel_size as u32,
+                self.config.ngram_size as u32,
+                &state.history,
+                columns as u32,
+                &mut scratch.conv,
+            )
+        }
+        .expect("launch conv_silu_columns");
+        unsafe {
+            self.gpu.module.history_commit(
+                &self.gpu.stream,
+                LaunchConfig::for_num_elems(channels as u32),
+                &scratch.conv_input,
+                self.ple_history_len() as u32,
+                channels as u32,
+                columns as u32,
+                1,
+                &mut state.history,
+            )
+        }
+        .expect("launch history_commit");
     }
 
     fn rms_norm(
@@ -2173,7 +2266,7 @@ impl GpuModel {
         columns: usize,
         x: &DeviceBuffer<f32>,
     ) {
-        let mut logs = self.delta_logs(pool, state.index, columns);
+        let mut logs = self.delta_logs(pool, delta, state.index, columns);
         let quantized = self.quantized_input(x, &mut delta.quantized);
         self.gpu.multiply_read(
             &delta_name(layer, "in_proj_qkv.weight"),
@@ -2182,7 +2275,7 @@ impl GpuModel {
             &mut logs.qkv,
         );
         self.gpu.mark(Part::DeltaProjection);
-        self.delta_conv_pooled(layer, state, &mut logs, delta, columns);
+        self.delta_conv_pooled(layer, state, pool, &mut logs, delta, columns);
         let value_heads = self.config.linear_num_value_heads;
         let mut beta = self
             .gpu
@@ -2237,21 +2330,28 @@ impl GpuModel {
         self.gpu.mark(Part::DeltaProjection);
     }
 
-    fn delta_logs(&self, pool: &DeltaPool, index: usize, columns: usize) -> DeltaLogs {
-        let channels = self.delta_channels();
+    fn delta_logs(
+        &self,
+        pool: &DeltaPool,
+        delta: &DeltaNetScratch,
+        index: usize,
+        columns: usize,
+    ) -> DeltaLogs {
+        let len = columns * self.delta_channels();
         let heads_len = self.delta_heads_len();
+        let heads = self.gpu.view_of(&pool.heads, index * heads_len, heads_len);
+        if columns > DELTA_LOG_COLUMNS {
+            return DeltaLogs {
+                qkv: self.gpu.view_of(&delta.qkv, 0, len),
+                conv: self.gpu.view_of(&delta.conv, 0, len),
+                heads,
+            };
+        }
+        let first = index * DELTA_LOG_COLUMNS * self.delta_channels();
         DeltaLogs {
-            qkv: self.gpu.view_of(
-                &pool.qkv,
-                index * CHUNK_COLUMNS * channels,
-                columns * channels,
-            ),
-            conv: self.gpu.view_of(
-                &pool.conv,
-                index * CHUNK_COLUMNS * channels,
-                columns * channels,
-            ),
-            heads: self.gpu.view_of(&pool.heads, index * heads_len, heads_len),
+            qkv: self.gpu.view_of(&pool.qkv, first, len),
+            conv: self.gpu.view_of(&pool.conv, first, len),
+            heads,
         }
     }
 
@@ -2259,6 +2359,7 @@ impl GpuModel {
         &self,
         layer: usize,
         state: &mut DeltaNetLayer,
+        pool: &DeltaPool,
         logs: &mut DeltaLogs,
         delta: &DeltaNetScratch,
         columns: usize,
@@ -2267,33 +2368,47 @@ impl GpuModel {
         let kernel_size = self.config.linear_conv_kernel_dim as u32;
         let channels = self.delta_channels();
         unsafe {
-            self.gpu.module.delta_conv_columns(
+            self.gpu.module.conv_silu_columns(
                 &self.gpu.stream,
                 LaunchConfig::for_num_elems((columns * channels) as u32),
                 &logs.qkv,
                 taps,
                 kernel_size,
+                NO_DILATION,
                 &state.history,
                 columns as u32,
                 &mut logs.conv,
             )
         }
-        .expect("launch delta_conv_columns");
+        .expect("launch conv_silu_columns");
+        unsafe {
+            self.gpu.module.delta_unit_heads(
+                &self.gpu.stream,
+                launch_blocks(
+                    columns * 2 * self.config.linear_num_key_heads,
+                    UNIT_HEAD_THREADS,
+                ),
+                &pool.shape,
+                columns as u32,
+                &mut logs.conv,
+            )
+        }
+        .expect("launch delta_unit_heads");
         self.gpu.mark(Part::DeltaConvStep);
         if !delta.saves {
             unsafe {
-                self.gpu.module.delta_history_commit(
+                self.gpu.module.history_commit(
                     &self.gpu.stream,
                     LaunchConfig::for_num_elems(channels as u32),
                     &logs.qkv,
-                    kernel_size,
+                    kernel_size - 1,
                     channels as u32,
                     columns as u32,
                     1,
                     &mut state.history,
                 )
             }
-            .expect("launch delta_history_commit");
+            .expect("launch history_commit");
         }
     }
 
@@ -2514,7 +2629,7 @@ impl GpuModel {
         let mut split = self.gpu.view_of(
             &scratch.split_work,
             0,
-            self.config.num_attention_heads * ATTN_SPLITS * ATTN_SPLIT_STRIDE,
+            self.config.num_attention_heads * MOST_ATTN_SPLITS * ATTN_SPLIT_STRIDE,
         );
         self.attend_paged(&query, cache, &position, &mut core, &mut split);
     }
@@ -2684,49 +2799,34 @@ impl GpuModel {
         let q_heads = self.config.num_attention_heads;
         let kv_heads = self.config.num_key_value_heads;
         let heads_per_kv = q_heads / kv_heads;
+        let splits = attn_splits(columns);
         if head_dim != MAX_HEAD_DIM || heads_per_kv > MAX_GQA_GROUP || !kv_width.is_multiple_of(2) {
             return false;
         }
-        let use_prefill = columns >= PREFILL_ATTN_MIN_COLS;
         if cache.format() == KvFormat::Fp8 {
-            if use_prefill {
-                unsafe {
-                    self.gpu.module.attend_paged_gqa_prefill_split_fp8(
-                        &self.gpu.stream,
-                        launch_blocks(
-                            columns.div_ceil(PREFILL8_Q_COLS) * kv_heads * ATTN_SPLITS,
-                            PREFILL8_ATTN_THREADS,
-                        ),
-                        query,
-                        &cache.keys_ptrs,
-                        &cache.values_ptrs,
-                        kv_width as u32,
-                        positions,
-                        split_work,
-                    )
-                }
-                .expect("launch attend_paged_gqa_prefill_split_fp8");
-            } else {
-                unsafe {
-                    self.gpu.module.attend_paged_gqa_split_fp8(
-                        &self.gpu.stream,
-                        launch_blocks(columns * kv_heads * ATTN_SPLITS, head_dim),
-                        query,
-                        &cache.keys_ptrs,
-                        &cache.values_ptrs,
-                        kv_width as u32,
-                        positions,
-                        split_work,
-                    )
-                }
-                .expect("launch attend_paged_gqa_split_fp8");
+            unsafe {
+                self.gpu.module.attend_paged_gqa_prefill_split_fp8(
+                    &self.gpu.stream,
+                    launch_blocks(
+                        columns.div_ceil(PREFILL8_Q_COLS) * kv_heads * splits,
+                        PREFILL8_ATTN_THREADS,
+                    ),
+                    query,
+                    &cache.keys_ptrs,
+                    &cache.values_ptrs,
+                    kv_width as u32,
+                    positions,
+                    splits as u32,
+                    split_work,
+                )
             }
-        } else if use_prefill {
+            .expect("launch attend_paged_gqa_prefill_split_fp8");
+        } else if columns >= PREFILL_ATTN_MIN_COLS {
             unsafe {
                 self.gpu.module.attend_paged_gqa_prefill_split(
                     &self.gpu.stream,
                     launch_blocks(
-                        columns.div_ceil(PREFILL_Q_COLS) * kv_heads * ATTN_SPLITS,
+                        columns.div_ceil(PREFILL_Q_COLS) * kv_heads * splits,
                         PREFILL_ATTN_THREADS,
                     ),
                     query,
@@ -2734,6 +2834,7 @@ impl GpuModel {
                     &cache.values_ptrs,
                     kv_width as u32,
                     positions,
+                    splits as u32,
                     split_work,
                 )
             }
@@ -2742,12 +2843,13 @@ impl GpuModel {
             unsafe {
                 self.gpu.module.attend_paged_gqa_split(
                     &self.gpu.stream,
-                    launch_blocks(columns * kv_heads * ATTN_SPLITS, head_dim),
+                    launch_blocks(columns * kv_heads * splits, head_dim),
                     query,
                     &cache.keys_ptrs,
                     &cache.values_ptrs,
                     kv_width as u32,
                     positions,
+                    splits as u32,
                     split_work,
                 )
             }
@@ -2758,6 +2860,7 @@ impl GpuModel {
                 &self.gpu.stream,
                 launch_blocks(columns * q_heads, head_dim),
                 split_work,
+                splits as u32,
                 core,
             )
         }
@@ -2840,29 +2943,29 @@ impl GpuModel {
         .expect("launch kv_append_ring");
     }
 
-    fn attend_ring_with(
+    fn attend_ring_columns(
         &self,
         query: &DeviceBuffer<f32>,
         cache: &DflashCache,
         head_dim: usize,
         kv_width: usize,
-        position: &DeviceBuffer<u32>,
+        positions: &DeviceBuffer<u32>,
         core: &mut DeviceBuffer<f32>,
     ) {
         unsafe {
-            self.gpu.module.attend_ring(
+            self.gpu.module.attend_ring_columns(
                 &self.gpu.stream,
-                launch_blocks(core.len() / head_dim, head_dim),
+                launch_blocks(core.len() / head_dim, RING_THREADS),
                 query,
                 &cache.keys,
                 &cache.values,
                 head_dim as u32,
                 kv_width as u32,
-                position,
+                positions,
                 core,
             )
         }
-        .expect("launch attend_ring");
+        .expect("launch attend_ring_columns");
     }
 
     fn rotary_columns(
@@ -3651,6 +3754,12 @@ impl GpuModel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn stage_layer(&self, work: &ExpertChunkWork, layer: usize) {
+        if let Some(stage) = work.stage.as_ref() {
+            self.gpu.start_stage(stage, &mlp_name(layer, "experts"));
+        }
+    }
+
     fn run_chunk_layers(
         &self,
         state: &mut GpuState,
@@ -3671,10 +3780,14 @@ impl GpuModel {
         let mut attn_ms = 0.0f64;
         let mut moe_ms = 0.0f64;
         let mut experts_ms = 0.0f64;
+        let mut choose_ms = 0.0f64;
+        let mut multiply_ms = 0.0f64;
         let mut post_ms = 0.0f64;
         let chunk_started = std::time::Instant::now();
         let batch_count = tokens_len.div_ceil(CHUNK_COLUMNS);
-        for layer in 0..self.config.layer_kinds.len() {
+        let layers = self.config.layer_kinds.len();
+        self.stage_layer(&chunk.work, 0);
+        for layer in 0..layers {
             let mut tok_off = 0usize;
             let dense_started = std::time::Instant::now();
             for m in 0..batch_count {
@@ -3807,12 +3920,21 @@ impl GpuModel {
             let mut moe_out_view = self.gpu.view_of(&chunk.moe_out, 0, tokens_len * hidden);
             self.gpu
                 .choose_experts_chunk(&group, &router_view, tokens_len, &mut chunk.work);
-            if self.steps.expert_tiles && tiles_fit(self.config.moe_intermediate_size, hidden) {
+            if profile {
+                self.gpu.stream.synchronize().expect("profile sync");
+                choose_ms += experts_started.elapsed().as_secs_f64() * 1000.0;
+            }
+            let multiply_started = std::time::Instant::now();
+            if self.chunk_tiles() {
                 self.gpu
                     .multiply_experts_chunk_tiles(&group, &mlp_in_view, &mut chunk.work);
             } else {
                 self.gpu
                     .multiply_experts_chunk(&group, &mlp_in_view, &mut chunk.work);
+            }
+            if profile {
+                self.gpu.stream.synchronize().expect("profile sync");
+                multiply_ms += multiply_started.elapsed().as_secs_f64() * 1000.0;
             }
             self.gpu.combine_experts_chunk(
                 &chunk.work,
@@ -3823,6 +3945,9 @@ impl GpuModel {
             if profile {
                 self.gpu.stream.synchronize().expect("profile sync");
                 experts_ms += experts_started.elapsed().as_secs_f64() * 1000.0;
+            }
+            if layer + 1 < layers {
+                self.stage_layer(&chunk.work, layer + 1);
             }
             let post_started = std::time::Instant::now();
             let next_read = self.next_read_norm(layer, None);
@@ -3877,7 +4002,7 @@ impl GpuModel {
             self.gpu.stream.synchronize().expect("profile sync");
             let total_ms = chunk_started.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "chunk profile: tokens={} total={:.1}ms dense={:.1}ms ple={:.1}ms mix={:.1}ms block={:.1}ms delta={:.1}ms attn={:.1}ms moe_dense={:.1}ms experts={:.1}ms post={:.1}ms other={:.1}ms",
+                "chunk profile: tokens={} total={:.1}ms dense={:.1}ms ple={:.1}ms mix={:.1}ms block={:.1}ms delta={:.1}ms attn={:.1}ms moe_dense={:.1}ms experts={:.1}ms (choose={:.1}ms multiply={:.1}ms) post={:.1}ms other={:.1}ms",
                 tokens_len,
                 total_ms,
                 dense_ms,
@@ -3888,16 +4013,42 @@ impl GpuModel {
                 attn_ms,
                 moe_ms,
                 experts_ms,
+                choose_ms,
+                multiply_ms,
                 post_ms,
                 total_ms - dense_ms - experts_ms - post_ms
             );
         }
     }
 
+    fn chunk_rows(&self, kept: &Kept, tokens: &[u32]) -> ChunkRows {
+        let mut layers = HashMap::new();
+        for (layer, ple) in &kept.ple {
+            let ids_before = ple.recent_ids.clone();
+            let mut recent_ids = ids_before.clone();
+            let rows =
+                ple_rows_of_round(&self.config, &self.weights, *layer, &mut recent_ids, tokens);
+            layers.insert(*layer, LayerRows { ids_before, rows });
+        }
+        ChunkRows {
+            tokens: tokens.to_vec(),
+            layers,
+        }
+    }
+
+    fn rows_fit(rows: &ChunkRows, kept: &Kept, tokens: &[u32]) -> bool {
+        rows.tokens.starts_with(tokens)
+            && kept
+                .ple
+                .iter()
+                .all(|(layer, ple)| rows.layers[layer].ids_before == ple.recent_ids)
+    }
+
     pub fn feed_chunk(
         &self,
         state: &mut GpuState,
         tokens: &[u32],
+        next: &[u32],
         need_logits: bool,
         run_dflash: bool,
     ) {
@@ -3934,15 +4085,23 @@ impl GpuModel {
         };
         let rem = tokens.len() % CHUNK_COLUMNS;
         let mut round_tail = if rem != 0 {
-            Some(
-                state
-                    .rounds
-                    .remove(&rem)
-                    .unwrap_or_else(|| self.new_round(rem, false)),
-            )
+            match chunk.tail.take() {
+                Some(round) if round.columns == rem => Some(round),
+                _ => Some(self.new_batch_round(&chunk.work, rem)),
+            }
         } else {
             None
         };
+        let rows = match state.next_rows.take() {
+            Some(rows) if Self::rows_fit(&rows, &state.kept, tokens) => rows,
+            _ => self.chunk_rows(&state.kept, tokens),
+        };
+        for ple in state.kept.ple.values_mut() {
+            let kept_ids = ple.recent_ids.len();
+            ple.recent_ids.extend_from_slice(tokens);
+            let oldest = ple.recent_ids.len() - kept_ids;
+            ple.recent_ids.drain(..oldest);
+        }
         let streams_len = self.streams_len();
         let profile = std::env::var_os("LOCAL_LLM_PROFILE_CHUNK").is_some();
         let mut pos_cursor = state.kept.position;
@@ -3965,7 +4124,13 @@ impl GpuModel {
                 )
             };
             self.stage_head(pos_cursor, &mut r.inputs, sub);
-            self.stage_ple_rows(&mut state.kept, &mut r.inputs, sub);
+            for (layer, pinned) in r.inputs.ple_rows.iter_mut() {
+                let layer_rows = &rows.layers[layer].rows[tok_off..tok_off + w_m];
+                let row_len = pinned.len() / w_m;
+                for (slots, row) in pinned.chunks_mut(row_len).zip(layer_rows) {
+                    slots.copy_from_slice(row);
+                }
+            }
             self.upload(&r.inputs.position, &mut micro_m.positions);
             let mut s_view =
                 self.gpu
@@ -3978,6 +4143,10 @@ impl GpuModel {
                 };
                 self.upload(rows, dst);
             }
+            self.gpu
+                .stream
+                .synchronize()
+                .expect("wait for the uploads before the next batch reuses their pinned buffers");
             pos_cursor += w_m;
             tok_off += w_m;
         }
@@ -4048,29 +4217,40 @@ impl GpuModel {
                 }
             }
         }
+        let next = &next[..next.len().min(PREFILL_CHUNK)];
+        if next.len() > ROUND_WIDTH {
+            state.next_rows = Some(self.chunk_rows(&state.kept, next));
+        }
         self.gpu
             .stream
             .synchronize()
             .expect("wait for chunk prefill");
         state.kept.position += tokens.len();
         state.kept.fed_tokens.extend_from_slice(tokens);
-        if let Some(tail) = round_tail {
-            state.rounds.insert(rem, tail);
-        }
+        chunk.tail = round_tail;
         state.chunk = Some(chunk);
         if need_logits {
             self.final_mix(state);
         }
     }
 
+    fn chunk_tiles(&self) -> bool {
+        self.steps.expert_tiles
+            && tiles_fit(self.config.moe_intermediate_size, self.config.hidden_size)
+    }
+
     fn new_chunk_scratch(&self) -> ChunkScratch {
         let streams_len = self.streams_len();
         let hidden = self.config.hidden_size;
         let experts = self.experts_count();
-        let work = self
+        let mut work = self
             .gpu
             .expert_chunk_work(self.config.moe_intermediate_size, hidden)
             .expect("allocate chunk expert work");
+        if self.chunk_tiles() {
+            work.stage = Some(self.gpu.expert_stage());
+        }
+        let round = self.new_batch_round(&work, CHUNK_COLUMNS);
         let full_batches = PREFILL_CHUNK / CHUNK_COLUMNS;
         let mut micro = Vec::with_capacity(full_batches);
         for _ in 0..full_batches {
@@ -4084,7 +4264,8 @@ impl GpuModel {
             shared_gate_logit: self.zeroed(PREFILL_CHUNK),
             moe_out: self.zeroed(PREFILL_CHUNK * hidden),
             work,
-            round: self.new_round(CHUNK_COLUMNS, false),
+            round,
+            tail: None,
             micro,
             tail_micro: None,
             full_graph: None,
@@ -4211,11 +4392,11 @@ impl GpuModel {
         }
         .expect("launch the state commit");
         unsafe {
-            self.gpu.module.delta_history_commit(
+            self.gpu.module.history_commit(
                 &self.gpu.stream,
                 LaunchConfig::for_num_elems((layers * channels) as u32),
                 &pool.qkv,
-                kernel_size,
+                kernel_size - 1,
                 channels as u32,
                 count as u32,
                 layers as u32,
@@ -4461,44 +4642,31 @@ impl GpuModel {
         .expect("launch grouped_conv");
     }
 
-    fn block_column(
-        &self,
-        drafter: &Dflash,
-        cache: &mut DflashCache,
-        block: &mut Block,
-        index: usize,
-    ) {
+    fn block_columns(&self, drafter: &Dflash, cache: &mut DflashCache, block: &mut Block) {
         let config = &drafter.config;
-        let position = self.column(&block.positions, index, ROUND_WIDTH);
-        let query_normed = self.column(&block.query_normed, index, ROUND_WIDTH);
-        let mut query = self.column(&block.query, index, ROUND_WIDTH);
-        self.rotary_with(
-            &query_normed,
+        self.rotary_columns(
+            &block.query_normed,
             &drafter.inv_freq,
             config.head_dim,
-            &position,
-            &mut query,
+            &block.positions,
+            &mut block.query,
         );
-        let key_normed = self.column(&block.key_normed, index, ROUND_WIDTH);
-        let mut key = self.column(&block.key, index, ROUND_WIDTH);
-        self.rotary_with(
-            &key_normed,
+        self.rotary_columns(
+            &block.key_normed,
             &drafter.inv_freq,
             config.head_dim,
-            &position,
-            &mut key,
+            &block.positions,
+            &mut block.key,
         );
-        let value = self.column(&block.value, index, ROUND_WIDTH);
-        self.kv_append_ring(&key, &position, &mut cache.keys);
-        self.kv_append_ring(&value, &position, &mut cache.values);
-        let mut core = self.column(&block.core, index, ROUND_WIDTH);
-        self.attend_ring_with(
-            &query,
+        self.kv_append_ring_columns(&block.key, &block.positions, &mut cache.keys);
+        self.kv_append_ring_columns(&block.value, &block.positions, &mut cache.values);
+        self.attend_ring_columns(
+            &block.query,
             cache,
             config.head_dim,
             dflash_key_value_width(config),
-            &position,
-            &mut core,
+            &block.positions,
+            &mut block.core,
         );
     }
 
@@ -4562,9 +4730,7 @@ impl GpuModel {
             quantized,
             &mut block.value,
         );
-        for index in 0..ROUND_WIDTH {
-            self.block_column(drafter, cache, block, index);
-        }
+        self.block_columns(drafter, cache, block);
         let quantized = self.quantized_input(&block.core, &mut block.quantized);
         self.gpu.multiply_read(
             &name("self_attn.o_proj.weight"),
@@ -8384,9 +8550,15 @@ mod tests {
         let ref_scores = model.scores(&mut ref_state);
 
         let mut chunk_state = model.new_state();
-        model.feed_chunk(&mut chunk_state, &tokens[..13], false, true);
+        model.feed_chunk(
+            &mut chunk_state,
+            &tokens[..13],
+            &tokens[13..19],
+            false,
+            true,
+        );
         let ckpt = model.checkpoint(&chunk_state, true);
-        model.feed_chunk(&mut chunk_state, &tokens[13..19], true, true);
+        model.feed_chunk(&mut chunk_state, &tokens[13..19], &[], true, true);
         let chunk_scores = model.scores(&mut chunk_state);
         assert_close(&chunk_scores, &ref_scores, "feed_chunk vs feed_round");
 
@@ -8394,7 +8566,7 @@ mod tests {
         model.reset_state(&mut chunk_state);
         model.feed_round(&mut chunk_state, &[5, 6, 7]);
         model.restore_checkpoint(&mut chunk_state, &ckpt, true);
-        model.feed_chunk(&mut chunk_state, &tokens[13..19], true, true);
+        model.feed_chunk(&mut chunk_state, &tokens[13..19], &[], true, true);
         let restored_scores = model.scores(&mut chunk_state);
         assert_close(
             &restored_scores,
@@ -8420,7 +8592,7 @@ mod tests {
         assert!(super::PrefixCheckpoint::load_from_path(&ckpt_path, "wrong-tag").is_err());
         model.reset_state(&mut chunk_state);
         model.restore_checkpoint(&mut chunk_state, &loaded_ckpt, true);
-        model.feed_chunk(&mut chunk_state, &tokens[13..19], true, true);
+        model.feed_chunk(&mut chunk_state, &tokens[13..19], &[], true, true);
         let disk_scores = model.scores(&mut chunk_state);
         assert_close(&disk_scores, &ref_scores, "disk checkpoint vs reference");
 
@@ -8533,7 +8705,7 @@ mod tests {
 
         let mut split_work = DeviceBuffer::<f32>::zeroed(
             &gpu.stream,
-            q_heads * super::ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+            q_heads * super::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
         )
         .expect("alloc split work");
         let mut gqa_out = DeviceBuffer::<f32>::zeroed(&gpu.stream, q_width).expect("alloc gqa out");
@@ -8541,12 +8713,13 @@ mod tests {
             gpu.module
                 .attend_paged_gqa_split(
                     &gpu.stream,
-                    crate::gpu::launch_blocks(kv_heads * super::ATTN_SPLITS, head_dim),
+                    crate::gpu::launch_blocks(kv_heads * super::MOST_ATTN_SPLITS, head_dim),
                     &q_dev,
                     &kv.keys_ptrs,
                     &kv.values_ptrs,
                     kv_width as u32,
                     &pos_dev,
+                    super::MOST_ATTN_SPLITS as u32,
                     &mut split_work,
                 )
                 .expect("attend_paged_gqa_split");
@@ -8555,6 +8728,7 @@ mod tests {
                     &gpu.stream,
                     crate::gpu::launch_blocks(q_heads, head_dim),
                     &split_work,
+                    super::MOST_ATTN_SPLITS as u32,
                     &mut gqa_out,
                 )
                 .expect("attend_paged_gqa_reduce");
@@ -8625,12 +8799,12 @@ mod tests {
 
         let mut split_ref = DeviceBuffer::<f32>::zeroed(
             &gpu.stream,
-            cols * q_heads * super::ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+            cols * q_heads * super::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
         )
         .expect("split_ref");
         let mut split_tile = DeviceBuffer::<f32>::zeroed(
             &gpu.stream,
-            cols * q_heads * super::ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+            cols * q_heads * super::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
         )
         .expect("split_tile");
         let mut out_ref =
@@ -8642,12 +8816,13 @@ mod tests {
             gpu.module
                 .attend_paged_gqa_split(
                     &gpu.stream,
-                    crate::gpu::launch_blocks(cols * kv_heads * super::ATTN_SPLITS, head_dim),
+                    crate::gpu::launch_blocks(cols * kv_heads * super::MOST_ATTN_SPLITS, head_dim),
                     &q_dev,
                     &kv.keys_ptrs,
                     &kv.values_ptrs,
                     kv_width as u32,
                     &pos_dev,
+                    super::MOST_ATTN_SPLITS as u32,
                     &mut split_ref,
                 )
                 .expect("attend_paged_gqa_split");
@@ -8656,6 +8831,7 @@ mod tests {
                     &gpu.stream,
                     crate::gpu::launch_blocks(cols * q_heads, head_dim),
                     &split_ref,
+                    super::MOST_ATTN_SPLITS as u32,
                     &mut out_ref,
                 )
                 .expect("attend_paged_gqa_reduce ref");
@@ -8663,7 +8839,7 @@ mod tests {
                 .attend_paged_gqa_prefill_split(
                     &gpu.stream,
                     crate::gpu::launch_blocks(
-                        cols.div_ceil(super::PREFILL_Q_COLS) * kv_heads * super::ATTN_SPLITS,
+                        cols.div_ceil(super::PREFILL_Q_COLS) * kv_heads * super::MOST_ATTN_SPLITS,
                         super::PREFILL_ATTN_THREADS,
                     ),
                     &q_dev,
@@ -8671,6 +8847,7 @@ mod tests {
                     &kv.values_ptrs,
                     kv_width as u32,
                     &pos_dev,
+                    super::MOST_ATTN_SPLITS as u32,
                     &mut split_tile,
                 )
                 .expect("attend_paged_gqa_prefill_split");
@@ -8679,6 +8856,7 @@ mod tests {
                     &gpu.stream,
                     crate::gpu::launch_blocks(cols * q_heads, head_dim),
                     &split_tile,
+                    super::MOST_ATTN_SPLITS as u32,
                     &mut out_tile,
                 )
                 .expect("attend_paged_gqa_reduce tile");
@@ -8700,7 +8878,7 @@ mod tests {
     }
 
     #[test]
-    fn fp8_kv_prefill_and_decode_match_fp16_gqa() {
+    fn fp8_kv_attention_matches_fp16_gqa_at_every_round_width() {
         let gpu = crate::gpu::Gpu::start().expect("start GPU");
         let head_dim = 256usize;
         let kv_heads = 2usize;
@@ -8708,7 +8886,6 @@ mod tests {
         let kv_width = kv_heads * head_dim;
         let q_width = q_heads * head_dim;
         let kv_len = 540usize;
-        let cols = 35usize;
 
         let mut kv16 = super::PagedAttentionLayer::new(&gpu.stream, kv_width);
         let mut kv8 = super::PagedAttentionLayer::with_format(
@@ -8768,114 +8945,114 @@ mod tests {
                 .expect("append kv8 pair");
         }
 
-        let mut host_q = vec![0.0f32; cols * q_width];
-        for c in 0..cols {
-            for i in 0..q_width {
-                host_q[c * q_width + i] = (((c * 23 + i * 11) % 197) as f32 - 98.0) * 0.02;
+        let rounds = [
+            (1usize, kv_len - 6),
+            (1, kv_len - 3),
+            (1, kv_len),
+            (2, kv_len),
+            (4, kv_len),
+            (8, kv_len),
+            (35, kv_len),
+        ];
+        let mut seen: std::collections::HashMap<u32, Vec<f32>> = Default::default();
+        for (cols, end) in rounds {
+            let positions: Vec<u32> = (end - cols..end).map(|position| position as u32).collect();
+            let mut host_q = vec![0.0f32; cols * q_width];
+            for c in 0..cols {
+                for i in 0..q_width {
+                    let mixed = positions[c] as usize * 23 + i * 11;
+                    host_q[c * q_width + i] = ((mixed % 197) as f32 - 98.0) * 0.02;
+                }
             }
-        }
-        let positions: Vec<u32> = (0..cols).map(|c| (kv_len - cols + c) as u32).collect();
-        let q_dev = DeviceBuffer::from_host(&gpu.stream, &host_q).expect("upload q");
-        let pos_dev = DeviceBuffer::from_host(&gpu.stream, &positions).expect("upload q pos");
+            let q_dev = DeviceBuffer::from_host(&gpu.stream, &host_q).expect("upload q");
+            let pos_dev = DeviceBuffer::from_host(&gpu.stream, &positions).expect("upload q pos");
 
-        let mut split_16 = DeviceBuffer::<f32>::zeroed(
-            &gpu.stream,
-            cols * q_heads * super::ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
-        )
-        .expect("split_16");
-        let mut split_8d = DeviceBuffer::<f32>::zeroed(
-            &gpu.stream,
-            cols * q_heads * super::ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
-        )
-        .expect("split_8d");
-        let mut split_8p = DeviceBuffer::<f32>::zeroed(
-            &gpu.stream,
-            cols * q_heads * super::ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
-        )
-        .expect("split_8p");
-        let mut out_16 = DeviceBuffer::<f32>::zeroed(&gpu.stream, cols * q_width).expect("out_16");
-        let mut out_8d = DeviceBuffer::<f32>::zeroed(&gpu.stream, cols * q_width).expect("out_8d");
-        let mut out_8p = DeviceBuffer::<f32>::zeroed(&gpu.stream, cols * q_width).expect("out_8p");
+            let mut split_16 = DeviceBuffer::<f32>::zeroed(
+                &gpu.stream,
+                cols * q_heads * super::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+            )
+            .expect("split_16");
+            let mut split_8p = DeviceBuffer::<f32>::zeroed(
+                &gpu.stream,
+                cols * q_heads * super::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+            )
+            .expect("split_8p");
+            let mut out_16 =
+                DeviceBuffer::<f32>::zeroed(&gpu.stream, cols * q_width).expect("out_16");
+            let mut out_8p =
+                DeviceBuffer::<f32>::zeroed(&gpu.stream, cols * q_width).expect("out_8p");
 
-        unsafe {
-            gpu.module
-                .attend_paged_gqa_split(
-                    &gpu.stream,
-                    crate::gpu::launch_blocks(cols * kv_heads * super::ATTN_SPLITS, head_dim),
-                    &q_dev,
-                    &kv16.keys_ptrs,
-                    &kv16.values_ptrs,
-                    kv_width as u32,
-                    &pos_dev,
-                    &mut split_16,
-                )
-                .expect("fp16 ref");
-            gpu.module
-                .attend_paged_gqa_reduce(
-                    &gpu.stream,
-                    crate::gpu::launch_blocks(cols * q_heads, head_dim),
-                    &split_16,
-                    &mut out_16,
-                )
-                .expect("reduce 16");
-            gpu.module
-                .attend_paged_gqa_split_fp8(
-                    &gpu.stream,
-                    crate::gpu::launch_blocks(cols * kv_heads * super::ATTN_SPLITS, head_dim),
-                    &q_dev,
-                    &kv8.keys_ptrs,
-                    &kv8.values_ptrs,
-                    kv_width as u32,
-                    &pos_dev,
-                    &mut split_8d,
-                )
-                .expect("fp8 decode");
-            gpu.module
-                .attend_paged_gqa_reduce(
-                    &gpu.stream,
-                    crate::gpu::launch_blocks(cols * q_heads, head_dim),
-                    &split_8d,
-                    &mut out_8d,
-                )
-                .expect("reduce 8d");
-            gpu.module
-                .attend_paged_gqa_prefill_split_fp8(
-                    &gpu.stream,
-                    crate::gpu::launch_blocks(
-                        cols.div_ceil(super::PREFILL8_Q_COLS) * kv_heads * super::ATTN_SPLITS,
-                        super::PREFILL8_ATTN_THREADS,
-                    ),
-                    &q_dev,
-                    &kv8.keys_ptrs,
-                    &kv8.values_ptrs,
-                    kv_width as u32,
-                    &pos_dev,
-                    &mut split_8p,
-                )
-                .expect("fp8 prefill 8-col");
-            gpu.module
-                .attend_paged_gqa_reduce(
-                    &gpu.stream,
-                    crate::gpu::launch_blocks(cols * q_heads, head_dim),
-                    &split_8p,
-                    &mut out_8p,
-                )
-                .expect("reduce 8p");
-        }
-        let r16 = out_16.to_host_vec(&gpu.stream).expect("read out_16");
-        let r8d = out_8d.to_host_vec(&gpu.stream).expect("read out_8d");
-        let r8p = out_8p.to_host_vec(&gpu.stream).expect("read out_8p");
-        for (idx, ((&a, &b), &c)) in r16.iter().zip(r8d.iter()).zip(r8p.iter()).enumerate() {
-            let db = (a - b).abs();
-            let dc = (a - c).abs();
-            assert!(
-                db <= 3e-2 + 3e-2 * a.abs(),
-                "fp8 decode vs fp16 mismatch at {idx}: ref={a} fp8d={b} diff={db}"
-            );
-            assert!(
-                dc <= 3e-2 + 3e-2 * a.abs(),
-                "fp8 prefill vs fp16 mismatch at {idx}: ref={a} fp8p={c} diff={dc}"
-            );
+            unsafe {
+                gpu.module
+                    .attend_paged_gqa_split(
+                        &gpu.stream,
+                        crate::gpu::launch_blocks(
+                            cols * kv_heads * super::MOST_ATTN_SPLITS,
+                            head_dim,
+                        ),
+                        &q_dev,
+                        &kv16.keys_ptrs,
+                        &kv16.values_ptrs,
+                        kv_width as u32,
+                        &pos_dev,
+                        super::MOST_ATTN_SPLITS as u32,
+                        &mut split_16,
+                    )
+                    .expect("fp16 ref");
+                gpu.module
+                    .attend_paged_gqa_reduce(
+                        &gpu.stream,
+                        crate::gpu::launch_blocks(cols * q_heads, head_dim),
+                        &split_16,
+                        super::MOST_ATTN_SPLITS as u32,
+                        &mut out_16,
+                    )
+                    .expect("reduce 16");
+                gpu.module
+                    .attend_paged_gqa_prefill_split_fp8(
+                        &gpu.stream,
+                        crate::gpu::launch_blocks(
+                            cols.div_ceil(super::PREFILL8_Q_COLS)
+                                * kv_heads
+                                * super::MOST_ATTN_SPLITS,
+                            super::PREFILL8_ATTN_THREADS,
+                        ),
+                        &q_dev,
+                        &kv8.keys_ptrs,
+                        &kv8.values_ptrs,
+                        kv_width as u32,
+                        &pos_dev,
+                        super::MOST_ATTN_SPLITS as u32,
+                        &mut split_8p,
+                    )
+                    .expect("fp8 prefill 8-col");
+                gpu.module
+                    .attend_paged_gqa_reduce(
+                        &gpu.stream,
+                        crate::gpu::launch_blocks(cols * q_heads, head_dim),
+                        &split_8p,
+                        super::MOST_ATTN_SPLITS as u32,
+                        &mut out_8p,
+                    )
+                    .expect("reduce 8p");
+            }
+            let r16 = out_16.to_host_vec(&gpu.stream).expect("read out_16");
+            let r8p = out_8p.to_host_vec(&gpu.stream).expect("read out_8p");
+            for (position, out) in positions.iter().zip(r8p.chunks(q_width)) {
+                let first = seen.entry(*position).or_insert_with(|| out.to_vec());
+                let same = first
+                    .iter()
+                    .zip(out)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "position {position} differs in a round of {cols}");
+            }
+            for (idx, (&a, &b)) in r16.iter().zip(r8p.iter()).enumerate() {
+                let diff = (a - b).abs();
+                assert!(
+                    diff <= 3e-2 + 3e-2 * a.abs(),
+                    "{cols} columns, fp8 vs fp16 mismatch at {idx}: ref={a} fp8={b} diff={diff}"
+                );
+            }
         }
     }
 

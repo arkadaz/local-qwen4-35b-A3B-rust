@@ -1,10 +1,12 @@
 use local_llm::answer::{Engine, GpuEngine, OURS_DIR, answer};
 use local_llm::chat::{Message, Role, Tokenizers, chat_ids, load_tokenizers, real_prompt_ids};
-use local_llm::gpu::CHOSEN_EXPERTS;
 use local_llm::gpu::expert_use::{ExpertUse, USE_FILE, placing_order, share_in_vram};
 use local_llm::gpu::model::GpuModel;
+use local_llm::gpu::{CHOSEN_EXPERTS, ROUND_WIDTH};
 
 const MAX_TOKENS: usize = 256;
+const WINDOW: usize = 2048;
+const WINDOWS_PER_FILE: usize = 7;
 const PROMPTS: [&str; 24] = [
     "Write a Python function that returns the n-th Fibonacci number, then explain how it works.",
     "What is 17 times 23? Show the steps.",
@@ -33,16 +35,21 @@ const PROMPTS: [&str; 24] = [
 ];
 
 fn main() {
+    let files: Vec<String> = std::env::args().skip(1).collect();
     let tokenizers = load_tokenizers();
     let model = GpuModel::open(OURS_DIR).expect("open our model");
-    let profile = record_prompts(&model, &tokenizers);
+    let mut profile = record_prompts(&model, &tokenizers);
+    for file in &files {
+        profile.add(&record_file(&model, &tokenizers, file));
+    }
     let path = format!("{OURS_DIR}/{USE_FILE}");
     std::fs::write(&path, profile.text()).expect("write the use file");
     let first_layer: u32 = profile.layers[0].iter().sum();
     let tokens = first_layer as usize / CHOSEN_EXPERTS;
     println!(
-        "recorded {} prompts, {tokens} tokens, wrote {path}",
-        PROMPTS.len()
+        "recorded {} prompts and {} files, {tokens} tokens, wrote {path}",
+        PROMPTS.len(),
+        files.len()
     );
     report_held_out(&model, &profile);
 }
@@ -68,6 +75,25 @@ fn record_prompts(model: &GpuModel, tokenizers: &Tokenizers) -> ExpertUse {
             &mut |_| true,
         )
         .expect("the closure never stops the run");
+        profile.add(&engine.expert_use());
+    }
+    profile
+}
+
+fn record_file(model: &GpuModel, tokenizers: &Tokenizers, path: &str) -> ExpertUse {
+    let text = std::fs::read_to_string(path).expect("read the text file");
+    let encoding = tokenizers
+        .plain
+        .encode(text, false)
+        .expect("tokenize the text file");
+    let ids = encoding.get_ids();
+    let step = (ids.len() / WINDOWS_PER_FILE).max(WINDOW);
+    let mut profile = empty_use(model);
+    for part in ids.chunks(step).take(WINDOWS_PER_FILE) {
+        let mut engine = GpuEngine::new(model);
+        for round in part[..part.len().min(WINDOW)].chunks(ROUND_WIDTH) {
+            engine.feed_round(round);
+        }
         profile.add(&engine.expert_use());
     }
     profile

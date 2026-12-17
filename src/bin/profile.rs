@@ -147,6 +147,17 @@ impl Engine for Profiled<'_> {
     fn keep(&mut self, count: usize) {
         self.timed(|engine| engine.keep(count));
     }
+
+    fn prefill_cached(
+        &mut self,
+        ids: &[u32],
+        static_prefix_len: Option<usize>,
+        on: &mut dyn FnMut(Progress) -> bool,
+    ) -> Option<usize> {
+        let cached = self.timed(|engine| engine.prefill_cached(ids, static_prefix_len, on));
+        self.model.start_timer();
+        cached
+    }
 }
 
 fn main() {
@@ -186,7 +197,6 @@ fn usage() -> ! {
 
 fn profile_on_gpu(full: &Tokenizer, ids: &[u32], started: Instant) {
     let model = open_model().expect("open our model");
-    model.start_timer();
     let mut profiled = Profiled::new(&model, ids.len());
     let mut out = io::stdout();
     let mut from_token: Option<(usize, f64)> = None;
