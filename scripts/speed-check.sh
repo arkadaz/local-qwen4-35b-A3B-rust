@@ -16,7 +16,7 @@ PROSE_QUESTION="Explain in about 150 words why the sky is blue."
 ANSWER_MIN_TOKENS=11
 PROSE_MIN_TOKENS=60
 PROSE_TARGET_MS=15.00
-STOP_TARGET_MS=3.42
+export LOCAL_LLM_STEPS=${LOCAL_LLM_STEPS:-stage_rows,stage_overlap,attention,delta,dense,expert_tiles,mix}
 
 fail() {
   echo "speed FAILED: $1"
@@ -38,11 +38,8 @@ ms_per_token_from() {
   ' "$1"
 }
 
-for name in serve generate check_model; do
-  if pgrep -x "$name" > /dev/null; then
-    fail "$name is running"
-  fi
-done
+[ -x "$GENERATE" ] || fail "$GENERATE is missing, build it: cargo oxide build --arch sm_120a -- --release --bin generate"
+busy=$(bash scripts/card-is-free.sh) || fail "$busy"
 
 start_cache_mb=$(free -m | awk '/^Mem:/ {print $6}')
 if [ "$start_cache_mb" -ge "$START_LIMIT_MB" ]; then
@@ -63,19 +60,19 @@ if [ "$answer" != "Paris" ]; then
 fi
 echo "answer ok"
 
-ms_per_question_token=$(awk -v first_token=8 -v last_token=32 -v total=35 '
-  $4 == first_token && $6 == total { first_seconds = $8 }
-  $4 == last_token && $6 == total { last_seconds = $8 }
+question_ms=$(awk '
+  $1 == "reading" && $4 == 0 { first_seconds = $8 }
+  $1 == "reading" && $4 == $6 { last_seconds = $8 }
   END {
     if (first_seconds != "" && last_seconds != "") {
-      printf "%.2f", (last_seconds - first_seconds) / (last_token - first_token) * 1000
+      printf "%.0f", (last_seconds - first_seconds) * 1000
     }
   }
 ' "$LOG.err")
-if [ -z "$ms_per_question_token" ]; then
-  fail "no reading line for 8 or 32 of 35 tokens in $LOG.err"
+if [ -z "$question_ms" ]; then
+  fail "no reading line for the start or the end of the question in $LOG.err"
 fi
-echo "ms per question token: $ms_per_question_token"
+echo "ms to read the question: $question_ms"
 
 rm -f "$LOG2.watch"
 bash scripts/watch-cache.sh "$WATCH_LIMIT_MB" "$LOG2" "$GENERATE" "$COUNT_QUESTION"
@@ -122,12 +119,6 @@ if [ -z "$prose_accepted" ]; then
   fail "no drafts line in $LOG3.err"
 fi
 echo "prose draft accepted: $prose_accepted%"
-
-if awk -v got="$ms_per_prose_token" -v target="$STOP_TARGET_MS" 'BEGIN { exit !(got <= target) }'; then
-  echo "stop target $STOP_TARGET_MS ms: reached"
-else
-  echo "stop target $STOP_TARGET_MS ms: not reached"
-fi
 
 highest_cache_mb=$(awk '$2 == "buff/cache" && $3 > max { max = $3 } END { print max + 0 }' "$LOG.watch" "$LOG2.watch" "$LOG3.watch")
 echo "highest buff/cache: $highest_cache_mb MB"

@@ -6,6 +6,8 @@ source: v12 T1 engineer, Learned: `cuMemAllocHost` memory is readable by kernels
 since: v12
 ---
 
+Replaced by [[fetched-experts-stay-on-the-card]] in v34: a fetched expert is now copied into a live slot in VRAM and stays there. Reading in place is only what happens past 24 fetches a round.
+
 `Gpu` keeps the records of every expert placed in pinned RAM in pinned host memory and hands the kernels a device view of it, so a pinned expert is read over PCIe by the kernel itself; an expert's home with the `PINNED_HOME` bit (1 << 31) says it lives there. There is no slot, no copy before the multiply and no wait between experts, so a whole round can be one CUDA graph.
 
 Why: the in-place read took the same time as the copies (about 405 against 400 µs a pair) and lets the graph hold every multiply; the copies were never the bottleneck, the PCIe reads are. Since v20 each chosen expert is read once a round, which cut the pinned reads.

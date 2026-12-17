@@ -377,7 +377,7 @@ Build in this order. Check each block against the tiny model first, then against
 
 ### Phase 10: Make it fast
 
-**Rule:** look at the timeline in Nsight Systems (`nsys`, installed with CUDA) first. Fix the biggest slice, then measure again. Use Nsight Compute (`ncu`) to study one kernel.
+**Rule:** look at the timeline in Nsight Systems (`nsys`, installed with CUDA) first. Fix the biggest slice, then measure again. Use Nsight Compute (`ncu`) to study one kernel. (Changed: on this PC `nsys` and `ncu` crashed Windows three times, so the timeline is now the table of our own `profile` program.)
 
 Ideas to try, in the order the timeline asks for them:
 

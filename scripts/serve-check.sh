@@ -10,6 +10,10 @@ SERVE=/home/user/target/local-llm/release/serve
 LOG=/home/user/serve
 FRANCE='{"messages":[{"role":"user","content":"Reply with one word: what is the capital of France?"}],"max_tokens":1}'
 COUNT_STREAM='{"messages":[{"role":"user","content":"Count from 1 to 50, separated by commas."}],"stream":true}'
+export LOCAL_LLM_STEPS=${LOCAL_LLM_STEPS:-stage_rows,stage_overlap,attention,delta,dense,expert_tiles,mix}
+export LOCAL_LLM_TEMPERATURE=0
+export LOCAL_LLM_PREFIX_CACHE=""
+export LOCAL_LLM_SESSION_CACHE=""
 BUSY_PID=""
 WATCH_PID=""
 FIRST_CURL=""
@@ -89,12 +93,18 @@ step_models() {
   echo "models ok"
 }
 
+step_health() {
+  code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health)
+  [ "$code" = 200 ] || fail health "status $code, want 200"
+  echo "health ok"
+}
+
 step_refuse() {
   reply=$(curl -s -m 10 -w '\n%{http_code}' -H 'Content-Type: application/json' \
-    -d '{"messages":[{"role":"tool","content":"x"}]}' http://127.0.0.1:8000/v1/chat/completions)
+    -d '{"messages":[{"role":"critic","content":"x"}]}' http://127.0.0.1:8000/v1/chat/completions)
   code=$(printf '%s' "$reply" | tail -n 1)
   [ "$code" = 400 ] || fail refuse "status $code, want 400"
-  printf '%s' "$reply" | grep -q 'role tool is not supported' || fail refuse "wrong reason: $reply"
+  printf '%s' "$reply" | grep -q 'role critic is not supported' || fail refuse "wrong reason: $reply"
   echo "refuse ok"
 }
 
@@ -123,7 +133,7 @@ step_memory() {
 }
 
 reading_count() {
-  grep -c 'reading the question: 8 of 35 tokens' "$LOG.err"
+  grep -c 'reading the question: [0-9]* of 35 tokens' "$LOG.err"
 }
 
 wait_for_new_reading() {
@@ -149,7 +159,7 @@ step_leave() {
   curl -N -s -m 1200 -H 'Content-Type: application/json' -d "$COUNT_STREAM" \
     http://127.0.0.1:8000/v1/chat/completions > "$LOG.leave" 2>/dev/null &
   FIRST_CURL=$!
-  wait_for_line "$LOG.leave" '^data: {' || fail leave "no piece of the answer within 60 s"
+  wait_for_line "$LOG.leave" '^data: {' || fail leave "no data line within 60 s"
   kill "$FIRST_CURL" 2>/dev/null
   wait "$FIRST_CURL" 2>/dev/null
   FIRST_CURL=""
@@ -165,10 +175,13 @@ step_leave() {
   echo "leave ok"
 }
 
+[ -x "$SERVE" ] || fail build "$SERVE is missing, build it: cargo oxide build --arch sm_120a -- --release --bin serve"
+busy=$(bash scripts/card-is-free.sh) || fail card "$busy"
 step_busy
 step_start
 step_local
 step_models
+step_health
 step_refuse
 echo "quick ok"
 if [ "$mode" = full ]; then

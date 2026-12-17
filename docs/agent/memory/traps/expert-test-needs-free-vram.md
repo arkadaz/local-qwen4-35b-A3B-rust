@@ -1,6 +1,6 @@
 ---
 name: expert-test-needs-free-vram
-description: with no budget the open places experts by the free VRAM less 1 GiB (1.5 GiB with a drafter), so a test that opens 4-bit experts with no budget and asserts where they went fails while another process holds the GPU; no test does so today
+description: with no budget the open places experts by the free VRAM less a reserve (3,456 MiB since v28, 256 MiB more with a drafter), so a test that opens 4-bit experts with no budget and asserts where they went fails while another process holds the GPU; no test does so today
 about: src/gpu/mod.rs (expert_budget, reserve_bytes), src/gpu/model.rs, every cargo oxide test run
 source: v8 T2 engineer report, Learned (the first such test assumed more than 1 GiB plus a tiny group free); read in the code at the v10 to v24 close: `Gpu::open` is `open_with_use(weights, None, None)`, `expert_budget(None, reserve)` is `free_vram_bytes()` (`cuMemGetInfo_v2`) less `reserve_bytes(dflash)` (`VRAM_RESERVE_BYTES` 1 GiB, + `DFLASH_RESERVE_BYTES` 512 MiB with a drafter); docs/agent/behavior/gpu.md (no test opens 4-bit experts without a budget). Not run with a busy GPU
 since: v8

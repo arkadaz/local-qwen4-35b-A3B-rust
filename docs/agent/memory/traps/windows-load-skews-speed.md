@@ -1,7 +1,7 @@
 ---
 name: windows-load-skews-speed
 description: the user's own heavy jobs on Windows (a Python research job) made the same code time 2 to 6 times slower; print the load before a timing, never stop their jobs, run again later
-about: scripts/speed-check.sh, scripts/profile-check.sh, any timing
+about: scripts/speed-check.sh, any timing
 source: v11 spec and sheet, 2026-12-13: v10 T7's code measured 100 ms a token, then 207, 425, 575 and 190 ms while the user's Python job held about 8 of the 16 Windows threads ("งาน Python ของคุณ"; not ours, never stopped); user: "I just stop other work do it" (v16 to v18 request lines); v13 understand: Windows CPU at 100% from the user's `python` processes; v20 to v24 tasks print `cat /proc/loadavg` before each run and judge by the lowest of up to 3 runs
 since: v11
 ---

@@ -17,4 +17,4 @@ Every piece of code is the simplest version that still shows the idea. The full 
 
 Why: the code is for learning; extra structure hides the idea being taught.
 
-Links: see [[no-rust-shorthand]] · see [[no-git]]
+Links: see [[no-rust-shorthand]] · see [[git-since-2026-12-15]]

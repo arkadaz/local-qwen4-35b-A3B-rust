@@ -6,6 +6,8 @@ source: v6 spec Decisions, planner; the v6 request said "ทำให้คร�
 since: v6
 ---
 
+Since v28 this holds for `generate` and `profile` only: `serve` samples, thinks and calls tools as the request says, because the user runs it from Pi.
+
 `answer` takes the token with the highest score, the lowest index on a tie (`argmax`). The frame ends `<think></think>`, so thinking is always off. `generate` prints a piece as soon as its token is chosen, with a progress line on stderr while it reads the question; `serve` ignores `temperature`, `top_p` and the other sampling fields of a request.
 
 Why: the user asked not to be asked, so the planner answered the questions (how to pick, thinking, when to print) with the recommended answer. They are not the user's word. The progress line is the planner's addition, so a silence of about 7 minutes is not silent; deleting its one `eprintln!` takes it out.

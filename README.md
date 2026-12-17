@@ -2,11 +2,13 @@
 
 A from-scratch Rust inference engine and OpenAI-compatible local API for **Qwen4-35B-A3B** (4-bit NVFP4 experts, hybrid DeltaNet + sparse attention) running on an RTX 5070 Ti 16 GB under WSL2 Ubuntu 24.04.
 
-**Current status: v33 complete** — 500K–1M context support: all experts pinned in host RAM with dynamic VRAM rebalancing between experts and KV pages, full 4096-page/layer (`1,048,576`-token) KV table in VRAM, long-context checkpoint hygiene, CUDA-graph recapture on expert buffer changes (`sync_graph_generation`), and a fast `≤200K` path that restores all `5,234` hot experts after prefill, on top of v30–v32's preemptible prefills, background checkpoint saves, host-KV promotion, FP8 KV + CoW sharing, RadixCache, 8-column `cp.async` FP8 prefill attention, and live Pi API integration.
+**Status: v34.** The base is v33: 500K–1M context support: all experts pinned in host RAM with dynamic VRAM rebalancing between experts and KV pages, full 4096-page/layer (`1,048,576`-token) KV table in VRAM, long-context checkpoint hygiene, CUDA-graph recapture on expert buffer changes (`sync_graph_generation`), and a fast `≤200K` path that restores all `5,234` hot experts after prefill, on top of v30–v32's preemptible prefills, background checkpoint saves, host-KV promotion, FP8 KV + CoW sharing, RadixCache, 8-column `cp.async` FP8 prefill attention, and live Pi API integration.
+
+**v34 (2026-12-17):** recently fetched experts stay on the card, the drafter has its own attention kernel, and whole conversations are parked in host RAM (this replaced the RadixCache). Answers come about twice as fast as before, see [Measured performance](#measured-performance).
 
 ## Optimization Techniques
 
-Every layer of the engine is tuned end-to-end across `v1`–`v33` for a **16 GB RTX 5070 Ti (`sm_120a`, `896 GB/s` VRAM)** paired with pinned host RAM over PCIe. Think of execution **as if you live inside the GPU**:
+Every layer of the engine is tuned end-to-end across `v1`–`v34` for a **16 GB RTX 5070 Ti (`sm_120a`, `896 GB/s` VRAM)** paired with pinned host RAM over PCIe. Think of execution **as if you live inside the GPU**:
 
 ### Living Inside the GPU: First Token → `<|im_end|>`
 
@@ -24,7 +26,7 @@ flowchart TB
         subgraph BOOT["0. BOOT (once)"]
             DENSE["VRAM Static: dense + lm_head + DFlash<br/>Int8Rows ~2.3 GB vs 4.63 GB BF16"]
             HOT["VRAM Static: 5,234 hot NVFP4 experts<br/>8,832 MiB · 95.6% held-out picks"]
-            DEMOTE["v33 Expert ↔ KV VRAM rebalance<br/>make_room_for_kv: demote hot experts 512 MiB steps → pinned host<br/>restore_expert_vram: all 5,234 back when ≤200K fits (64 MiB margin)<br/>expert_vram_generation → sync_graph_generation recaptures CUDA graphs"]
+            DEMOTE["v33 Expert ↔ KV VRAM rebalance<br/>make_room_for_kv: demote hot experts 256 MiB steps → pinned host<br/>restore_expert_vram: fills VRAM above 768 MiB free with the busiest experts (v34)<br/>expert_vram_generation → sync_graph_generation recaptures CUDA graphs"]
         end
         subgraph ARRIVE["1. TOKEN 1 ARRIVES — Prefill / Cache Hit"]
             HOSTENC["Host encodes ChatML + matches prefix"]
@@ -96,18 +98,18 @@ flowchart TB
 | Data | Physical Home | Bandwidth / Cap | How It Moves During Inference |
 |---|---|---|---|
 | **Dense weights + `lm_head` + DFlash** | **GPU VRAM** (`Int8Rows`) | `896 GB/s` | Quantized at open once (`4.63 GB → ~2.3 GB`); never leaves VRAM |
-| **5,234 hot NVFP4 experts** | **GPU VRAM** (packed `u32`) + pinned copy in host (v33) | `8,832 MiB` VRAM, `896 GB/s` | Read on-die by WMMA kernels (`95.6%` held-out picks); demoted to the pinned copy in `512 MiB` steps when long-context KV needs VRAM and restored after prefill/clear (all `5,234` back at `≤200K`, `free ≈ 150 MiB`) |
+| **5,234 hot NVFP4 experts** | **GPU VRAM** (packed `u32`) + pinned copy in host (v33) | `8,832 MiB` VRAM, `896 GB/s` | Read on-die by WMMA kernels (`95.6%` held-out picks); demoted to the pinned copy in `256 MiB` steps when long-context KV needs VRAM and brought back after prefill/clear while `768 MiB` stays free |
 | **5,006 cold NVFP4 experts** | **Pinned Host RAM** (`PinnedHostBuffer`) | `8,447 MiB` over PCIe | Direct UVA `pinned_view` read (once/round or once/3K chunk); v33 pins all `10,240` experts (`~17.3 GiB` total) so any hot expert can be demoted without disk I/O |
-| **KV Cache (`PagedAttentionLayer`)** | **GPU VRAM** first → **Pinned RAM** overflow | `256`-tok FP8 pages + per-head `f32` scale (`4096` pages/layer = `1,048,576` tokens; v33) | `Arc<PagePair>` CoW pages shared with the static prefix checkpoint (0 copy); written/read in VRAM (`~632 MiB` free at 104K); hot experts are demoted to pinned host (`512 MiB` steps) to keep long-context KV in VRAM, then restored after prefill/clear; host-spilled tail pages promoted back after prefill frees chunk scratch |
+| **KV Cache (`PagedAttentionLayer`)** | **GPU VRAM** first → **Pinned RAM** overflow | `256`-tok FP8 pages + per-head `f32` scale (`4096` pages/layer = `1,048,576` tokens; v33) | `Arc<PagePair>` CoW pages shared with the static prefix checkpoint (0 copy); written/read in VRAM (`~632 MiB` free at 104K); hot experts are demoted to pinned host (`256 MiB` steps) to keep long-context KV in VRAM, then restored after prefill/clear; host-spilled tail pages promoted back after prefill frees chunk scratch |
 | **DeltaNet recurrent memory & conv** | **GPU VRAM** (`delta_pool`) | `30` layers, `128` blks | Window buffer during draft verify; committed in-place on `keep()` |
 | **Hidden streams & norm/MLP intermediates** | **GPU VRAM** → **Shared Mem / Regs** | Fused INT8 blocks | Quantized in registers (`scaled_silu_quantize`, `0` spills) before write |
 | **N-gram PLE shards (20.5 GB)** | **NVMe / Linux OS Page Cache** | `Advice::Random`, `rayon` | `1.91 GB` scales prewarmed via `read_through`; rows staged HtoD overlapped |
-| **Parked conversations, state ring & static prefix** | **Host RAM + NVMe `.ckpt`** | `8 GiB` of parked conversations · `48`-slot state ring | When a prompt leaves the live conversation, `Sessions` ([src/sessions.rs](file:///D:/Local-LLM/src/sessions.rs)) parks its KV pages and states in host RAM and frees their VRAM; only pages that are new since the last parking are copied. After `60 s` without a request `DiskWriter` saves the live conversation, of any length, to `session-kv.ckpt` in the background |
+| **Parked conversations, state ring & static prefix** | **Host RAM + NVMe `.ckpt`** | `8 GiB` of parked conversations · `48`-slot state ring | When a prompt leaves the live conversation, `Sessions` ([src/sessions.rs](src/sessions.rs)) parks its KV pages and states in host RAM and frees their VRAM; only pages that are new since the last parking are copied. After `60 s` without a request `DiskWriter` saves the live conversation, of any length, to `session-kv.ckpt` in the background |
 
 ### 1. Disk, `mmap` & OS Page-Cache Movement
 - **Zero-OOM streaming load (`madvise` + `posix_fadvise`)**
   - *Why*: Opening `47.5 GB` of `mmap`ped safetensors fills the Linux OS page cache (`buff/cache`), which previously crashed WSL2 around `~42 GB`.
-  - *How*: As each layer finishes placing weights into VRAM or pinned RAM, `WeightSet::forget()` immediately calls `madvise(DontNeed)` + `posix_fadvise(POSIX_FADV_DONTNEED)` ([src/weights.rs](file:///D:/Local-LLM/src/weights.rs), [src/gpu/mod.rs](file:///D:/Local-LLM/src/gpu/mod.rs)).
+  - *How*: As each layer finishes placing weights into VRAM or pinned RAM, `WeightSet::forget()` immediately calls `madvise(DontNeed)` + `posix_fadvise(POSIX_FADV_DONTNEED)` ([src/weights.rs](src/weights.rs), [src/gpu/mod.rs](src/gpu/mod.rs)).
   - *Measured*: Peak `buff/cache` stays at **`7,432–7,680 MB`** under full `generate`/`speed-check` runs (well below the `20,000 MB` safety limit).
 - **Startup sequential prewarming (`read_through`, `~1.91 GB`)**
   - *Why*: Random-advised lookup tables stalled CPU staging and draft selection on cold OS page faults (`W = host: stage + selector` took `11.98 ms/round`).
@@ -121,7 +123,7 @@ flowchart TB
 ### 2. Weight Compression, Layout Packing & Tiered Placement
 - **4-bit NVFP4 MoE experts & FP8 n-gram tables**
   - *Why*: The `113.6 GB` BF16 checkpoint cannot fit in 16 GB VRAM + host working memory.
-  - *How*: [src/formats.rs](file:///D:/Local-LLM/src/formats.rs) packs two `E2M1` codes/byte + one `F8_E4M3` scale per `16` weights + per-expert F32 scale (`quantize` across 12 CPU cores); n-gram tables pack as `F8_E4M3` + per-row `f32` scales (`quantize_fp8_rows`).
+  - *How*: [src/formats.rs](src/formats.rs) packs two `E2M1` codes/byte + one `F8_E4M3` scale per `16` weights + per-expert F32 scale (`quantize` across 12 CPU cores); n-gram tables pack as `F8_E4M3` + per-row `f32` scales (`quantize_fp8_rows`).
   - *Measured*: Model footprint shrinks **`113.6 GB → 47.5 GB`** (`46,343,419,384` data bytes in 33 files); `compare_radixark` error `0.094` vs RadixArk's `0.085–0.089`.
 - **At-load INT8 dense quantization (`Int8Rows`)**
   - *Why*: Before `v13`, `634` dense BF16 matmuls read `3.6 GB` per token at only `~362 GB/s` (out of `896 GB/s` peak), eating half of decode time and `4.63 GB` VRAM.
@@ -135,12 +137,17 @@ flowchart TB
 ### 3. Zero-Copy PCIe Access, Activation Compression & Chunk Batching
 - **In-place PCIe zero-copy reads (`pinned_view`) & 100% GPU-resident pass**
   - *Why*: Intermediate GPU↔CPU state copies (`v10`: `447 ms`) and staging `HtoD` buffers wasted latency and PCIe bandwidth.
-  - *How*: `RawDeviceBuffer::borrowed_from_raw_parts` maps `PinnedHostBuffer` directly into CUDA VA for in-place kernel reads; routing (`pick_experts`), `homes` resolution, and all `40` layers + `lm_head` stay on GPU (only final scores/IDs return). *(Runtime `swaps` in [src/gpu/swaps.rs](file:///D:/Local-LLM/src/gpu/swaps.rs) and `AVX-512 VNNI` `cpu_experts` in [src/gpu/host_experts.rs](file:///D:/Local-LLM/src/gpu/host_experts.rs) remain gated off via `LOCAL_LLM_STEPS` after chunked Tensor Cores outperformed them.)*
+  - *How*: `RawDeviceBuffer::borrowed_from_raw_parts` maps `PinnedHostBuffer` directly into CUDA VA for in-place kernel reads; routing (`pick_experts`), `homes` resolution, and all `40` layers + `lm_head` stay on GPU (only final scores/IDs return). *(Runtime `swaps` in [src/gpu/swaps.rs](src/gpu/swaps.rs) and `AVX-512 VNNI` `cpu_experts` in [src/gpu/host_experts.rs](src/gpu/host_experts.rs) remain gated off via `LOCAL_LLM_STEPS` after chunked Tensor Cores outperformed them.)*
   - *Measured*: Zero host round-trips cut **`447 → ~100 ms/tok`** (`v10`); custom kernels + `pinned_view` + CUDA graphs cut **`~100 → 18–20 ms/tok`** (`v11`–`v12`).
 - **Round/chunk expert batching (`PREFILL_CHUNK = 3072`) & INT8 activation quantization**
   - *Why*: Processing experts token-by-token pulled the same cold PCIe experts repeatedly (`20,150.7 MB` PCIe reads per counting answer in `v19`, eating `39.11 ms` / `38.2%` of round time), and `48 KB` static SMEM blocked chunk-wide sorting.
   - *How*: Decode rounds (`v20`) and `pick_experts_chunk` (`v28`) batch active tokens per expert in global `token_slots`/`token_weights` scratch so each pinned expert crosses PCIe **once per round/chunk**; dense inputs quantize to INT8 per `32`-element block (`2×` smaller activation reads).
   - *Measured*: Decode PCIe traffic dropped **`20,150.7 → 10,852.2 MB (-46%)`** and decode sped up **`11.06 → 9.81 ms/tok (-11.3%)`** (`v20`).
+
+- **Fetched experts stay on the card (`pick_experts`, `gate_up_fetched_tiles`)**
+  - *Why*: The same few pinned experts were read over PCIe round after round, and the expert row was almost half of the answer time.
+  - *How*: Each layer gives its `LIVE_SLOTS = 64` least busy VRAM slots to experts fetched lately. `pick_experts` chooses on the card which of them leaves (the longest unused one) and updates `homes`, at most `FETCH_SLOTS = 24` a round. `gate_up_fetched_tiles` copies the fetched experts into their slots in the same launch that multiplies, so there is no extra kernel and the CPU takes no part. An expert that leaves needs no copy back, because host RAM holds all of them.
+  - *Measured*: PCIe traffic **`280 → 101 MB` a round** and the expert row **`20.75 → 5.39 ms` a round** on the CSV prompt below (the row also holds the other expert kernel changes of that day).
 
 ### 4. CUDA Graphs, Host–GPU Overlap & Kernel Fusion
 - **CUDA graph capture & PLE head/tail overlap (`feed_overlapped`, `ChunkScratch.full_graph`)**
@@ -153,7 +160,7 @@ flowchart TB
   - *Measured*: Step time fell **`51.44 → 14.66 µs`** (`-71.5%`) and `speed-check` improved **`10.00 → 9.33 ms/tok`** (`v15`).
 - **Fused norm/activation + INT8 quantize kernels**
   - *Why*: Separate RMSNorm/SiLU/SwiGLU and INT8 quantization passes forced thousands of extra kernel launches and intermediate VRAM read/write round-trips per 3K chunk.
-  - *How*: `scaled_silu_quantize` (`25` regs), `swiglu_quantize` (`28` regs), `rms_norm_groups_quantize` (`44` regs, `32 B` smem), warp-parallel `gated_rms_norm_quantize` (`40` regs), plus `split_query_gate_rms_norm` and `rotary_qk_columns` (`v30`) — all `0` register spills ([src/gpu/mod.rs](file:///D:/Local-LLM/src/gpu/mod.rs), [src/gpu/dense.rs](file:///D:/Local-LLM/src/gpu/dense.rs)).
+  - *How*: `scaled_silu_quantize` (`25` regs), `swiglu_quantize` (`28` regs), `rms_norm_groups_quantize` (`44` regs, `32 B` smem), warp-parallel `gated_rms_norm_quantize` (`40` regs), plus `split_query_gate_rms_norm` and `rotary_qk_columns` (`v30`) — all `0` register spills ([src/gpu/mod.rs](src/gpu/mod.rs), [src/gpu/dense.rs](src/gpu/dense.rs)).
   - *Measured*: Combined with `ChunkScratch.full_graph` and tiled attention in `v29`, lifted short 64-tok decode **`1.431 → 0.825 s`** wall (**`~77.6 tok/s`**) and 52K cold prefill **`121.36 → 106.6 s`**.
 
 ### 5. Tensor-Core Compute & Tiled Paged Attention (`PagedAttentionLayer`)
@@ -161,13 +168,13 @@ flowchart TB
   - *Why*: Early expert kernels used only part of warps and hit `255` registers (1 block/SM, capping SM occupancy and making `experts` the #1 `profile` bottleneck at `27.24 ms/round`), while scalar dense prefill underutilized `sm_120a` Tensor Cores.
   - *How*: Full 32-thread `down` + fixed `560` blocks (`v21`); register-resident 2-row INT8 warp matvec + fused 7-col `lm_head` (`v22`); split-column `mma_m16n8k32_s32_s8` dense matmuls (`dense_matmul_split_tiles`, `dense_matmul_pair_split_tiles` on `>=256` cols); and `experts_gate_up_chunk_tiles` trimmed to `GATE_UP_TOKEN_GROUPS = 4` (`32` slots/pass) / `experts_down_chunk_tiles`.
   - *Measured*: `v21` cut expert row **`27.24 → 22.17 ms/round`** (`9.87 → 9.31 ms/tok`); `v22` cut decode **`9.54 → 8.03 ms/tok (-15.8%)`**; `v29` dropped `experts_gate_up_chunk_tiles` registers **`255 → 188`** (`142` regs on `down`, `0` spills), removing dead `dense_matmul*_columns`.
-- **FP8 Paged KV cache + copy-on-write page sharing in VRAM ([src/gpu/kv.rs](file:///D:/Local-LLM/src/gpu/kv.rs))**
+- **FP8 Paged KV cache + copy-on-write page sharing in VRAM ([src/gpu/kv.rs](src/gpu/kv.rs))**
   - *Why*: FP16 KV capped VRAM context near `~104K` tokens and read 2× the bytes per attention step; restoring a checkpoint also copied full pages back into `PagedAttentionLayer`.
   - *How*: `KvFormat::Fp8` stores E4M3 codes + one `f32` scale per KV head per token (`133,120 B` vs `262,144 B` per `256`-token slab, ~`2×` smaller); `PagedAttentionLayer` pages are `Arc<PagePair>` with copy-on-write (`cow_clone` on write when `Arc::strong_count > 1`), so the static prefix checkpoint shares immutable pages zero-copy (`snapshot_shared_up_to` / `restore_shared_pages`). `VRAM_KV_PAGES_PER_LAYER = 4096` (v33; was `1024` in v30, `512` before), `VRAM_KV_MIN_FREE_BYTES = 64 MiB`, dynamic allocation while free VRAM allows, pinned-host fallback past capacity; v33 adds `pin_all` experts + dynamic expert ↔ KV VRAM rebalancing so `500K–1M` KV stays in VRAM.
   - *Measured*: Fits **`104,024` tokens** in VRAM with **`632 MiB` free** (vs `264 MiB` at `104K` in v29); `104K` 64-tok decode **`1.6 s` server / `1.676 s` wall (`~38.2 tok/s`)**; `check_model` `82.8%` top-1 / `0.1688` mean KL.
 - **Split-K FlashDecoding & Tiled Tensor-Core prefill attention**
   - *Why*: Single-query-per-block prefill re-read the entire KV history per token (~`100 TB` total KV reads at 100K context), limiting 52K–100.5K prefill to `222.9 tok/s`.
-  - *How*: Decode rounds split each head's history over up to `MOST_ATTN_SPLITS = 64` blocks (`attn_splits`) and `attend_paged_gqa_reduce` adds only the pieces in use; prefill (`columns >= 16`, `attend_paged_gqa_prefill_split_fp8`, `PREFILL8_Q_COLS = 8`, `PREFILL8_ATTN_THREADS = 256`, `PREFILL_KV_TILE = 16`) uses double-buffered `KV8_SH` / `KV8_SCALE_SH` shared tiles filled by `issue_kv8_tile_async` (`cp.async`) and `fp8_pv_step` for `PV`, with causal `ROW_LIMIT8`; the FP16 `attend_paged_gqa_prefill_split` (`4` cols) remains the fallback for tiny models.
+  - *How*: Decode rounds split each head's history over up to `MOST_ATTN_SPLITS = 64` blocks (`attn_splits`) and `attend_paged_gqa_reduce` adds only the pieces in use; prefill (`columns >= 16`, `attend_paged_gqa_prefill_split_fp8`, `PREFILL8_Q_COLS = 8`, `PREFILL8_ATTN_THREADS = 256`, `PREFILL_KV_TILE = 16`) uses double-buffered `KV8_SH` / `KV8_SCALE_SH` shared tiles filled by `issue_kv8_tile_async` (`cp.async`), multiplies the values as FP16 fragments scaled by `VALUE_GAIN = 1024`, with causal `ROW_LIMIT8`; the FP16 `attend_paged_gqa_prefill_split` (`4` cols) remains the fallback for tiny models.
   - *Measured*: **8× fewer KV reads per block** than per-token attention and **2× smaller FP8 KV bytes**; lifted 52K cold prefill **`106.6 → 79.9 s` (`488.1 → 651.1 tok/s`, +33%)** and 49.2K–104.0K prefill **`192.7 → 105.6 s` (`284.7 → 519.3 tok/s`, +82%)**.
 
 ### 6. Speculative Decoding (DFlash 2 + MTP Fallback)
@@ -176,25 +183,30 @@ flowchart TB
   - *How*: 5-layer DFlash 2 drafter (`790 MB`, `DFLASH_WINDOW = 2048`) taps hidden states at layers `20, 24, 28, 32, 36`, predicts up to **7 draft tokens** in parallel, scores rank-`256` paths via `top_k = 16` `PREDECESSOR`/`SUCCESSOR` codebooks, and verifies `8` tokens in one captured graph round (MTP fallback or `--draft N` tuning retained). `v30` adds `selector::select_adaptive`: per-step candidate probability prunes the tail when step prob `< 0.20` or cumulative prob `< 0.10`, bucketing kept drafts to `1 / 3 / 7`.
   - *Measured*: **`98%` draft acceptance** (`165/168`) on structured/counting output, speeding answer generation **`14.55 → 11.05 ms/tok`** (`v18`, and down to **`7.68 ms/tok`** / `~130 tok/s` after `v20`–`v24`).
 
+- **The drafter's own attention kernel (`attend_ring_split`, `join_ring_splits`)**
+  - *Why*: The drafter attends over a ring of the last `2048` positions with `128`-wide heads, which the general attention kernels did not fit.
+  - *How*: `RING_SPLITS = 32` blocks share the ring of each head and one warp serves each column; `join_ring_splits` then adds the 32 parts.
+  - *Measured*: `draft: five layers` **`2.38 → 1.86 ms` a round**.
+
 ### 7. Multi-Tier Prefix Caching, Incremental Decoding & Serving UX
-- **Live LCP + state ring + parked conversations + disk checkpoints ([src/answer.rs](file:///D:/Local-LLM/src/answer.rs), [src/sessions.rs](file:///D:/Local-LLM/src/sessions.rs))**
+- **Live LCP + state ring + parked conversations + disk checkpoints ([src/answer.rs](src/answer.rs), [src/sessions.rs](src/sessions.rs))**
   - *Why*: Re-prefilling `22K–104K` agent prompts on every turn, after short side/subagent requests, or after server restarts wasted minutes per turn, while unbounded KV snapshots risked bloating host RAM (`~10 GB` for 8 × 100K snapshots).
   - *How*:
     - **Live LCP (`live_lcp`)**: zero-copy reuse of live VRAM KV/DeltaNet state on prompt extensions.
     - **State ring**: `48` slots, one every `CHECKPOINT_STRIDE = 3072` tokens, with the DeltaNet/PLE/DFlash state and no KV; together with KV that still holds the same tokens (live or parked) it restarts a prompt whose middle was rewritten.
     - **Parked conversations**: `park_live` copies the live conversation to host RAM when a new prompt leaves at least `MIN_PARKED_TOKENS = 3072` of its tokens, with its three longest ring states; `best_start` picks the longest usable state among the parked ones, the ring and the static prefix. Conversations past `MOST_PARKED_BYTES = 8 GiB` are dropped, oldest first. This replaced the session LRU, the KV ring and the RadixCache, which kept snapshots in VRAM and lost every conversation over `65,536` tokens once two long ones took turns.
-    - **Disk**: `static_prefix_len` split ([src/tool_calls.rs](file:///D:/Local-LLM/src/tool_calls.rs)) + `should_save_static` guard `static-prefix.ckpt` (up to `65,536` tokens); `session-kv.ckpt` holds the last conversation of any length with its states, so a restarted server goes on from it.
+    - **Disk**: `static_prefix_len` split ([src/tool_calls.rs](src/tool_calls.rs)) + `should_save_static` guard `static-prefix.ckpt` (up to `65,536` tokens); `session-kv.ckpt` holds the last conversation of any length with its states, so a restarted server goes on from it.
   - *Measured*: Extend turn (`3,024/3,038` hit) in **`0.37 s`**; resume after side request (`3,038/3,052` hit) in **`0.35 s`**; Pi E2E (`22,301`-token `static-prefix.ckpt` hit) in **`1.6 s`** (`LOCAL_V29_OK`, exit `0`); `52K` cached decode **`1.4 s` server / `2.52 s` wall** and `104K` cached decode **`1.6 s` server / `1.676 s` wall** (`v30`).
-- **Incremental `O(1)` detokenization, SSE keepalives & instant disconnect abort ([src/bin/serve.rs](file:///D:/Local-LLM/src/bin/serve.rs))**
+- **Incremental `O(1)` detokenization, SSE keepalives & instant disconnect abort ([src/bin/serve.rs](src/bin/serve.rs))**
   - *Why*: Re-decoding the full answer buffer every token scaled quadratically (`O(N²)`), taking `1,795 ms` for `2,000` tokens; clients timed out during silent 100K prefills; disconnected clients wasted GPU compute.
   - *How*: Decode only trailing unfinished token bytes (`printable_text`); emit `2 s` SSE `KeepAlive` heartbeats during prefill (v31, was `5 s`); abort via `Progress` callback on client disconnect (`<think>` + `<tool_call>` via `Qwen4StreamParser`, `64 MiB` body cap, 6 security headers). The SSE forwarder task selects on `tx.closed()` while waiting for events, so when the client drops the stream during a long prefill the task exits immediately, drops the job's event receiver (making `events.is_closed()` true) and `on_progress` stops the prefill at the next chunk boundary (`the client left`). Without that select the forwarder slept on `received.recv()` holding the receiver open and long prefills kept running after the client disconnected.
   - *Background checkpoint saves (v31)*: `save_checkpoints` writes the pages to the file on a dedicated `checkpoint_stream()` inside a `DiskWriter` worker thread; the main loop only queues an `Arc`, one pending save per path. Session/static cache persists without stalling the next turn (`52K` decode wall `2.52 → 1.74 s`).
   - *Host-KV promotion after prefill (v31)*: if any KV page spilled to pinned host, `release_chunk_and_promote` frees `GpuState.chunk` (prefill scratch + chunk graphs) and `promote_host_pages` copies host pages back into VRAM (new `Arc<PagePair>`, pointer table updated); at 200K `1,360` page pairs (~35K tokens) returned to VRAM and `200K` 64-tok decode sped up `5.0 → 3.0 s` server; v32 logs how many host pages remain.
   - *Preemptible prefills (v32)*: `serve` counts queued jobs (`App.queued`); `on_progress` pauses a running job at the next `Progress::Read` chunk boundary when another job waits (`paused` flag), `run_job` returns the paused `Job`, and the loop serves fresh jobs ahead of `waiting` paused ones. The next prompt parks the paused conversation in host RAM like any other, so resume copies it back and continues prefilling; the client's SSE response stays open across the pause. Measured: short `17 * 23` request completed in `1.637 s` wall (`0.4 s` server, `391`) during a 52K cold prefill instead of waiting ~`69 s`; the paused job resumed with `cache hit 6157 of 52024 tokens` and finished in `78.49 s`.
-  - *Long-context 500K–1M (v33)*: every non-drafter expert record is pinned in host RAM at open (`pin_all`), and the hottest subset is uploaded into a compact VRAM buffer. `make_room_for_kv` demotes experts to pinned host in `512 MiB` steps when KV pages need VRAM (`moved N MiB of experts to pinned host for KV`), and `restore_expert_vram` brings them back after chunk scratch/KV pages are freed (`moved N MiB of experts back into VRAM`). `VRAM_KV_PAGES_PER_LAYER` is now `4096` (`1,048,576` tokens/layer), and `reset_state` clears KV pages for a new conversation. Replacing an expert VRAM buffer bumps `expert_vram_generation`; `sync_graph_generation` drops stale captured CUDA graphs (which embed the old VRAM pointer) so the next round recaptures with the new buffers. At `≤200K` the prefill temporarily demotes one `512 MiB` step, then after chunk release `restore_expert_vram` returns all `5,234` hot experts to VRAM (`free ≈ 150 MiB`), keeping decode as fast as v32; demotion stays active only past ~200K.
+  - *Long-context 500K–1M (v33)*: every non-drafter expert record is pinned in host RAM at open (`pin_all`), and the hottest subset is uploaded into a compact VRAM buffer. `make_room_for_kv` demotes experts to pinned host in `256 MiB` steps when KV pages need VRAM (`moved N MiB of experts to pinned host for KV`), and `restore_expert_vram` brings them back after chunk scratch/KV pages are freed (`moved N MiB of experts into VRAM`). `VRAM_KV_PAGES_PER_LAYER` is now `4096` (`1,048,576` tokens/layer), and `reset_state` clears KV pages for a new conversation. Replacing an expert VRAM buffer bumps `expert_vram_generation`; `sync_graph_generation` drops stale captured CUDA graphs (which embed the old VRAM pointer) so the next round recaptures with the new buffers. In v33, at `≤200K`, the prefill temporarily demoted one step, then after chunk release `restore_expert_vram` returned all `5,234` hot experts to VRAM. Since v34 it fills whatever is free above `768 MiB`, so the count follows the KV size.
   - *Measured*: `2,040`-token detokenization overhead dropped **`1.53 s → 0.18 s` (`-88%`)**; disconnect (`leave`) test passes `10/10` times while preserving cache/GPU readiness; v33 disconnect fix covered by `a_dropped_stream_releases_the_job_receiver_while_prefilling` (14/14 serve tests green).
 
-### How It Evolved (`v1`–`v33`)
+### How It Evolved (`v1`–`v34`)
 
 | Era | Versions | Key Breakthroughs | Before → After Metrics |
 |---|---|---|---|
@@ -207,8 +219,9 @@ flowchart TB
 | **Async cache, KV promotion & chunk tuning** | `v31` | Background `DiskWriter` checkpoint saves on a dedicated stream, host-KV promotion after freeing chunk scratch, chunk sweep (kept `3072`), adaptive-draft switch + `accepted/drafted` log, 2 s SSE keepalive | 52K prefill **`79.9 → 79.6 s` (`651.1 → 653.8 tok/s`)**; 52K decode wall **`2.52 → 1.74 s`**; `200K` prefill **`248.8 → 239.4 s`**; `200K` decode **`5.0 → 3.0 s` server** (`12.5 → 20.5 tok/s` wall); 104K decode wall **`1.676 → 1.338 s`** |
 | **Preemptible prefills & promotion log** | `v32` | Pause a long prefill at a chunk boundary for waiting requests (`App.queued`, `paused` job, fresh-before-waiting loop), `save_live_checkpoint()` zero-copy pause checkpoint, promotion remainder log, decode profile analysis | Short side request during 52K prefill: **`1.637 s` wall / `0.4 s` server** (would wait ~`69 s`); paused 52K job resumed at `6,157` cached tokens and finished in `78.49 s`; repeat **`0.366 s`** |
 | **500K–1M context** | `v33` | All experts pinned in host RAM (`pin_all`), dynamic expert VRAM ↔ pinned rebalancing for KV (`rebalance_expert_vram`, `make_room_for_kv`, `restore_expert_vram`), KV page cap raised `1024 → 4096` pages/layer (`1,048,576` tokens), `reset_state` clears KV pages, long-context checkpoint protection/eviction, CUDA graph recapture on VRAM buffer change (`sync_graph_generation`), 200K fast path (all hot experts restored after prefill) | `1M` FP8 KV `9.70 GiB` fits in VRAM after demoting all `5,234` hot experts (`14.9 / 15.92 GiB`); `500K` demotes `~2,000` experts; pinned host `~17.3 GiB`; 254 library tests + 13 serve tests green; live `95,537`-token request ran on the new binary; demotion bug at `114,144` tokens fixed |
+| **Kept experts & parked conversations** | `v34` | Fetched experts stay on the card, fetch merged into the gate-up launch, drafter attention kernel, 64 attention splits, n-gram read-ahead, conversations parked in host RAM, idle save of any length | CSV prompt **`11.78 → 5.81 ms/tok`**; 47.5K context **`16.01 → 8.15 ms/tok`**; a 75K conversation that interrupts a 183K one answers its later turns in **`3–6 s`** (was `5–73 s`) |
 
-See [docs/human/README.md](docs/human/README.md) for every individual version note (`v1`–`v33`).
+See [docs/human/README.md](docs/human/README.md) for every individual version note (`v1`–`v34`).
 
 ## Quick start
 
@@ -276,7 +289,7 @@ Run Pi from Windows CMD/PowerShell:
 C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-a3b-ours
 ```
 
-## Current tuning (v33)
+## Current tuning (v34)
 
 | Constant | Value | Why |
 |---|---|---|
@@ -302,6 +315,36 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 
 ## Measured performance
 
+### v34 (2026-12-17)
+
+Taken with `profile` and `serve` on the same PC and the same day, driver `610.88`. "Before" is commit `5fd05b2`. The text of an answer differs a little between the two, because the new kernels add in another order.
+
+| Workload | Before | After |
+|---|---|---|
+| Short prompt (46 tokens, writes a CSV parser with tests) | `11.78–12.14 ms/tok` | `5.81` and `6.79 ms/tok` in the last two runs, `5.47` at best |
+| 47,531 tokens of code, then a review | `16.01 ms/tok` | `8.15 ms/tok` |
+| Reading those 47,531 tokens | `37.9 s` | `33.5 s` (other runs `35–40 s`, so about the same) |
+| 75K conversation sends 6 requests while a 183K prompt is being read: requests 2 to 6 | `73.1`, `4.8`, `71.6`, `6.1`, `6.4 s` | `4.8`, `2.9`, `6.0`, `4.2`, `4.3 s` |
+| The same, until the 183K prompt is answered | `492.7 s` | `328.1 s` |
+| First request after a server restart, 75K conversation | — | `2.3 s` (`75,754` of `75,771` tokens kept) |
+
+Where a round of the short prompt goes (`416` rounds before, `424` after):
+
+| Part | Before, ms a round | After, ms a round |
+|---|---|---|
+| experts: choose, multiply, combine | `20.75` | `5.39` |
+| mixes: hyper-connections | `4.30` | `2.46` |
+| delta: input projections | `3.01` | `2.25` |
+| draft: five layers | `2.38` | `1.86` |
+| host: stage n-gram rows | `1.79` | `0.96` (`3.63` in the other run) |
+| host: selector and copy scores back | `2.95` | `0.28` |
+| answer loop | `1.79` | `0.19` |
+| **All parts** | **`44.29`** | **`19.86`** |
+
+The `ms/tok` values, the reading time and the table of parts were taken before the last changes of that day (parked conversations, waiting for freed VRAM and small clean-ups in two kernels) and were not repeated on the final code. The three rows about 75K and 183K conversations come from `serve` with the parked conversations in it.
+
+### Up to v33
+
 | Workload | Time | Rate |
 |---|---|---|
 | Short 64-tok decode (v31) | `0.8–0.9 s` server (`0.80–0.85 s` wall) | ~`75–80 tok/s`, `61/63` drafts |
@@ -320,7 +363,7 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 | 100,524 tokens cold (v28 baseline) | `338.94 s` | `296.6 tok/s` |
 
 - `104K` context finishes with FP8 KV in VRAM (`632 MiB` free at end, vs `264 MiB` in v29). At `200K` v31/v32 spilled the tail KV pages to pinned host during prefill and promoted them back after freeing chunk scratch (`0` host pages left, `150 MiB` free at end); v33 instead demotes hot experts one `512 MiB` step during prefill, then `release_chunk_and_promote` frees chunk scratch and `restore_expert_vram` returns all `5,234` experts to VRAM (`free ≈ 150 MiB`), keeping 200K decode at the v32 speed.
-- `check_model ours gpu`: `82.8%` top-1 match (93 positions), `0.1688` mean KL (FP8 KV trades a little top-1 for 2× context headroom).
+- `check_model ours gpu` at v33: `82.8%` top-1 match (93 positions), `0.1688` mean KL (FP8 KV trades a little top-1 for 2× context headroom). v34: `83.9%` and `0.1873`, measured before the parked conversations were added and not repeated on the final code.
 - Pi E2E (`LOCAL_V30_OK`, exit `0`): `9.17 s` wall / `2.2 s` server (`22,301`-token static prefix hit, `32/52` drafts) then `6.89 s` wall / `1.2 s` server (`22,317/22,321` cached, `21/42` drafts, `25` tokens); `static-prefix.ckpt` (`22,301`) and `session-kv.ckpt` (`22,321`) reused.
 - Adaptive DFlash on a 220-token coding prompt: adaptive `12.86–13.13 ms/tok` (`177/256` drafts accepted) vs fixed-7 `14.59 ms/tok` (`180/301`).
 - Decode profile (`149` tokens, `8.10 ms/tok`): `experts` `56.3%` of wall (`54.3 GB/s` total — latency/occupancy bound), host-side per-round work `~11.7%`, `mixes` `8.1%`, `delta` `8.0%`, `draft` `6.7%`; pinned-expert PCIe `6.8 GB` across 19 rounds (~`10%` of decode time).
@@ -375,14 +418,14 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 
 Long-context changes: 52K decode wall `2.52 → 1.74 s`, 104K decode `1.676 → 1.338 s`, 200K decode `5.12 → 2.99 s` (`v30 → v31/v32`).
 
-`v33` keeps the `≤200K` path fast: during prefill experts may be demoted one `512 MiB` step for scratch, then `restore_expert_vram` uses a `64 MiB` margin when the full open-time budget fits and returns all `5,234` hot experts to VRAM (`free ≈ 150 MiB` at 200K, same as v32). Above ~200K, experts stay split (as many as fit with a `128 MiB` margin) while KV remains in VRAM.
+After a prompt is read, `restore_expert_vram` fills the VRAM above `768 MiB` free with the next busiest experts, when that is at least `256 MiB` (v34). While a prompt is read, `make_room_for_kv` takes experts out in `256 MiB` steps for scratch and KV. So a short context runs with more than the `5,234` experts of the open, and a long one with fewer while its KV stays in VRAM.
 
 ### Quality & accuracy metrics
 
 | Metric | Value |
 |---|---|
-| `check_model ours gpu` top-1 match | `82.8%` of `93` positions (v29 FP16 KV: `84.9%`; v4 CPU baseline: `79.6%`) |
-| `check_model ours gpu` mean KL | `0.1688` (v29 FP16 KV: `0.1962`; v4 baseline: `0.1976`); run time `44 s` |
+| `check_model ours gpu` top-1 match | `83.9%` of `93` positions at v34 (v33: `82.8%`; v29 FP16 KV: `84.9%`; v4 CPU baseline: `79.6%`) |
+| `check_model ours gpu` mean KL | `0.1873` at v34 (v33: `0.1688`; v29 FP16 KV: `0.1962`; v4 baseline: `0.1976`); run time `44 s` |
 | Reference parity | CPU full model vs answer key: all layers within `0.1%`; tiny-model F32 tests pass |
 | Quantization relative error (`compare_radixark`) | `gate_proj` `0.0942` (RadixArk `0.0884`), `up_proj` `0.0944` (`0.0887`), `down_proj` `0.0947` (`0.0849`); sampled experts `0.094–0.095`; n-gram tables `0.0257`; tensor scales identical |
 | Deterministic checks | `17 * 23 → 391`; capital of France → `Paris`; count `1..50` exact |
@@ -402,7 +445,7 @@ Long-context changes: 52K decode wall `2.52 → 1.74 s`, 104K decode `1.676 → 
 | Free VRAM after 52K | `~1,085 MiB` |
 | Free VRAM after 104K | `632 MiB` |
 | Free VRAM after 200K (post-promotion) | `150 MiB`, `0` host KV pages left; v33 restores all `5,234` hot experts (`64 MiB` restore margin), so 200K decode matches v32 |
-| Host KV spill | v33 demotes hot experts to pinned host first (`512 MiB` steps) so KV stays in VRAM as long as possible; host spill only if all experts are already demoted; `release_chunk_and_promote` frees chunk scratch then promotes any host KV pages back |
+| Host KV spill | hot experts are demoted to pinned host first (`256 MiB` steps) so KV stays in VRAM as long as possible; host spill only if all experts are already demoted; `release_chunk_and_promote` frees chunk scratch then promotes any host KV pages back |
 | Chunk scratch | `PREFILL_CHUNK = 3072` tokens × `CHUNK_COLUMNS = 256` micro-batches, full 40-layer CUDA graph; up to `96` pinned experts of the next layer are staged into VRAM while the current layer runs; `feed_chunk` reserves `640 MiB` before allocating it |
 | Checkpoint files (`LLMCKPT3`) | `static-prefix.ckpt` (`22,250` tokens loaded), `session-kv.ckpt` (`57,410` tokens loaded); background `DiskWriter` thread on a dedicated CUDA stream |
 
@@ -450,8 +493,8 @@ Long-context changes: 52K decode wall `2.52 → 1.74 s`, 104K decode `1.676 → 
 | `src/answer.rs` | Sampling, decoding, prefix cache and state ring |
 | `src/sessions.rs` | Conversations parked in host RAM and the choice of the best start |
 | `src/bin/serve.rs` | OpenAI-compatible HTTP server |
-| `docs/human/` | Thai user notes per version (`v33.md` latest, `README.md` changelog) |
-| `docs/agent/` | English technical notes, memory, architecture (`v33.md` latest) |
+| `docs/human/` | Thai user notes per version (`v34.md` latest, `README.md` changelog) |
+| `docs/agent/` | English technical notes, memory, architecture (`v34.md` latest) |
 | `PLAN.md` | Historical learning plan from 2026-12-10 (see `README.md` for current state) |
 | `scripts/`, `bench/`, `answer-key/` | Speed checks, benchmarks, reference tools |
 
@@ -469,7 +512,8 @@ cargo oxide test --arch sm_120a -- feed_chunk_and_prefix_checkpoint_match_cold_r
 ## Limits
 
 - All 10,240 experts cannot fit in 16 GB VRAM at 4-bit (`~17.3 GB` experts alone); placement at open is `5,234` VRAM / `5,006` pinned RAM. With `pin_all` (v33) every expert record is also pinned in host RAM (`~17.3 GiB` total) so hot experts can be demoted/promoted at runtime.
-- **500K–1M context (v33)**: the KV page table covers `4096` pages/layer = `1,048,576` tokens. `VRAM_KV_PAGES_PER_LAYER` is now `4096`; VRAM is the only limit. To fit long KV, `make_room_for_kv` demotes hot experts to pinned host (`512 MiB` steps, logs `moved N MiB of experts to pinned host for KV`) and `restore_expert_vram` brings them back after prefill/clear. Memory math: fixed VRAM `~5.2 GiB` + hot experts `8.6 GiB` + chunk scratch `~0.45 GiB`; `500K` KV `4.85 GiB` (demotes `~2,000` experts, `~3,200` stay in VRAM); `1M` KV `9.70 GiB` (demotes all `5,234` hot experts, `14.9 / 15.92 GiB` used, `~500` experts restore after chunk release). `restore_expert_vram` uses a `64 MiB` margin when the full open-time budget fits (`≤200K` → all `5,234` hot experts back in VRAM, `free ≈ 150 MiB`, decode speed same as v32) and `128 MiB` otherwise. Decode at 1M is expected `~30–40 ms/token` (`25–30 tok/s`), prefill remains O(N²) (`~10–15 min` at 500K, `~40–60 min` at 1M).
+- **500K–1M context (v33)**: the KV page table covers `4096` pages/layer = `1,048,576` tokens. `VRAM_KV_PAGES_PER_LAYER` is now `4096`; VRAM is the only limit. To fit long KV, `make_room_for_kv` demotes hot experts to pinned host (`256 MiB` steps, logs `moved N MiB of experts to pinned host for KV`) and `restore_expert_vram` brings them back after prefill/clear. Memory math: fixed VRAM `~5.2 GiB` + hot experts `8.6 GiB` + chunk scratch `~0.45 GiB`; `500K` KV `4.85 GiB` (demotes `~2,000` experts, `~3,200` stay in VRAM); `1M` KV `9.70 GiB` (demotes all `5,234` hot experts, `14.9 / 15.92 GiB` used, `~500` experts restore after chunk release). `restore_expert_vram` keeps `768 MiB` free (v34). Decode at 1M is expected `~30–40 ms/token` (`25–30 tok/s`), prefill remains O(N²) (`~10–15 min` at 500K, `~40–60 min` at 1M).
+- **Freed VRAM comes back late**: `cuda-core` frees dropped buffers on its own thread, so the free VRAM reads too low right after a drop. `finish_vram_frees` waits for that thread before the engine decides how many experts must leave; without it, experts moved out and back on every switch between long conversations.
 - **Why only 200K before**: FP8 KV `1024` pages/layer (`262,144` tokens cap) and 16 GB VRAM alongside `5,234` hot experts/scratch meant only `~200K` tokens stayed in VRAM (`150 MiB` free at 200K); beyond that KV spilled to pinned host and every attention read crossed PCIe (`35–55 GB/s`), giving `~0.1–0.3 s/token` decode and hours of prefill at 500K–1M. v33 removes the page cap and frees VRAM by demoting experts instead of spilling KV.
 - **Long-context cache**: a conversation of any length is parked in host RAM when another one takes over, and saved to `session-kv.ckpt` after `60 s` of quiet; a server stopped sooner than that after an answer reads the tokens since the last save again. Only the last conversation is saved to disk.
 - **Repeated reasoning loops**: at very long context (`~160K+`) the model can spiral on the same planning text until `max_tokens` (`32768`-token run observed at ~`160K` context, finish `length`). `start-serve.sh` now defaults to Qwen-style thinking sampling (`temperature 0.7`, `presence_penalty 0.5`) and the server supports `frequency_penalty` too; keeping Pi `maxTokens` moderate (e.g. `8192–16384`) and starting a fresh/compacted conversation when context grows large bounds any loop. Existing Pi agents/extensions (`tiger-*`, `orca-*`) are untouched.
@@ -479,6 +523,8 @@ cargo oxide test --arch sm_120a -- feed_chunk_and_prefix_checkpoint_match_cold_r
 
 ## Documentation
 
+- [docs/human/v34.md](docs/human/v34.md) — Thai summary of v34 work and benchmarks
+- [docs/agent/v34.md](docs/agent/v34.md) — English technical details (v34)
 - [docs/human/v33.md](docs/human/v33.md) — Thai summary of v33 work and long-context support
 - [docs/agent/v33.md](docs/agent/v33.md) — English technical details (v33)
 - [docs/human/v32.md](docs/human/v32.md) — Thai summary of v32 work and benchmarks
