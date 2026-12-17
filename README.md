@@ -17,7 +17,7 @@ flowchart TB
         OSCACHE["OS page cache (~7.5 GB cap)<br/>read_through keeps 1.91 GB scales + DFlash codebooks warm"]
         PINNED["PinnedHostBuffer (v33: all 10,240 experts · ~17.3 GiB)<br/>5,006 cold · 5,234 hot demotion copies"]
         PLE["N-gram PLE shards 20.5 GB<br/>CPU rayon decodes FP8 rows"]
-        HOSTCKPT["RadixCache + Host RAM LRU/Rings + NVMe .ckpt<br/>4 GiB KV ring · 6 GiB 4-session LRU · LLMCKPT2<br/>static-prefix.ckpt / session-kv.ckpt"]
+        HOSTCKPT["RadixCache + Host RAM LRU/Rings + NVMe .ckpt<br/>4 GiB KV ring · 6 GiB 4-session LRU · LLMCKPT3<br/>static-prefix.ckpt / session-kv.ckpt"]
     end
 
     subgraph GPU["INSIDE GPU — RTX 5070 Ti · 16,303 MiB VRAM · 896 GB/s"]
@@ -102,7 +102,7 @@ flowchart TB
 | **DeltaNet recurrent memory & conv** | **GPU VRAM** (`delta_pool`) | `30` layers, `128` blks | Window buffer during draft verify; committed in-place on `keep()` |
 | **Hidden streams & norm/MLP intermediates** | **GPU VRAM** → **Shared Mem / Regs** | Fused INT8 blocks | Quantized in registers (`scaled_silu_quantize`, `0` spills) before write |
 | **N-gram PLE shards (20.5 GB)** | **NVMe / Linux OS Page Cache** | `Advice::Random`, `rayon` | `1.91 GB` scales prewarmed via `read_through`; rows staged HtoD overlapped |
-| **Prefix / Session / Ring Checkpoints** | **Host RAM RadixCache/LRU/Rings + NVMe `.ckpt`** | `32` radix leaves · `4 GiB` KV ring + `6 GiB` LRU · `65,536`-token disk cap | `RadixCache` shares `Arc<PagePair>` pages zero-copy; `LLMCKPT2` disk saves encode on a background stream (`DiskWriter`) so the next request never waits; v33 protects paused-job KV ring checkpoints and drops unmatched snapshots when free VRAM cannot cover the next prompt |
+| **Prefix / Session / Ring Checkpoints** | **Host RAM RadixCache/LRU/Rings + NVMe `.ckpt`** | `32` radix leaves · `4 GiB` KV ring + `6 GiB` LRU · `65,536`-token disk cap | `RadixCache` shares `Arc<PagePair>` pages zero-copy; `LLMCKPT3` disk saves encode on a background stream (`DiskWriter`) so the next request never waits; v33 protects paused-job KV ring checkpoints and drops unmatched snapshots when free VRAM cannot cover the next prompt |
 
 ### 1. Disk, `mmap` & OS Page-Cache Movement
 - **Zero-OOM streaming load (`madvise` + `posix_fadvise`)**
@@ -145,7 +145,7 @@ flowchart TB
 ### 4. CUDA Graphs, Host–GPU Overlap & Kernel Fusion
 - **CUDA graph capture & PLE head/tail overlap (`feed_overlapped`, `ChunkScratch.full_graph`)**
   - *Why*: Launching `2,528` kernels/token (`v10`) stalled the GPU on CPU launch overhead, and `serve` / `generate` waited serially on host PLE lookups.
-  - *How*: Each decode width (`1..8`) is captured into a `TokenGraph` with a pre-PLE head graph + concurrent CPU `stage_ple_rows` + tail graph; `ChunkScratch.full_graph` (`v29`) captures all `40` layers (`48` `CHUNK_COLUMNS = 64` micro-batches) of a `3,072`-token prefill chunk into a single graph launch when `!run_dflash`, and `ChunkScratch.dflash_graph` (`v30`) captures the same chunk with DFlash enabled (`run_dflash = true`).
+  - *How*: Each decode width (`1..8`) is captured into a `TokenGraph` with a pre-PLE head graph + concurrent CPU `stage_ple_rows` + tail graph; `ChunkScratch.full_graph` (`v29`) captures all `40` layers (`12` `CHUNK_COLUMNS = 256` micro-batches) of a `3,072`-token prefill chunk into a single graph launch when `!run_dflash`, and `ChunkScratch.dflash_graph` (`v30`) captures the same chunk with DFlash enabled (`run_dflash = true`).
   - *Measured*: Kernel/graph consolidation cut launches **`2,528 → 1,329`** (`v11`, `~100 → 30–32 ms`) then 1 graph (`v12`, `→ 18–20 ms`); in `v29`, chunk graph + fusions + tiled attention sped 52K prefill **`428.7 → 488.1 tok/s`** and 49K–104K prefill **`222.9 → 284.7 tok/s`**; in `v30`, FP8 KV + 8-col `cp.async` prefill + DFlash chunk graph sped 52K cold prefill **`488.1 → 651.1 tok/s`** and 49K–104K prefill **`284.7 → 519.3 tok/s`**.
 - **DeltaNet 128-block state & zero-copy rollback window/commit (`delta_net_columns`)**
   - *Why*: Earlier DeltaNet launched sparse blocks (`51.44 µs/step`) and copied `~2 MB/col` state buffers on every speculative draft round.
@@ -183,7 +183,7 @@ flowchart TB
     - **Live LCP (`live_lcp`)**: zero-copy reuse of live VRAM KV/DeltaNet state on prompt extensions.
     - **Dual rings**: `48`-slot `CHECKPOINT_STRIDE = 3072` zero-KV state ring (DeltaNet/PLE/DFlash only) + `8`-slot `KV_CHECKPOINT_STRIDE = 8192` KV ring capped by `MAX_KV_RING_BYTES = 4 GiB` (`push_kv_ring_bounded`).
     - **Multi-session LRU & disk cache**: `4`-session `MAX_SESSION_KV_BYTES = 6 GiB` LRU (`session_kv_ckpts`); automatic `static_prefix_len` split ([src/tool_calls.rs](file:///D:/Local-LLM/src/tool_calls.rs)) + `should_save_static` overwrite guard for `~/.cache/local-llm/static-prefix.ckpt`; persistent `session-kv.ckpt` (`<= 65,536` tokens) across restarts.
-    - **RadixCache zero-copy page sharing (`v30`)**: compressed token tree with edge splitting, `MAX_RADIX_LEAVES = 32` LRU leaves, pinned static prefix, `evict_for_vram(256 MiB)`; shared `KvSnapshot::Shared` pages restore by pointer table update (no copy); disk format `LLMCKPT2`.
+    - **RadixCache zero-copy page sharing (`v30`)**: compressed token tree with edge splitting, `MAX_RADIX_LEAVES = 32` LRU leaves, pinned static prefix, `evict_for_vram(256 MiB)`; shared `KvSnapshot::Shared` pages restore by pointer table update (no copy); disk format `LLMCKPT3`.
   - *Measured*: Extend turn (`3,024/3,038` hit) in **`0.37 s`**; resume after side request (`3,038/3,052` hit) in **`0.35 s`**; Pi E2E (`22,301`-token `static-prefix.ckpt` hit) in **`1.6 s`** (`LOCAL_V29_OK`, exit `0`); `52K` cached decode **`1.4 s` server / `2.52 s` wall** and `104K` cached decode **`1.6 s` server / `1.676 s` wall** (`v30`).
 - **Incremental `O(1)` detokenization, SSE keepalives & instant disconnect abort ([src/bin/serve.rs](file:///D:/Local-LLM/src/bin/serve.rs))**
   - *Why*: Re-decoding the full answer buffer every token scaled quadratically (`O(N²)`), taking `1,795 ms` for `2,000` tokens; clients timed out during silent 100K prefills; disconnected clients wasted GPU compute.
@@ -281,16 +281,17 @@ C:\Users\User\AppData\Roaming\npm\pi.cmd --provider local-llm --model qwen4-35b-
 | Constant | Value | Why |
 |---|---|---|
 | `PREFILL_CHUNK` | `3072` | v31 sweep on 52K: `3072` `653.8`, `4096` `675.2`, `6144` `646.9 tok/s`; `4096` hurt 200K (`316.3 s` prefill, `3.9 s` decode) by spilling more KV during prefill, so `3072` stays. Full 40-layer chunk CUDA graph (`ChunkScratch.full_graph`) |
-| `CHUNK_COLUMNS` | `64` | Tensor-Core dense/expert micro batch width |
+| `CHUNK_COLUMNS` | `256` | Tensor-Core dense/expert micro batch width |
 | `KvFormat::Fp8` | default on real model | E4M3 KV + per-head `f32` scale, `2×` smaller pages, `4096` pages/layer (`1,048,576` tokens) |
 | `PREFILL_Q_COLS` / `PREFILL_ATTN_MIN_COLS` | `4` / `16` | FP16 fallback tile (`4` cols) / threshold for tiled prefill |
 | `PREFILL8_Q_COLS` / `PREFILL8_ATTN_THREADS` | `8` / `256` | FP8 `cp.async` double-buffered prefill tile (`KV8_SH` / `KV8_SCALE_SH`) |
 | `VRAM_RESERVE_BYTES` | `3456 MiB` | keeps KV for long context in VRAM |
 | `VRAM_KV_PAGES_PER_LAYER` / `VRAM_KV_MIN_FREE_BYTES` | `4096` / `64 MiB` | full 1M page table in VRAM when free VRAM allows; host fallback only when VRAM is full |
 | `pin_all` / `expert_order` | on when `!swaps_on()` | all 10,240 expert records pinned in host RAM (`~17.3 GiB`) so hot experts can be demoted/promoted without disk I/O |
-| `KV_ROOM_MARGIN` / `KV_ROOM_STEP` | `64 MiB` / `512 MiB` | keep `needed + 64 MiB` free; demote experts in `512 MiB` steps (`make_room_for_kv`) |
-| `RESTORE_VRAM_MARGIN` / `RESTORE_FULL_MARGIN` / `CHUNK_SCRATCH_RESERVE_BYTES` | `128 MiB` / `64 MiB` / `512 MiB` | restore experts after prefill/KV clear; when the full open-time budget fits (`≤200K`) uses `64 MiB` margin so all `5,234` hot experts return to VRAM (`free ≈ 150 MiB`, same as v32); at `500K–1M` leaves `128 MiB` headroom for decode page allocations (`feed_chunk` reserves `512 MiB`) |
+| `KV_ROOM_MARGIN` / `KV_ROOM_STEP` | `64 MiB` / `256 MiB` | keep `needed + 64 MiB` free; demote experts in `256 MiB` steps (`make_room_for_kv`) |
+| `IDLE_VRAM_BYTES` / `LEAST_RESTORE_BYTES` / `CHUNK_SCRATCH_RESERVE_BYTES` | `768 MiB` / `256 MiB` / `640 MiB` | after a prompt is read, idle VRAM above `768 MiB` is filled with the next busiest experts when at least `256 MiB` can be filled, also beyond the open-time `5,234`; experts already in VRAM are copied inside VRAM, not over PCIe; `feed_chunk` reserves `640 MiB` before it allocates its scratch |
 | `LOCAL_LLM_TEMPERATURE` / `LOCAL_LLM_PRESENCE_PENALTY` (start-serve.sh) | `0.7` / `0.5` | default sampling when the request omits `temperature`/`presence_penalty`; `frequency_penalty` supported too (`-2..2`), speculative drafts apply penalties row-by-row so acceptance stays consistent |
+| `LOCAL_LLM_THINKING_TOKENS` | by effort: low `1024`, high `4096`, other `16384` | most tokens a thought may take; then the server closes the thought and the model answers |
 | `MAX_RADIX_LEAVES` / `RADIX_MIN_FREE_VRAM_BYTES` | `32` / `256 MiB` | RadixCache LRU leaves + eviction under VRAM pressure |
 | `STEP_CONFIDENCE_FLOOR` / `CUM_CONFIDENCE_FLOOR` | `0.20` / `0.10` | adaptive DFlash pruning → buckets `1 / 3 / 7` drafts |
 | `LOCAL_LLM_ADAPTIVE_DRAFTS` | default on (`0` = off) | switch adaptive pruning vs fixed 7-token DFlash drafts |
@@ -403,8 +404,8 @@ Long-context changes: 52K decode wall `2.52 → 1.74 s`, 104K decode `1.676 → 
 | Free VRAM after 104K | `632 MiB` |
 | Free VRAM after 200K (post-promotion) | `150 MiB`, `0` host KV pages left; v33 restores all `5,234` hot experts (`64 MiB` restore margin), so 200K decode matches v32 |
 | Host KV spill | v33 demotes hot experts to pinned host first (`512 MiB` steps) so KV stays in VRAM as long as possible; host spill only if all experts are already demoted; `release_chunk_and_promote` frees chunk scratch then promotes any host KV pages back |
-| Chunk scratch | `PREFILL_CHUNK = 3072` tokens × `CHUNK_COLUMNS = 64` micro-batches, full 40-layer CUDA graph; `feed_chunk` reserves `512 MiB` before allocating it |
-| Checkpoint files (`LLMCKPT2`) | `static-prefix.ckpt` (`22,250` tokens loaded), `session-kv.ckpt` (`57,410` tokens loaded; cap `65,536`); background `DiskWriter` thread on a dedicated CUDA stream |
+| Chunk scratch | `PREFILL_CHUNK = 3072` tokens × `CHUNK_COLUMNS = 256` micro-batches, full 40-layer CUDA graph; up to `96` pinned experts of the next layer are staged into VRAM while the current layer runs; `feed_chunk` reserves `640 MiB` before allocating it |
+| Checkpoint files (`LLMCKPT3`) | `static-prefix.ckpt` (`22,250` tokens loaded), `session-kv.ckpt` (`57,410` tokens loaded; cap `65,536`); background `DiskWriter` thread on a dedicated CUDA stream |
 
 ### Bandwidth & per-part profile (decode, `149` tokens, `19` rounds, `8.10 ms/tok`)
 
@@ -473,7 +474,7 @@ cargo oxide test --arch sm_120a -- feed_chunk_and_prefix_checkpoint_match_cold_r
 - **Long-context cache**: disk `session-kv.ckpt` / `static-prefix.ckpt` still cap at `MAX_KV_CHECKPOINT_TOKENS = 65,536`; longer contexts resume from live state or the in-memory KV ring checkpoint (paused jobs are protected; unmatched snapshots are dropped when free VRAM cannot cover the next prompt). A side request that resets the live state after a long conversation can still restore the in-memory long checkpoint while free VRAM suffices.
 - **Repeated reasoning loops**: at very long context (`~160K+`) the model can spiral on the same planning text until `max_tokens` (`32768`-token run observed at ~`160K` context, finish `length`). `start-serve.sh` now defaults to Qwen-style thinking sampling (`temperature 0.7`, `presence_penalty 0.5`) and the server supports `frequency_penalty` too; keeping Pi `maxTokens` moderate (e.g. `8192–16384`) and starting a fresh/compacted conversation when context grows large bounds any loop. Existing Pi agents/extensions (`tiger-*`, `orca-*`) are untouched.
 - FP8 KV reduces top-1 parity slightly (`check_model`: `84.9% → 82.8%`, mean KL `0.1962 → 0.1688`); FP16 KV remains available when captures are off (tiny models).
-- Prefix cache files changed to `LLMCKPT2`; v29 `LLMCKPT1` `static-prefix.ckpt` / `session-kv.ckpt` are skipped and rebuilt on first run.
+- Prefix cache files changed to `LLMCKPT3`; older `LLMCKPT1` and `LLMCKPT2` `static-prefix.ckpt` / `session-kv.ckpt` are skipped and rebuilt on first run.
 - RadixCache sharing is in-memory (`Arc<PagePair>`); loading a disk checkpoint still reads its page bytes into new pages.
 
 ## Documentation
