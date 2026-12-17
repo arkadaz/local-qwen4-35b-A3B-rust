@@ -7,6 +7,8 @@ pub const CHAT_KEY_DIR: &str = "/home/user/golden/chat";
 const ALLOWED_ERROR: f32 = 0.001;
 const F32_BYTES: usize = 4;
 const I64_BYTES: usize = 8;
+pub const SCORE_BLOCK: usize = 64;
+const SCORE_LANES: usize = 16;
 
 pub fn check(name: &str, want: &[f32], got: &[f32]) -> Result<(), String> {
     if want.len() != got.len() {
@@ -72,12 +74,31 @@ pub fn top_match_and_mean_kl(want: &[Vec<f32>], got: &[Vec<f32>]) -> (f64, f64) 
 
 pub fn top_index(scores: &[f32]) -> usize {
     let mut best = 0;
-    for (index, score) in scores.iter().enumerate() {
-        if *score > scores[best] {
-            best = index;
+    for (number, block) in scores.chunks(SCORE_BLOCK).enumerate() {
+        if largest(block) <= scores[best] {
+            continue;
+        }
+        for (offset, score) in block.iter().enumerate() {
+            if *score > scores[best] {
+                best = number * SCORE_BLOCK + offset;
+            }
         }
     }
     best
+}
+
+pub fn largest(scores: &[f32]) -> f32 {
+    let mut lanes = [f32::NEG_INFINITY; SCORE_LANES];
+    let (chunks, rest) = scores.as_chunks::<SCORE_LANES>();
+    for chunk in chunks {
+        for (lane, score) in lanes.iter_mut().zip(chunk) {
+            *lane = if *score > *lane { *score } else { *lane };
+        }
+    }
+    lanes
+        .iter()
+        .chain(rest)
+        .fold(f32::NEG_INFINITY, |most, score| most.max(*score))
 }
 
 fn kl_divergence(want: &[f32], got: &[f32]) -> f64 {

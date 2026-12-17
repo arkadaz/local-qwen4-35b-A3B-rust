@@ -327,6 +327,7 @@ mod tests {
             low_reserve: false,
             spare_slots,
             pin_all: false,
+            live_slots: 0,
         };
         Gpu::open_with_options(weights, Some(IN_VRAM * RECORD_BYTES), None, None, options)
             .expect("open the GPU")

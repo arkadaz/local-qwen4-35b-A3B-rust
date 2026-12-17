@@ -5,8 +5,16 @@ use super::{
 };
 use cuda_core::DeviceBuffer;
 
+const FEW_ROWS: usize = 1100;
+
 pub struct Quantized {
     words: DeviceBuffer<u32>,
+}
+
+impl Quantized {
+    pub fn words_mut(&mut self) -> &mut DeviceBuffer<u32> {
+        &mut self.words
+    }
 }
 
 fn quantized_words(values: usize) -> usize {
@@ -162,7 +170,24 @@ impl Gpu {
         let (words_a, scales_a) = int8_parts(a, matrix_a);
         let (words_b, scales_b) = int8_parts(b, matrix_b);
         let warps = matrix_a.rows + matrix_b.rows;
-        if columns <= ROUND_WIDTH && is_dense_matrix(matrix_a) && is_dense_matrix(matrix_b) {
+        let is_round =
+            columns <= ROUND_WIDTH && is_dense_matrix(matrix_a) && is_dense_matrix(matrix_b);
+        if is_round && warps <= FEW_ROWS {
+            unsafe {
+                self.module.dense_matmul_pair_by_column(
+                    &self.stream,
+                    launch_blocks((warps * columns).div_ceil(WARPS_PER_BLOCK), BLOCK_THREADS),
+                    words_a,
+                    scales_a,
+                    words_b,
+                    scales_b,
+                    &q.words,
+                    y_a,
+                    y_b,
+                )
+            }
+            .expect("launch dense_matmul_pair_by_column");
+        } else if is_round {
             unsafe {
                 self.module.dense_matmul_pair(
                     &self.stream,

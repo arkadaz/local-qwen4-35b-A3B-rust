@@ -38,10 +38,10 @@ impl Gpu {
         let mut groups = HashMap::new();
         let mut words = 1;
         for (group, layer) in self.experts.borrow().iter() {
-            let mut homes = layer.homes_host.clone();
+            let mut homes = self.read_homes(layer);
             let mut pinned_slots = Vec::new();
             for &expert in waiting.get(group.as_str()).into_iter().flatten() {
-                let home = layer.homes_host[expert];
+                let home = homes[expert];
                 if home & PINNED_HOME != 0 && pinned_slots.len() < STAGED_PER_LAYER {
                     homes[expert] = STAGED_HOME | pinned_slots.len() as u32;
                     pinned_slots.push((home & !PINNED_HOME) as usize);

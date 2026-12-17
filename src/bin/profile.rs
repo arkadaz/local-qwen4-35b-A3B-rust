@@ -13,12 +13,11 @@ const BYTES_PER_MB: f64 = 1_000_000.0;
 const BYTES_PER_GB: f64 = 1_000_000_000.0;
 const CARD_GB_PER_S: f64 = 896.0;
 const PCIE_GB_PER_S: f64 = 63.0;
-const HOST_PARTS: [Part; 9] = [
+const HOST_PARTS: [Part; 8] = [
     Part::Stage,
     Part::StageRows,
     Part::Capture,
     Part::Reading,
-    Part::Copy,
     Part::Select,
     Part::RollBack,
     Part::Commit,
@@ -137,10 +136,12 @@ impl Engine for Profiled<'_> {
         self.timed(|engine| engine.draft(id))
     }
 
-    fn check(&mut self, ids: &[u32]) -> Vec<Vec<f32>> {
+    fn check(&mut self, ids: &[u32]) -> &mut [f32] {
         self.rounds += 1;
-        let scores = self.timed(|engine| engine.check(ids));
         self.attention_bytes += self.engine.attention_read_bytes();
+        let started = Instant::now();
+        let scores = self.engine.check(ids);
+        self.engine_ms += milliseconds(started.elapsed());
         scores
     }
 
@@ -438,7 +439,7 @@ mod tests {
                 (Part::Head, 50),
                 (Part::Stage, 20),
                 (Part::Reading, 10),
-                (Part::Copy, 50),
+                (Part::Commit, 50),
                 (Part::Select, 30),
                 (Part::RollBack, 5),
             ]),

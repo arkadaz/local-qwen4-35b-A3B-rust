@@ -1,13 +1,15 @@
 use crate::cpu::config::Config;
 use crate::cpu::math::{rms_norm, sigmoid, silu, weight_matvec, weight_vector};
 use crate::formats::{bf16_bytes_to_f32, from_fp8};
-use crate::weights::{Dtype, WeightSet};
+use crate::weights::{Dtype, Span, WeightSet};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use std::ops::Range;
 use std::sync::OnceLock;
 
 const I64_BYTES: usize = 8;
-const IO_THREADS: usize = 64;
+const IO_THREADS: usize = 256;
+const MOST_ROUND_TOKENS: usize = 8;
 pub const GATE_FLOOR: f32 = 1e-6;
 pub const ROW_SCALES: &str = ".row_scales";
 static IO_POOL: OnceLock<ThreadPool> = OnceLock::new();
@@ -43,6 +45,88 @@ pub fn ple_embeddings(
     let embeddings = ngram_embeddings(config, weights, layer, recent_ids);
     recent_ids.remove(0);
     embeddings
+}
+
+pub struct NgramTable {
+    layer: usize,
+    rows_per_shard: usize,
+    width: usize,
+    value_of_byte: Vec<f32>,
+    shards: Vec<Shard>,
+}
+
+enum Shard {
+    Bf16(Span),
+    Fp8 { codes: Span, row_scales: Span },
+}
+
+impl NgramTable {
+    pub fn open(weights: &WeightSet, layer: usize) -> NgramTable {
+        let first = weights
+            .tensor(&shard_name(layer, 0))
+            .expect("the key holds the first n-gram shard");
+        let shards = (0..)
+            .map_while(|shard| open_shard(weights, &shard_name(layer, shard)))
+            .collect();
+        NgramTable {
+            layer,
+            rows_per_shard: first.shape[0],
+            width: first.shape[1],
+            value_of_byte: (0..=u8::MAX).map(from_fp8).collect(),
+            shards,
+        }
+    }
+
+    fn row_bytes(&self, row: usize) -> (&Span, Range<usize>) {
+        let (codes, width) = match &self.shards[row / self.rows_per_shard] {
+            Shard::Bf16(codes) => (codes, self.width * Dtype::Bf16.size()),
+            Shard::Fp8 { codes, .. } => (codes, self.width),
+        };
+        let first = row % self.rows_per_shard * width;
+        (codes, first..first + width)
+    }
+
+    fn row(&self, weights: &WeightSet, row: usize) -> Vec<f32> {
+        let (codes, part) = self.row_bytes(row);
+        let bytes = &weights.span_bytes(codes)[part];
+        match &self.shards[row / self.rows_per_shard] {
+            Shard::Bf16(_) => bf16_bytes_to_f32(bytes),
+            Shard::Fp8 { row_scales, .. } => {
+                let scale = f32_at(weights.span_bytes(row_scales), row % self.rows_per_shard);
+                bytes
+                    .iter()
+                    .map(|byte| self.value_of_byte[usize::from(*byte)] * scale)
+                    .collect()
+            }
+        }
+    }
+
+    fn read_ahead(&self, weights: &WeightSet, row: usize) {
+        let (codes, part) = self.row_bytes(row);
+        weights
+            .read_ahead(codes, part)
+            .expect("the n-gram rows can be read ahead");
+    }
+}
+
+fn open_shard(weights: &WeightSet, name: &str) -> Option<Shard> {
+    let tensor = match weights.tensor(name) {
+        Ok(tensor) => tensor,
+        Err(_) => return None,
+    };
+    let codes = weights
+        .span(name)
+        .expect("the key holds every n-gram shard");
+    match tensor.dtype {
+        Dtype::Bf16 => Some(Shard::Bf16(codes)),
+        Dtype::F8E4M3 => {
+            let row_scales = weights
+                .span(&format!("{name}{ROW_SCALES}"))
+                .expect("an FP8 n-gram shard has its row scales");
+            Some(Shard::Fp8 { codes, row_scales })
+        }
+        other => panic!("{name} is {}, want BF16 or F8_E4M3", other.name()),
+    }
 }
 
 struct NgramHashing {
@@ -95,34 +179,31 @@ fn ple_norm(config: &Config, weights: &WeightSet, name: &str, x: &[f32]) -> Vec<
 pub fn ple_rows_of_round(
     config: &Config,
     weights: &WeightSet,
-    layer: usize,
+    table: &NgramTable,
     recent_ids: &mut Vec<u32>,
     tokens: &[u32],
-) -> Vec<Vec<f32>> {
-    let hashing = read_hashing(weights, layer);
-    let mut ids_of_tokens = Vec::with_capacity(tokens.len());
+) -> Vec<f32> {
+    let hashing = read_hashing(weights, table.layer);
+    let mut rows = Vec::new();
     for token in tokens {
         recent_ids.push(*token);
-        ids_of_tokens.push(row_ids(config, &hashing, &shifted_ids(config, recent_ids)));
+        let ids = row_ids(config, &hashing, &shifted_ids(config, recent_ids));
+        rows.extend(ids.into_iter().map(row_index));
         recent_ids.remove(0);
     }
-    let all_ids: Vec<i64> = ids_of_tokens.iter().flatten().copied().collect();
-    let all_rows: Vec<Vec<f32>> = io_pool().install(|| {
-        all_ids
-            .par_iter()
-            .map(|id| ngram_row(weights, layer, row_index(*id)))
-            .collect()
-    });
-    let mut rows = all_rows.into_iter();
-    let mut embeddings = Vec::with_capacity(tokens.len());
-    for ids in &ids_of_tokens {
-        let mut embedding = Vec::new();
-        for _ in ids {
-            embedding.extend(rows.next().expect("a row for every id"));
-        }
-        embeddings.push(embedding);
+    if tokens.len() > MOST_ROUND_TOKENS {
+        return io_pool().install(|| {
+            rows.par_iter()
+                .flat_map_iter(|row| table.row(weights, *row))
+                .collect()
+        });
     }
-    embeddings
+    for row in &rows {
+        table.read_ahead(weights, *row);
+    }
+    rows.iter()
+        .flat_map(|row| table.row(weights, *row))
+        .collect()
 }
 
 fn io_pool() -> &'static ThreadPool {
@@ -140,13 +221,12 @@ fn ngram_embeddings(
     layer: usize,
     history: &[u32],
 ) -> Vec<f32> {
+    let table = NgramTable::open(weights, layer);
     let hashing = read_hashing(weights, layer);
     let ids = row_ids(config, &hashing, &shifted_ids(config, history));
-    let rows: Vec<Vec<f32>> = ids
-        .par_iter()
-        .map(|id| ngram_row(weights, layer, row_index(*id)))
-        .collect();
-    rows.concat()
+    ids.par_iter()
+        .flat_map_iter(|id| table.row(weights, row_index(*id)))
+        .collect()
 }
 
 fn shifted_ids(config: &Config, history: &[u32]) -> Vec<i64> {
@@ -215,42 +295,6 @@ fn mixed_hash(multipliers: &[i64], shifted: &[i64], ngram: usize) -> i64 {
         mixed ^= shifted[position].wrapping_mul(multipliers[position]);
     }
     mixed
-}
-
-fn ngram_row(weights: &WeightSet, layer: usize, row: usize) -> Vec<f32> {
-    let first_shard = weights
-        .tensor(&shard_name(layer, 0))
-        .expect("the key holds the first n-gram shard");
-    let rows_per_shard = first_shard.shape[0];
-    let shard = row / rows_per_shard;
-    let local = row % rows_per_shard;
-    let name = shard_name(layer, shard);
-    let tensor = weights
-        .tensor(&name)
-        .expect("the key holds every n-gram shard");
-    let width = tensor.shape[1];
-    let bytes = weights
-        .bytes(&name)
-        .expect("the key holds every n-gram shard");
-    match tensor.dtype {
-        Dtype::Bf16 => {
-            let row_bytes = width * Dtype::Bf16.size();
-            let from = local * row_bytes;
-            bf16_bytes_to_f32(&bytes[from..from + row_bytes])
-        }
-        Dtype::F8E4M3 => {
-            let scales = weights
-                .bytes(&format!("{name}{ROW_SCALES}"))
-                .expect("an FP8 n-gram shard has its row scales");
-            let scale = f32_at(scales, local);
-            let from = local * width;
-            bytes[from..from + width]
-                .iter()
-                .map(|byte| from_fp8(*byte) * scale)
-                .collect()
-        }
-        other => panic!("{name} is {}, want BF16 or F8_E4M3", other.name()),
-    }
 }
 
 fn f32_at(bytes: &[u8], index: usize) -> f32 {
@@ -322,7 +366,7 @@ fn dilated_conv_silu(
 #[cfg(test)]
 mod tests {
     use super::{
-        PleState, ROW_SCALES, new_recent_ids, ngram_row, ple, ple_embeddings, ple_name,
+        NgramTable, PleState, ROW_SCALES, new_recent_ids, ple, ple_embeddings, ple_name,
         ple_rows_of_round, shard_name,
     };
     use crate::cpu::check::{TINY_KEY_DIR, check, golden, token_ids};
@@ -396,9 +440,10 @@ mod tests {
         std::fs::write(dir.join("config.json"), "{}").expect("write the config");
         let weights =
             WeightSet::open_dir(dir.to_str().expect("a UTF-8 path")).expect("open the folder");
-        assert_eq!(ngram_row(&weights, 0, 0), vec![4.0, 6.0, 8.0]);
-        assert_eq!(ngram_row(&weights, 0, 2), vec![2.0, 1.0, 1.5]);
-        assert_eq!(ngram_row(&weights, 0, 3), vec![2.0, 3.0, 4.0]);
+        let table = NgramTable::open(&weights, 0);
+        assert_eq!(table.row(&weights, 0), vec![4.0, 6.0, 8.0]);
+        assert_eq!(table.row(&weights, 2), vec![2.0, 1.0, 1.5]);
+        assert_eq!(table.row(&weights, 3), vec![2.0, 3.0, 4.0]);
         std::fs::remove_dir_all(&dir).expect("remove the test folder");
     }
 
@@ -472,16 +517,14 @@ mod tests {
     fn assert_round_matches_one_by_one(config: &Config, weights: &WeightSet, tokens: &[u32]) {
         let mut round_history = new_recent_ids(config);
         let mut one_history = new_recent_ids(config);
-        let round = ple_rows_of_round(config, weights, 0, &mut round_history, tokens);
-        let one: Vec<Vec<f32>> = tokens
+        let table = NgramTable::open(weights, 0);
+        let round = ple_rows_of_round(config, weights, &table, &mut round_history, tokens);
+        let one: Vec<f32> = tokens
             .iter()
-            .map(|token| ple_embeddings(config, weights, 0, &mut one_history, *token))
+            .flat_map(|token| ple_embeddings(config, weights, 0, &mut one_history, *token))
             .collect();
-        let bits = |rows: &[Vec<f32>]| -> Vec<Vec<u32>> {
-            rows.iter()
-                .map(|row| row.iter().map(|value| value.to_bits()).collect())
-                .collect()
-        };
+        let bits =
+            |rows: &[f32]| -> Vec<u32> { rows.iter().map(|value| value.to_bits()).collect() };
         assert_eq!(bits(&round), bits(&one), "the rows of {tokens:?}");
         assert_eq!(round_history, one_history, "the history after {tokens:?}");
     }

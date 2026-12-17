@@ -166,6 +166,8 @@ impl PagePair {
     }
 }
 
+pub type HostPage = (Vec<u8>, Vec<u8>);
+
 pub struct PagedAttentionLayer {
     context: Arc<CudaContext>,
     width: usize,
@@ -360,31 +362,30 @@ impl PagedAttentionLayer {
         &self,
         stream: &Stream,
         token_count: usize,
-    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        known: &[Arc<HostPage>],
+    ) -> Vec<Arc<HostPage>> {
         let pages_needed = token_count.div_ceil(KV_PAGE_TOKENS);
-        let full_bytes = self.format.slab_bytes(self.width, self.head_dim);
-        let mut out = Vec::with_capacity(pages_needed);
-        for page_idx in 0..pages_needed {
-            match &self.pages[page_idx] {
-                Some(pair) => {
-                    out.push((pair.keys.read_all(stream), pair.values.read_all(stream)));
-                }
-                None => out.push((vec![0u8; full_bytes], vec![0u8; full_bytes])),
-            }
+        let mut out = known.to_vec();
+        for page in &self.pages[known.len()..pages_needed] {
+            let pair = page.as_ref().expect("every fed token has its KV page");
+            out.push(Arc::new((
+                pair.keys.read_all(stream),
+                pair.values.read_all(stream),
+            )));
         }
         out
     }
 
-    pub fn restore_bytes_pages(&mut self, stream: &Stream, saved: &[(Vec<u8>, Vec<u8>)]) {
-        self.clear_pages(stream);
-        for (page_idx, (keys, values)) in saved.iter().enumerate() {
-            let pos = (page_idx * KV_PAGE_TOKENS) as u32;
-            self.ensure_positions(stream, &[pos]);
-            let pair = self.make_writable_page(stream, page_idx);
-            let pair_mut = Arc::get_mut(pair).expect("fresh page has refcount 1");
-            write_slab_bytes(stream, &mut pair_mut.keys, 0, keys);
-            write_slab_bytes(stream, &mut pair_mut.values, 0, values);
+    pub fn restore_bytes_pages(&mut self, stream: &Stream, saved: &[Arc<HostPage>]) {
+        for (page_idx, page) in saved.iter().enumerate() {
+            let mut pair = self.allocate_page(stream, page_idx);
+            write_slab_bytes(stream, &mut pair.keys, 0, &page.0);
+            write_slab_bytes(stream, &mut pair.values, 0, &page.1);
+            self.keys_ptrs_host[page_idx] = pair.keys.dev_ptr();
+            self.values_ptrs_host[page_idx] = pair.values.dev_ptr();
+            self.pages[page_idx] = Some(Arc::new(pair));
         }
+        self.sync_ptr_tables(stream);
     }
 
     pub fn read_keys_at(&self, stream: &Stream, pos: usize) -> Vec<f32> {

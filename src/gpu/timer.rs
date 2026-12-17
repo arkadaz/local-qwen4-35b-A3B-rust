@@ -1,7 +1,7 @@
 use cuda_core::{Event, IntoResult, Stream, sys};
 use std::time::{Duration, Instant};
 
-const PART_COUNT: usize = 26;
+const PART_COUNT: usize = 25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -25,7 +25,6 @@ pub enum Part {
     StageRows,
     Capture,
     Reading,
-    Copy,
     Select,
     RollBack,
     Commit,
@@ -55,7 +54,6 @@ impl Part {
         Part::StageRows,
         Part::Capture,
         Part::Reading,
-        Part::Copy,
         Part::Select,
         Part::RollBack,
         Part::Commit,
@@ -85,7 +83,6 @@ impl Part {
             Part::StageRows => "host: stage n-gram rows",
             Part::Capture => "host: graph capture",
             Part::Reading => "host: reading the marks",
-            Part::Copy => "host: copy scores back",
             Part::Select => "host: selector",
             Part::RollBack => "host: keep's roll back",
             Part::Commit => "host: commit the kept state",

@@ -2,11 +2,12 @@ use super::expert_use::ExpertUse;
 use super::timer::Part;
 use super::{
     BLOCK_THREADS, Bf16Kernel, CHOSEN_EXPERTS, CHUNK_COLUMNS, CODES_PER_BYTE, CONV_STAGES,
-    DELTA_COMMIT, DELTA_LOG_COLUMNS, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_RESERVE_BYTES,
-    ExpertWork, FACTOR_DOWN, FACTOR_WEIGHT, FACTORS, Gpu, Int8Kernel, LayerPlacement,
-    MOST_DISTINCT, NO_RANK, NVFP4_BLOCK, PINNED_HOME, PLAN_COLUMNS, PLAN_COUNT, PLAN_HOMES,
-    PLAN_LEN, PLAN_RANKS, ROUND_WIDTH, UNIT_HEAD_THREADS, VRAM_RESERVE_BYTES, int8_kernel_for,
-    is_matrix_in_vram, launch_blocks, reserve_bytes,
+    COUNT_TABLES, DELTA_COMMIT, DELTA_LOG_COLUMNS, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW,
+    DFLASH_RESERVE_BYTES, ExpertWork, FACTOR_DOWN, FACTOR_WEIGHT, FACTORS, FLOATS_PER_QUAD, Gpu,
+    Int8Kernel, LayerPlacement, MOST_DISTINCT, NO_RANK, NVFP4_BLOCK, PICK_THREADS, PINNED_HOME,
+    PLAN_COLUMNS, PLAN_COUNT, PLAN_HOMES, PLAN_LEN, PLAN_RANKS, QUANT_BLOCK, ROUND_WIDTH,
+    UNIT_HEAD_THREADS, VRAM_RESERVE_BYTES, int8_kernel_for, is_matrix_in_vram, launch_blocks,
+    reserve_bytes,
 };
 use crate::cpu::check::{TINY_KEY_DIR, check};
 use crate::cpu::config::Config;
@@ -179,7 +180,7 @@ pub(super) fn run_experts(
     let x_dev = DeviceBuffer::from_host(&gpu.stream, x).expect("upload x to the GPU");
     let router_dev =
         DeviceBuffer::from_host(&gpu.stream, router).expect("upload the router's scores");
-    gpu.choose_experts(group, &router_dev, work);
+    gpu.choose_experts(group, &router_dev, false, work);
     gpu.multiply_experts(group, &x_dev, work);
     let act = work.act.to_host_vec(&gpu.stream).expect("copy act back");
     let out = work.out.to_host_vec(&gpu.stream).expect("copy out back");
@@ -798,18 +799,21 @@ fn pick_on_the_card(
     let gate_up_dev =
         DeviceBuffer::from_host(&gpu.stream, gate_up).expect("upload the gate_up scales");
     let down_dev = DeviceBuffer::from_host(&gpu.stream, down).expect("upload the down scales");
-    let homes_dev = DeviceBuffer::from_host(&gpu.stream, homes).expect("upload the homes");
+    let mut homes_dev = DeviceBuffer::from_host(&gpu.stream, homes).expect("upload the homes");
+    let mut live = DeviceBuffer::<u32>::zeroed(&gpu.stream, 1).expect("allocate the live table");
     let mut plan = DeviceBuffer::<u32>::zeroed(&gpu.stream, PLAN_LEN).expect("allocate the plan");
     let mut factors =
         DeviceBuffer::<f32>::zeroed(&gpu.stream, FACTORS).expect("allocate the factors");
     unsafe {
         gpu.module.pick_experts(
             &gpu.stream,
-            launch_blocks(1, BLOCK_THREADS),
+            launch_blocks(1, PICK_THREADS),
             &logits_dev,
             &gate_up_dev,
             &down_dev,
-            &homes_dev,
+            0,
+            &mut homes_dev,
+            &mut live,
             &mut plan,
             &mut factors,
             counts,
@@ -945,8 +949,8 @@ fn the_card_picks_the_experts_the_cpu_picks() {
     for (layout, homes) in layouts {
         for (label, logits) in pick_rows() {
             let experts = logits.len();
-            let mut counts =
-                DeviceBuffer::<u32>::zeroed(&gpu.stream, 2 * experts).expect("allocate the counts");
+            let mut counts = DeviceBuffer::<u32>::zeroed(&gpu.stream, COUNT_TABLES * experts)
+                .expect("allocate the counts");
             let (plan, factors) = pick_on_the_card(
                 &gpu,
                 &logits,
@@ -971,7 +975,7 @@ fn the_card_picks_the_experts_the_cpu_picks() {
             .take(5)
             .map(|(_, row)| row)
             .collect();
-        let mut counts = DeviceBuffer::<u32>::zeroed(&gpu.stream, 2 * BLOCK_THREADS)
+        let mut counts = DeviceBuffer::<u32>::zeroed(&gpu.stream, COUNT_TABLES * BLOCK_THREADS)
             .expect("allocate the counts");
         let (plan, factors) =
             pick_on_the_card(&gpu, &rows.concat(), &gate_up, &down, &homes, &mut counts);
@@ -994,8 +998,8 @@ fn the_card_counts_picks_and_reads() {
     let (gate_up, down) = pick_scales();
     for (label, logits) in pick_rows() {
         let experts = logits.len();
-        let mut counts =
-            DeviceBuffer::<u32>::zeroed(&gpu.stream, 2 * experts).expect("allocate the counts");
+        let mut counts = DeviceBuffer::<u32>::zeroed(&gpu.stream, COUNT_TABLES * experts)
+            .expect("allocate the counts");
         pick_on_the_card(
             &gpu,
             &logits,
@@ -1008,7 +1012,7 @@ fn the_card_counts_picks_and_reads() {
         for (number, _) in pick_experts(&config, logits) {
             picked[number] = 1;
         }
-        let want = [picked.clone(), picked].concat();
+        let want = [picked.clone(), picked, vec![0; 2 * experts]].concat();
         let got = counts
             .to_host_vec(&gpu.stream)
             .expect("copy the counts back");
@@ -1019,8 +1023,8 @@ fn the_card_counts_picks_and_reads() {
         .take(5)
         .map(|(_, row)| row)
         .collect();
-    let mut counts =
-        DeviceBuffer::<u32>::zeroed(&gpu.stream, 2 * BLOCK_THREADS).expect("allocate the counts");
+    let mut counts = DeviceBuffer::<u32>::zeroed(&gpu.stream, COUNT_TABLES * BLOCK_THREADS)
+        .expect("allocate the counts");
     pick_on_the_card(
         &gpu,
         &rows.concat(),
@@ -1042,7 +1046,7 @@ fn the_card_counts_picks_and_reads() {
         .expect("copy the counts back");
     assert_eq!(
         got,
-        [picks, reads].concat(),
+        [picks, reads, vec![0; 2 * BLOCK_THREADS]].concat(),
         "five columns as one round: a pick for each column, one read for each expert"
     );
 }
@@ -1378,25 +1382,10 @@ fn moe_combine_adds_the_experts_in_order_then_the_shared() {
 #[test]
 fn hyper_mix_sum_adds_the_streams_in_order() {
     let gpu = Gpu::start().expect("start the GPU");
-    let up = [0.0; 4];
-    let normed = [1e8, -1e8, 1.0, 0.0];
-    let up_dev = DeviceBuffer::from_host(&gpu.stream, &up).expect("upload up");
-    let normed_dev = DeviceBuffer::from_host(&gpu.stream, &normed).expect("upload normed");
-    let mut mixed = DeviceBuffer::<f32>::zeroed(&gpu.stream, 1).expect("allocate mixed");
-    unsafe {
-        gpu.module.hyper_mix_sum(
-            &gpu.stream,
-            LaunchConfig::for_num_elems(1),
-            &up_dev,
-            &normed_dev,
-            4.0,
-            1,
-            &mut mixed,
-        )
-    }
-    .expect("launch hyper_mix_sum");
-    let got = mixed.to_host_vec(&gpu.stream).expect("copy mixed back");
-    check("hyper_mix_sum", &[0.125], &got).expect("the streams add up in order");
+    let up = [0.0; STREAMS * QUANT_BLOCK];
+    let normed = [1e8, -1e8, 1.0, 0.0].map(|value| [value; QUANT_BLOCK]);
+    let got = mix_sum_on_the_gpu(&gpu, &up, normed.as_flattened(), 1);
+    check("hyper_mix_sum", &[0.125; QUANT_BLOCK], &got).expect("the streams add up in order");
 }
 
 const STREAMS: usize = 4;
@@ -1410,23 +1399,44 @@ fn columns_of(values: &[f32]) -> Vec<&[f32]> {
     values.chunks(values.len() / COLUMNS).collect()
 }
 
+fn assert_quantized(
+    gpu: &Gpu,
+    values: &DeviceBuffer<f32>,
+    quantized: &mut super::dense::Quantized,
+) {
+    let got = quantized
+        .words_mut()
+        .to_host_vec(&gpu.stream)
+        .expect("copy the quantized words back");
+    let mut again = gpu.quantized(values.len());
+    gpu.quantize(values, &mut again);
+    let want = again
+        .words_mut()
+        .to_host_vec(&gpu.stream)
+        .expect("copy the quantized words back");
+    assert_eq!(got, want, "the kernel quantizes as quantize does");
+}
+
 fn mix_sum_on_the_gpu(gpu: &Gpu, up: &[f32], normed: &[f32], columns: u32) -> Vec<f32> {
     let up_dev = DeviceBuffer::from_host(&gpu.stream, up).expect("upload up");
     let normed_dev = DeviceBuffer::from_host(&gpu.stream, normed).expect("upload normed");
     let mixed_len = up.len() / STREAMS;
     let mut mixed = DeviceBuffer::<f32>::zeroed(&gpu.stream, mixed_len).expect("allocate mixed");
+    let mut quantized = gpu.quantized(mixed_len);
     unsafe {
         gpu.module.hyper_mix_sum(
             &gpu.stream,
-            LaunchConfig::for_num_elems(mixed_len as u32),
+            LaunchConfig::for_num_elems((mixed_len / FLOATS_PER_QUAD) as u32),
             &up_dev,
             &normed_dev,
             STREAMS as f32,
             columns,
             &mut mixed,
+            quantized.words_mut(),
         )
     }
     .expect("launch hyper_mix_sum");
+    assert_quantized(gpu, &mixed, &mut quantized);
     mixed.to_host_vec(&gpu.stream).expect("copy mixed back")
 }
 
@@ -1828,6 +1838,7 @@ fn inject_norm_on_the_gpu(
     let logits_dev = DeviceBuffer::from_host(&gpu.stream, logits).expect("upload logits");
     let mut out = DeviceBuffer::<f32>::zeroed(&gpu.stream, x.len()).expect("allocate out");
     let mut normed = DeviceBuffer::<f32>::zeroed(&gpu.stream, x.len()).expect("allocate normed");
+    let mut quantized = gpu.quantized(x.len());
     unsafe {
         gpu.module.hyper_inject_norm(
             &gpu.stream,
@@ -1839,9 +1850,11 @@ fn inject_norm_on_the_gpu(
             1e-6,
             &mut out,
             &mut normed,
+            quantized.words_mut(),
         )
     }
     .expect("launch hyper_inject_norm");
+    assert_quantized(gpu, &normed, &mut quantized);
     (
         out.to_host_vec(&gpu.stream).expect("copy out back"),
         normed.to_host_vec(&gpu.stream).expect("copy normed back"),
@@ -2865,6 +2878,7 @@ fn rebalancing_experts_between_vram_and_pinned_keeps_the_same_outputs() {
         low_reserve: false,
         spare_slots: 0,
         pin_all: true,
+        live_slots: 0,
     };
     let gpu = Gpu::open_with_options(&weights, Some(8 * RECORD_BYTES), None, None, options)
         .expect("open the GPU with all experts pinned");

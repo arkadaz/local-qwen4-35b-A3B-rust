@@ -1,26 +1,29 @@
 use super::dense::Quantized;
 use super::dflash::{Dflash, DflashConfig, DflashFiles, PREDECESSOR, SUCCESSOR};
 use super::expert_use::{ExpertUse, read_use};
-use super::kv::{DflashCache, KV_PAGE_TOKENS, KvFormat, PagePair, PagedAttentionLayer};
+use super::kv::{DflashCache, HostPage, KV_PAGE_TOKENS, KvFormat, PagePair, PagedAttentionLayer};
 use super::selector;
 use super::tiles::tiles_fit;
 use super::timer::{Part, Timings};
 use super::{
     ATTN_SPLIT_STRIDE, BF16_BYTES, BLOCK_THREADS, CHOSEN_EXPERTS, CHUNK_COLUMNS, CONV_STAGES,
     DELTA_COMMIT, DELTA_LOG_COLUMNS, DELTA_SLICES, DELTA_STEP, DELTA_WINDOW, DFLASH_PREFIX,
-    ExpertChunkWork, ExpertWork, F32_BYTES, Gpu, MAX_GQA_GROUP, MAX_HEAD_DIM, MIB,
-    MOST_ATTN_SPLITS, MTP_PREFIX, PREFILL_ATTN_MIN_COLS, PREFILL_ATTN_THREADS, PREFILL_CHUNK,
+    ExpertChunkWork, ExpertWork, F32_BYTES, FLOATS_PER_QUAD, Gpu, LIVE_SLOTS, MAX_GQA_GROUP,
+    MAX_HEAD_DIM, MIB, MTP_PREFIX, PREFILL_ATTN_MIN_COLS, PREFILL_ATTN_THREADS, PREFILL_CHUNK,
     PREFILL_Q_COLS, PREFILL8_ATTN_THREADS, PREFILL8_Q_COLS, PickHomes, Placement, PlacementOptions,
-    RING_THREADS, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER, STATE_SLICE, TokenGraph, UNIT_HEAD_THREADS,
-    attn_splits, launch_blocks,
+    RING_SPLIT_STRIDE, RING_SPLITS, ROUND_WIDTH, SPARE_SLOTS_PER_LAYER, STATE_SLICE, TokenGraph,
+    UNIT_HEAD_THREADS, WARP_SIZE, attn_splits, launch_blocks,
 };
 use crate::cpu::check::top_index;
 use crate::cpu::config::{Config, LayerKind};
 use crate::cpu::hyper::FINAL_MIXER;
 use crate::cpu::model::{CONTEXT_LIMIT, EMBEDDING, LM_HEAD, embedding_streams};
-use crate::cpu::ngram::{ROW_SCALES, new_recent_ids, ple_embeddings, ple_name, ple_rows_of_round};
+use crate::cpu::ngram::{
+    NgramTable, ROW_SCALES, new_recent_ids, ple_embeddings, ple_name, ple_rows_of_round,
+};
 use crate::cpu::router::pick_experts;
 use crate::formats::bf16_bytes_to_f32;
+use crate::sessions::common_prefix_len;
 use crate::weights::{Dtype, Tensor, WeightSet};
 use cuda_core::memory::{memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async};
 use cuda_core::{DeviceBuffer, DeviceCopy, LaunchConfig, PinnedHostBuffer, Stream};
@@ -132,6 +135,7 @@ fn unknown_step(bad: &str) -> String {
 pub struct GpuModel {
     config: Config,
     weights: WeightSet,
+    ngram_tables: HashMap<usize, NgramTable>,
     gpu: Gpu,
     lent: RefCell<Option<Lent>>,
     small: HashMap<String, DeviceBuffer<f32>>,
@@ -163,7 +167,7 @@ struct ChunkRows {
 
 struct LayerRows {
     ids_before: Vec<u32>,
-    rows: Vec<Vec<f32>>,
+    rows: Vec<f32>,
 }
 
 struct Lent {
@@ -195,7 +199,7 @@ struct ChunkScratch {
 }
 
 pub type SharedKvLayer = (usize, Vec<Option<Arc<PagePair>>>);
-pub type BytesKvLayer = (usize, Vec<(Vec<u8>, Vec<u8>)>);
+pub type BytesKvLayer = (usize, Vec<Arc<HostPage>>);
 
 #[derive(Clone)]
 pub enum KvSnapshot {
@@ -218,7 +222,23 @@ impl PrefixCheckpoint {
         self.kv_snapshot.is_some()
     }
 
-    pub fn kv_bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
+        let delta = self.delta_mem.iter().chain(&self.delta_hist);
+        let floats = delta.map(|(_, values)| values.len()).sum::<usize>()
+            + self
+                .ple
+                .iter()
+                .map(|(_, _, history)| history.len())
+                .sum::<usize>()
+            + self
+                .dflash_kv
+                .iter()
+                .map(|(keys, values)| keys.len() + values.len())
+                .sum::<usize>();
+        self.kv_bytes() + floats * size_of::<f32>()
+    }
+
+    fn kv_bytes(&self) -> usize {
         match &self.kv_snapshot {
             Some(KvSnapshot::Shared(layers)) => layers
                 .iter()
@@ -228,69 +248,23 @@ impl PrefixCheckpoint {
             Some(KvSnapshot::Bytes(layers)) => layers
                 .iter()
                 .flat_map(|(_, pages)| pages.iter())
-                .map(|(k, v)| k.len() + v.len())
+                .map(|page| page.0.len() + page.1.len())
                 .sum(),
             None => 0,
         }
     }
 
-    pub fn kv_shared_layers(&self) -> Option<&[SharedKvLayer]> {
-        match &self.kv_snapshot {
-            Some(KvSnapshot::Shared(layers)) => Some(layers),
-            _ => None,
-        }
-    }
-
     #[cfg(test)]
-    pub fn dummy_for_test(tokens: Vec<u32>, with_kv: bool) -> Self {
+    pub fn dummy_for_test(tokens: Vec<u32>, kv_bytes: usize) -> Self {
+        let pages = vec![Arc::new((vec![0; kv_bytes], Vec::new()))];
         Self {
             tokens,
             delta_mem: Vec::new(),
             delta_hist: Vec::new(),
             ple: Vec::new(),
             dflash_kv: Vec::new(),
-            kv_snapshot: with_kv.then(|| KvSnapshot::Bytes(Vec::new())),
+            kv_snapshot: (kv_bytes > 0).then(|| KvSnapshot::Bytes(vec![(0, pages)])),
         }
-    }
-
-    #[cfg(test)]
-    pub fn dummy_with_kv_bytes_for_test(tokens: Vec<u32>, kv_bytes: usize) -> Self {
-        Self {
-            tokens,
-            delta_mem: Vec::new(),
-            delta_hist: Vec::new(),
-            ple: Vec::new(),
-            dflash_kv: Vec::new(),
-            kv_snapshot: Some(KvSnapshot::Bytes(vec![(
-                0,
-                vec![(vec![0u8; kv_bytes], Vec::new())],
-            )])),
-        }
-    }
-
-    pub fn to_bytes(&self, tag: &str, stream: &Stream) -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::with_capacity(self.kv_bytes() + (64 << 20));
-        self.write_to(&mut bytes, tag, stream)?;
-        Ok(bytes)
-    }
-
-    pub fn save_to_path(
-        &self,
-        path: &std::path::Path,
-        tag: &str,
-        stream: &Stream,
-    ) -> Result<(), String> {
-        use std::io::Write;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
-        }
-        let tmp = path.with_extension("ckpt.tmp");
-        let file = std::fs::File::create(&tmp).map_err(|e| format!("create {tmp:?}: {e}"))?;
-        let mut w = std::io::BufWriter::with_capacity(4 << 20, file);
-        self.write_to(&mut w, tag, stream)?;
-        w.flush().map_err(|e| format!("flush cache: {e}"))?;
-        drop(w);
-        std::fs::rename(&tmp, path).map_err(|e| format!("rename {tmp:?} -> {path:?}: {e}"))
     }
 
     fn write_to(
@@ -355,9 +329,9 @@ impl PrefixCheckpoint {
                 for (layer, pages) in layers {
                     write_usize(&mut w, *layer)?;
                     write_usize(&mut w, pages.len())?;
-                    for (k, v) in pages {
-                        write_u8_slice(&mut w, k)?;
-                        write_u8_slice(&mut w, v)?;
+                    for page in pages {
+                        write_u8_slice(&mut w, &page.0)?;
+                        write_u8_slice(&mut w, &page.1)?;
                     }
                 }
             }
@@ -368,10 +342,7 @@ impl PrefixCheckpoint {
         Ok(())
     }
 
-    pub fn load_from_path(path: &std::path::Path, expected_tag: &str) -> Result<Self, String> {
-        use std::io::Read;
-        let file = std::fs::File::open(path).map_err(|e| format!("open {path:?}: {e}"))?;
-        let mut r = std::io::BufReader::with_capacity(4 << 20, file);
+    fn read_from(mut r: &mut impl std::io::Read, expected_tag: &str) -> Result<Self, String> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)
             .map_err(|e| format!("read magic: {e}"))?;
@@ -418,7 +389,7 @@ impl PrefixCheckpoint {
                 let n_pages = read_usize(&mut r)?;
                 let mut pages = Vec::with_capacity(n_pages);
                 for _ in 0..n_pages {
-                    pages.push((read_u8_vec(&mut r)?, read_u8_vec(&mut r)?));
+                    pages.push(Arc::new((read_u8_vec(&mut r)?, read_u8_vec(&mut r)?)));
                 }
                 layers.push((layer, pages));
             }
@@ -435,6 +406,45 @@ impl PrefixCheckpoint {
             kv_snapshot,
         })
     }
+}
+
+pub fn save_checkpoints(
+    path: &std::path::Path,
+    checkpoints: &[Arc<PrefixCheckpoint>],
+    tag: &str,
+    stream: &Stream,
+) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
+    }
+    let tmp = path.with_extension("ckpt.tmp");
+    let file = std::fs::File::create(&tmp).map_err(|e| format!("create {tmp:?}: {e}"))?;
+    let mut w = std::io::BufWriter::with_capacity(4 << 20, file);
+    for checkpoint in checkpoints {
+        checkpoint.write_to(&mut w, tag, stream)?;
+    }
+    w.flush().map_err(|e| format!("flush cache: {e}"))?;
+    drop(w);
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {tmp:?} -> {path:?}: {e}"))
+}
+
+pub fn load_checkpoints(
+    path: &std::path::Path,
+    expected_tag: &str,
+) -> Result<Vec<PrefixCheckpoint>, String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).map_err(|e| format!("open {path:?}: {e}"))?;
+    let mut r = std::io::BufReader::with_capacity(4 << 20, file);
+    let mut checkpoints = Vec::new();
+    while !r
+        .fill_buf()
+        .map_err(|e| format!("read {path:?}: {e}"))?
+        .is_empty()
+    {
+        checkpoints.push(PrefixCheckpoint::read_from(&mut r, expected_tag)?);
+    }
+    Ok(checkpoints)
 }
 
 fn write_usize(w: &mut impl std::io::Write, v: usize) -> Result<(), String> {
@@ -553,6 +563,7 @@ struct Block {
     key_normed: DeviceBuffer<f32>,
     key: DeviceBuffer<f32>,
     value: DeviceBuffer<f32>,
+    split_work: DeviceBuffer<f32>,
     core: DeviceBuffer<f32>,
     o: DeviceBuffer<f32>,
     gate: DeviceBuffer<f32>,
@@ -560,7 +571,9 @@ struct Block {
     act: DeviceBuffer<f32>,
     norm_out: DeviceBuffer<f32>,
     logits: DeviceBuffer<f32>,
+    scores: PinnedHostBuffer<f32>,
     projected: DeviceBuffer<f32>,
+    ranks: PinnedHostBuffer<f32>,
     quantized: Quantized,
     graph: Option<TokenGraph>,
 }
@@ -642,6 +655,7 @@ struct Fuse {
 
 struct Check {
     logits: DeviceBuffer<f32>,
+    scores: PinnedHostBuffer<f32>,
     finals: DeviceBuffer<f32>,
 }
 
@@ -785,6 +799,11 @@ impl GpuModel {
                 0
             },
             pin_all: !steps.swaps_on(),
+            live_slots: if steps.expert_tiles && !steps.swaps_on() {
+                LIVE_SLOTS
+            } else {
+                0
+            },
         };
         let gpu = match Gpu::open_with_options(
             &weights,
@@ -817,9 +836,15 @@ impl GpuModel {
             Ok(()) => {}
             Err(reason) => return Err(format!("{dir}: {reason}")),
         }
+        let ngram_tables = config
+            .ple_layers
+            .iter()
+            .map(|layer| (*layer, NgramTable::open(&weights, *layer)))
+            .collect();
         Ok(GpuModel {
             config,
             weights,
+            ngram_tables,
             gpu,
             lent: RefCell::new(None),
             small,
@@ -990,11 +1015,36 @@ impl GpuModel {
         }
     }
 
+    pub fn parked_checkpoint(
+        &self,
+        state: &GpuState,
+        known: Option<&PrefixCheckpoint>,
+    ) -> PrefixCheckpoint {
+        let mut ckpt = self.checkpoint(state, false);
+        let known_layers = match known.map(|known| (known, &known.kv_snapshot)) {
+            Some((known, Some(KvSnapshot::Bytes(layers)))) => {
+                let pages = common_prefix_len(&known.tokens, &ckpt.tokens) / KV_PAGE_TOKENS;
+                layers
+                    .iter()
+                    .map(|(layer, saved)| (*layer, &saved[..pages]))
+                    .collect()
+            }
+            _ => HashMap::new(),
+        };
+        let layers = state.kept.attention.iter().map(|(layer, cache)| {
+            let known = known_layers.get(layer).copied().unwrap_or(&[]);
+            let pages = cache.snapshot_bytes_up_to(&self.gpu.stream, ckpt.tokens.len(), known);
+            (*layer, pages)
+        });
+        ckpt.kv_snapshot = Some(KvSnapshot::Bytes(layers.collect()));
+        ckpt
+    }
+
     pub fn restore_checkpoint(
         &self,
         state: &mut GpuState,
         ckpt: &PrefixCheckpoint,
-        restore_kv: bool,
+        kv: Option<&PrefixCheckpoint>,
     ) {
         self.gpu
             .stream
@@ -1035,24 +1085,32 @@ impl GpuModel {
                 .copy_from_host(&self.gpu.stream, values)
                 .expect("restore DFlash values");
         }
-        if restore_kv {
-            match &ckpt.kv_snapshot {
-                Some(KvSnapshot::Shared(layers)) => {
-                    for (layer, shared) in layers {
-                        if let Some(cache) = state.kept.attention.get_mut(layer) {
-                            cache.restore_shared_pages(&self.gpu.stream, shared);
-                        }
+        let kv = match kv {
+            Some(kv) => kv,
+            None => return,
+        };
+        let pages = ckpt.tokens.len().div_ceil(KV_PAGE_TOKENS);
+        for cache in state.kept.attention.values_mut() {
+            cache.clear_pages(&self.gpu.stream);
+        }
+        match &kv.kv_snapshot {
+            Some(KvSnapshot::Shared(layers)) => {
+                for (layer, shared) in layers {
+                    if let Some(cache) = state.kept.attention.get_mut(layer) {
+                        cache.restore_shared_pages(&self.gpu.stream, &shared[..pages]);
                     }
                 }
-                Some(KvSnapshot::Bytes(layers)) => {
-                    for (layer, saved) in layers {
-                        if let Some(cache) = state.kept.attention.get_mut(layer) {
-                            cache.restore_bytes_pages(&self.gpu.stream, saved);
-                        }
-                    }
-                }
-                None => panic!("requested KV restore for checkpoint without KV snapshot"),
             }
+            Some(KvSnapshot::Bytes(layers)) => {
+                self.gpu
+                    .make_room_for_kv(self.kv_bytes_for_tokens(ckpt.tokens.len()));
+                for (layer, saved) in layers {
+                    if let Some(cache) = state.kept.attention.get_mut(layer) {
+                        cache.restore_bytes_pages(&self.gpu.stream, &saved[..pages]);
+                    }
+                }
+            }
+            None => panic!("a KV restore needs a checkpoint with a KV snapshot"),
         }
     }
 
@@ -1305,6 +1363,11 @@ impl GpuModel {
     fn new_check(&self, columns: usize) -> Check {
         Check {
             logits: self.zeroed(columns * self.config.vocab_size),
+            scores: PinnedHostBuffer::zeroed(
+                self.gpu.stream.context(),
+                columns * self.config.vocab_size,
+            )
+            .expect("pin the checked scores"),
             finals: self.zeroed(columns * self.streams_len()),
         }
     }
@@ -1539,6 +1602,19 @@ impl GpuModel {
             chunk.round.graph = None;
             chunk.round.tail = None;
             chunk.round.draft_graph = None;
+        }
+    }
+
+    fn restage_moved_experts(&self, state: &mut GpuState) {
+        if !self.gpu.take_homes_moved() {
+            return;
+        }
+        if let Some(chunk) = state.chunk.as_mut() {
+            chunk.full_graph = None;
+            chunk.dflash_graph = None;
+            if chunk.work.stage.take().is_some() {
+                chunk.work.stage = Some(self.gpu.expert_stage());
+            }
         }
     }
 
@@ -1878,8 +1954,7 @@ impl GpuModel {
             );
         } else {
             self.read_normed(mix, &prefix, x);
-            let quantized = self.quantized_input(&mix.normed, &mut mix.quantized);
-            match quantized {
+            match self.when_dense(&mix.quantized) {
                 Some(q) if self.gpu.is_dense(&down) && self.gpu.is_dense(&inject) => {
                     self.gpu.multiply_dense_pair(
                         &down,
@@ -1915,7 +1990,7 @@ impl GpuModel {
     pub fn scores(&self, state: &mut GpuState) -> Vec<f32> {
         self.gpu.host_time(Part::Scores, || {
             self.final_mix(state);
-            self.lm_head(&mut state.round.mix, &mut state.logits);
+            self.lm_head(&state.round.mix, &mut state.logits);
             state
                 .logits
                 .to_host_vec(&self.gpu.stream)
@@ -1923,10 +1998,9 @@ impl GpuModel {
         })
     }
 
-    fn lm_head(&self, mix: &mut Mix, logits: &mut DeviceBuffer<f32>) {
-        let quantized = self.quantized_input(&mix.mixed, &mut mix.quantized);
+    fn lm_head(&self, mix: &Mix, logits: &mut DeviceBuffer<f32>) {
         self.gpu
-            .multiply_read(LM_HEAD, &mix.mixed, quantized, logits);
+            .multiply_read(LM_HEAD, &mix.mixed, self.when_dense(&mix.quantized), logits);
     }
 
     fn mix(&self, mix: &mut Mix, columns: usize, prefix: &str, x: &DeviceBuffer<f32>) {
@@ -1949,7 +2023,7 @@ impl GpuModel {
                 .multiply_dense(&down_name, &mix.quantized, &mut mix.down);
         } else {
             self.read_normed(mix, prefix, x);
-            let quantized = self.quantized_input(&mix.normed, &mut mix.quantized);
+            let quantized = self.when_dense(&mix.quantized);
             self.gpu
                 .multiply_read(&down_name, &mix.normed, quantized, &mut mix.down);
         }
@@ -1966,6 +2040,7 @@ impl GpuModel {
                 self.config.hidden_size,
                 &mut mix.normed,
             );
+            self.quantized_input(&mix.normed, &mut mix.quantized);
         }
     }
 
@@ -2007,15 +2082,24 @@ impl GpuModel {
         unsafe {
             self.gpu.module.hyper_mix_sum(
                 &self.gpu.stream,
-                LaunchConfig::for_num_elems(mix.mixed.len() as u32),
+                LaunchConfig::for_num_elems((mix.mixed.len() / FLOATS_PER_QUAD) as u32),
                 &mix.up,
                 &mix.normed,
                 hc_count,
                 columns as u32,
                 &mut mix.mixed,
+                mix.quantized.words_mut(),
             )
         }
         .expect("launch hyper_mix_sum");
+    }
+
+    fn when_dense<'a>(&self, quantized: &'a Quantized) -> Option<&'a Quantized> {
+        if self.steps.dense {
+            Some(quantized)
+        } else {
+            None
+        }
     }
 
     fn inject(
@@ -2068,7 +2152,10 @@ impl GpuModel {
         self.hyper_mix(mix, columns, layer, "attn_hyper_connection", streams);
         self.gpu.mark(Part::Mixes);
         self.save_tap(dflash, layer, columns, &mix.mixed);
-        let block = self.block_output(layer, kept, delta, attention, columns, &mix.mixed);
+        let quantized = self.when_dense(&mix.quantized);
+        let block = self.block_output(
+            layer, kept, delta, attention, columns, &mix.mixed, quantized,
+        );
         if self.steps.mix {
             let mlp_read = format!(
                 "{}.mlp_hyper_connection.hc_norm.weight",
@@ -2080,7 +2167,13 @@ impl GpuModel {
         }
         self.hyper_mix(mix, columns, layer, "mlp_hyper_connection", spare);
         self.gpu.mark(Part::Mixes);
-        self.moe(kept, moe, layer, &mix.mixed);
+        self.moe(
+            kept,
+            moe,
+            layer,
+            &mix.mixed,
+            self.when_dense(&mix.quantized),
+        );
         match next_read {
             Some(norm) if self.steps.mix => {
                 self.inject_norm(mix, spare, &moe.block, streams, &norm)
@@ -2109,6 +2202,7 @@ impl GpuModel {
                 self.config.rms_norm_eps,
                 out,
                 &mut mix.normed,
+                mix.quantized.words_mut(),
             )
         }
         .expect("launch hyper_inject_norm");
@@ -2162,6 +2256,7 @@ impl GpuModel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn block_output<'a>(
         &self,
         layer: usize,
@@ -2170,6 +2265,7 @@ impl GpuModel {
         attention: &'a mut AttentionScratch,
         columns: usize,
         x: &DeviceBuffer<f32>,
+        quantized: Option<&Quantized>,
     ) -> &'a DeviceBuffer<f32> {
         match self.layer_kind(layer) {
             LayerKind::DeltaNet => {
@@ -2178,9 +2274,17 @@ impl GpuModel {
                     .get_mut(&layer)
                     .expect("the model has a DeltaNet state for this layer");
                 if self.steps.delta {
-                    self.delta_net_pooled(layer, state, &kept.delta_pool, delta, columns, x);
+                    self.delta_net_pooled(
+                        layer,
+                        state,
+                        &kept.delta_pool,
+                        delta,
+                        columns,
+                        x,
+                        quantized,
+                    );
                 } else {
-                    self.delta_net(layer, state, delta, columns, x);
+                    self.delta_net(layer, state, delta, columns, x, quantized);
                 }
                 &delta.block
             }
@@ -2189,7 +2293,7 @@ impl GpuModel {
                     .attention
                     .get_mut(&layer)
                     .expect("the model has an attention cache for this layer");
-                self.attention(layer, cache, attention, columns, x);
+                self.attention(layer, cache, attention, columns, x, quantized);
                 &attention.block
             }
         }
@@ -2202,17 +2306,16 @@ impl GpuModel {
         delta: &mut DeltaNetScratch,
         columns: usize,
         x: &DeviceBuffer<f32>,
+        quantized: Option<&Quantized>,
     ) {
-        let quantized = self.quantized_input(x, &mut delta.quantized);
-        self.gpu.multiply_read(
+        self.gpu.multiply_read_pair(
             &delta_name(layer, "in_proj_qkv.weight"),
+            &delta_name(layer, "in_proj_z.weight"),
             x,
             quantized,
             &mut delta.qkv,
+            &mut delta.gate,
         );
-        self.gpu.mark(Part::DeltaProjection);
-        self.delta_conv(layer, state, delta, columns);
-        let quantized = self.quantized_input(x, &mut delta.quantized);
         self.gpu.multiply_read_pair(
             &delta_name(layer, "in_proj_b.weight"),
             &delta_name(layer, "in_proj_a.weight"),
@@ -2222,15 +2325,8 @@ impl GpuModel {
             &mut delta.decay_logits,
         );
         self.gpu.mark(Part::DeltaProjection);
+        self.delta_conv(layer, state, delta, columns);
         self.delta_step(layer, state, delta, columns);
-        let quantized = self.quantized_input(x, &mut delta.quantized);
-        self.gpu.multiply_read(
-            &delta_name(layer, "in_proj_z.weight"),
-            x,
-            quantized,
-            &mut delta.gate,
-        );
-        self.gpu.mark(Part::DeltaProjection);
         let out_name = delta_name(layer, "out_proj.weight");
         let norm_weight = &self.small[&delta_name(layer, "norm.weight")];
         if self.steps.dense
@@ -2257,6 +2353,7 @@ impl GpuModel {
         self.gpu.mark(Part::DeltaProjection);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn delta_net_pooled(
         &self,
         layer: usize,
@@ -2265,17 +2362,17 @@ impl GpuModel {
         delta: &mut DeltaNetScratch,
         columns: usize,
         x: &DeviceBuffer<f32>,
+        quantized: Option<&Quantized>,
     ) {
         let mut logs = self.delta_logs(pool, delta, state.index, columns);
-        let quantized = self.quantized_input(x, &mut delta.quantized);
-        self.gpu.multiply_read(
+        self.gpu.multiply_read_pair(
             &delta_name(layer, "in_proj_qkv.weight"),
+            &delta_name(layer, "in_proj_z.weight"),
             x,
             quantized,
             &mut logs.qkv,
+            &mut delta.gate,
         );
-        self.gpu.mark(Part::DeltaProjection);
-        self.delta_conv_pooled(layer, state, pool, &mut logs, delta, columns);
         let value_heads = self.config.linear_num_value_heads;
         let mut beta = self
             .gpu
@@ -2285,7 +2382,6 @@ impl GpuModel {
             2 * value_heads + CHUNK_COLUMNS * value_heads,
             columns * value_heads,
         );
-        let quantized = self.quantized_input(x, &mut delta.quantized);
         self.gpu.multiply_read_pair(
             &delta_name(layer, "in_proj_b.weight"),
             &delta_name(layer, "in_proj_a.weight"),
@@ -2295,15 +2391,8 @@ impl GpuModel {
             &mut decay,
         );
         self.gpu.mark(Part::DeltaProjection);
+        self.delta_conv_pooled(layer, state, pool, &mut logs, delta, columns);
         self.delta_step_pooled(state, pool, &logs, delta, columns);
-        let quantized = self.quantized_input(x, &mut delta.quantized);
-        self.gpu.multiply_read(
-            &delta_name(layer, "in_proj_z.weight"),
-            x,
-            quantized,
-            &mut delta.gate,
-        );
-        self.gpu.mark(Part::DeltaProjection);
         let out_name = delta_name(layer, "out_proj.weight");
         let norm_weight = &self.small[&delta_name(layer, "norm.weight")];
         if self.steps.dense
@@ -2554,8 +2643,8 @@ impl GpuModel {
         scratch: &mut AttentionScratch,
         columns: usize,
         x: &DeviceBuffer<f32>,
+        quantized: Option<&Quantized>,
     ) {
-        let quantized = self.quantized_input(x, &mut scratch.quantized);
         self.gpu.multiply_read(
             &attention_name(layer, "q_proj.weight"),
             x,
@@ -2563,7 +2652,6 @@ impl GpuModel {
             &mut scratch.query_gate,
         );
         self.split_query_gate_rms_norm(&attention_name(layer, "q_norm.weight"), scratch);
-        let quantized = self.quantized_input(x, &mut scratch.quantized);
         self.gpu.multiply_read_pair(
             &attention_name(layer, "k_proj.weight"),
             &attention_name(layer, "v_proj.weight"),
@@ -2629,7 +2717,7 @@ impl GpuModel {
         let mut split = self.gpu.view_of(
             &scratch.split_work,
             0,
-            self.config.num_attention_heads * MOST_ATTN_SPLITS * ATTN_SPLIT_STRIDE,
+            self.config.num_attention_heads * attn_splits(1) * ATTN_SPLIT_STRIDE,
         );
         self.attend_paged(&query, cache, &position, &mut core, &mut split);
     }
@@ -2860,6 +2948,7 @@ impl GpuModel {
                 &self.gpu.stream,
                 launch_blocks(columns * q_heads, head_dim),
                 split_work,
+                positions,
                 splits as u32,
                 core,
             )
@@ -2943,29 +3032,31 @@ impl GpuModel {
         .expect("launch kv_append_ring");
     }
 
-    fn attend_ring_columns(
-        &self,
-        query: &DeviceBuffer<f32>,
-        cache: &DflashCache,
-        head_dim: usize,
-        kv_width: usize,
-        positions: &DeviceBuffer<u32>,
-        core: &mut DeviceBuffer<f32>,
-    ) {
+    fn attend_ring(&self, config: &DflashConfig, cache: &DflashCache, block: &mut Block) {
         unsafe {
-            self.gpu.module.attend_ring_columns(
+            self.gpu.module.attend_ring_split(
                 &self.gpu.stream,
-                launch_blocks(core.len() / head_dim, RING_THREADS),
-                query,
+                launch_blocks(config.heads * RING_SPLITS, ROUND_WIDTH * WARP_SIZE),
+                &block.query,
                 &cache.keys,
                 &cache.values,
-                head_dim as u32,
-                kv_width as u32,
-                positions,
-                core,
+                config.head_dim as u32,
+                cache.width as u32,
+                &block.positions,
+                &mut block.split_work,
             )
         }
-        .expect("launch attend_ring_columns");
+        .expect("launch attend_ring_split");
+        unsafe {
+            self.gpu.module.join_ring_splits(
+                &self.gpu.stream,
+                LaunchConfig::for_num_elems(block.core.len() as u32),
+                &block.split_work,
+                config.head_dim as u32,
+                &mut block.core,
+            )
+        }
+        .expect("launch join_ring_splits");
     }
 
     fn rotary_columns(
@@ -3021,38 +3112,50 @@ impl GpuModel {
         .expect("launch mul_sigmoid");
     }
 
-    fn moe(&self, kept: &mut Kept, scratch: &mut MoeScratch, layer: usize, x: &DeviceBuffer<f32>) {
-        let quantized = self.quantized_input(x, &mut scratch.quantized);
-        self.gpu.multiply_read(
-            &mlp_name(layer, "gate.weight"),
-            x,
-            quantized,
-            &mut scratch.router,
-        );
+    fn moe(
+        &self,
+        kept: &mut Kept,
+        scratch: &mut MoeScratch,
+        layer: usize,
+        x: &DeviceBuffer<f32>,
+        quantized: Option<&Quantized>,
+    ) {
+        self.router(scratch, layer, x, quantized);
         match self.tensor(&mlp_name(layer, "experts.gate_up_proj")).dtype {
             Dtype::U8 => {
                 self.gpu.mark(Part::Router);
+                self.shared_expert(scratch, layer, x, quantized);
+                self.gpu.mark(Part::SharedExpert);
                 self.moe_batched(&mut kept.experts, scratch, layer, x);
             }
             Dtype::Bf16 => {
                 self.read_router(&mut kept.router_host, &scratch.router);
                 let chosen = pick_experts(&self.config, kept.router_host.to_vec());
-                self.moe_one_by_one(scratch, layer, &chosen, x);
+                self.moe_one_by_one(scratch, layer, &chosen, x, quantized);
             }
             other => panic!("experts are {}, want BF16 or U8", other.name()),
         }
     }
 
-    fn read_router(&self, host: &mut PinnedHostBuffer<f32>, router: &DeviceBuffer<f32>) {
+    fn copy_to_host(&self, from: &DeviceBuffer<f32>, host: &mut PinnedHostBuffer<f32>) {
+        assert_eq!(
+            from.len(),
+            host.len(),
+            "a copy to the host keeps its length"
+        );
         unsafe {
             memcpy_dtoh_async(
                 host.as_mut_ptr(),
-                router.cu_deviceptr(),
+                from.cu_deviceptr(),
                 host.len() * F32_BYTES,
                 self.gpu.stream.cu_stream(),
             )
         }
-        .expect("copy the router's scores back");
+        .expect("copy values back to the host");
+    }
+
+    fn read_router(&self, host: &mut PinnedHostBuffer<f32>, router: &DeviceBuffer<f32>) {
+        self.copy_to_host(router, host);
         self.gpu
             .stream
             .synchronize()
@@ -3067,20 +3170,19 @@ impl GpuModel {
         x: &DeviceBuffer<f32>,
     ) {
         let group = mlp_name(layer, "experts");
-        self.shared_expert(scratch, layer, x);
-        self.gpu.mark(Part::SharedExpert);
         let on_host =
             self.steps.cpu_experts && !group.starts_with(MTP_PREFIX) && self.gpu.host_fits(experts);
+        let tiles = self.steps.expert_tiles
+            && layer != MTP_LAYER
+            && tiles_fit(self.config.moe_intermediate_size, self.config.hidden_size);
         if on_host {
             self.gpu
                 .choose_experts_split(&group, &scratch.router, x, experts);
         } else {
-            self.gpu.choose_experts(&group, &scratch.router, experts);
+            self.gpu
+                .choose_experts(&group, &scratch.router, tiles, experts);
         }
-        if self.steps.expert_tiles
-            && layer != MTP_LAYER
-            && tiles_fit(self.config.moe_intermediate_size, self.config.hidden_size)
-        {
+        if tiles {
             self.gpu.multiply_expert_tiles(&group, x, experts);
         } else {
             self.gpu.multiply_experts(&group, x, experts);
@@ -3103,6 +3205,7 @@ impl GpuModel {
         layer: usize,
         chosen: &[(usize, f32)],
         x: &DeviceBuffer<f32>,
+        quantized: Option<&Quantized>,
     ) {
         scratch
             .block
@@ -3112,7 +3215,7 @@ impl GpuModel {
             self.routed_expert(scratch, layer, number, x);
             self.add_scaled(&scratch.down, weight, &mut scratch.block);
         }
-        self.shared_expert(scratch, layer, x);
+        self.shared_expert(scratch, layer, x, quantized);
         self.add_sigmoid_scaled(
             &scratch.down,
             &scratch.shared_gate_logit,
@@ -3143,8 +3246,30 @@ impl GpuModel {
         );
     }
 
-    fn shared_expert(&self, scratch: &mut MoeScratch, layer: usize, x: &DeviceBuffer<f32>) {
-        let quantized = self.quantized_input(x, &mut scratch.quantized);
+    fn router(
+        &self,
+        scratch: &mut MoeScratch,
+        layer: usize,
+        x: &DeviceBuffer<f32>,
+        quantized: Option<&Quantized>,
+    ) {
+        self.gpu.multiply_read_pair(
+            &mlp_name(layer, "gate.weight"),
+            &mlp_name(layer, "shared_expert_gate.weight"),
+            x,
+            quantized,
+            &mut scratch.router,
+            &mut scratch.shared_gate_logit,
+        );
+    }
+
+    fn shared_expert(
+        &self,
+        scratch: &mut MoeScratch,
+        layer: usize,
+        x: &DeviceBuffer<f32>,
+        quantized: Option<&Quantized>,
+    ) {
         self.gpu.multiply_read_pair(
             &mlp_name(layer, "shared_expert.gate_proj.weight"),
             &mlp_name(layer, "shared_expert.up_proj.weight"),
@@ -3182,13 +3307,6 @@ impl GpuModel {
                 &mut scratch.down,
             );
         }
-        let quantized = self.quantized_input(x, &mut scratch.quantized);
-        self.gpu.multiply_read(
-            &mlp_name(layer, "shared_expert_gate.weight"),
-            x,
-            quantized,
-            &mut scratch.shared_gate_logit,
-        );
     }
 
     fn expert_multiply(
@@ -3299,7 +3417,7 @@ impl GpuModel {
             let rows = ple_rows_of_round(
                 &self.config,
                 &self.weights,
-                *layer,
+                &self.ngram_tables[layer],
                 &mut state.recent_ids,
                 tokens,
             );
@@ -3307,10 +3425,7 @@ impl GpuModel {
                 .ple_rows
                 .get_mut(layer)
                 .expect("a PLE layer has pinned rows");
-            for (index, token_rows) in rows.iter().enumerate() {
-                let row = token_rows.len();
-                pinned[index * row..(index + 1) * row].copy_from_slice(token_rows);
-            }
+            pinned[..rows.len()].copy_from_slice(&rows);
         }
     }
 
@@ -3504,7 +3619,8 @@ impl GpuModel {
         };
         self.copy_back(&round.streams, &mut check.finals);
         self.mix(&mut round.mix, round.columns, FINAL_MIXER, &round.streams);
-        self.lm_head(&mut round.mix, &mut check.logits);
+        self.lm_head(&round.mix, &mut check.logits);
+        self.copy_to_host(&check.logits, &mut check.scores);
         self.gpu.mark(Part::Head);
     }
 
@@ -3696,6 +3812,7 @@ impl GpuModel {
         if self.steps.swaps_on() {
             self.gpu.swap_round(&kept.experts);
         }
+        self.gpu.note_homes_moved();
         kept.position += columns;
     }
 
@@ -3851,6 +3968,7 @@ impl GpuModel {
                     &mut r.attention,
                     w_m,
                     &r.mix.mixed,
+                    self.when_dense(&r.mix.quantized),
                 );
                 if profile {
                     self.gpu.stream.synchronize().expect("profile sync");
@@ -3883,18 +4001,13 @@ impl GpuModel {
                     self.gpu
                         .view_of(&chunk.mlp_inputs, tok_off * hidden, w_m * hidden);
                 self.copy_back(&r.mix.mixed, &mut mlp_view);
-                let quantized = self.quantized_input(&r.mix.mixed, &mut r.moe.quantized);
-                self.gpu.multiply_read(
-                    &mlp_name(layer, "gate.weight"),
-                    &r.mix.mixed,
-                    quantized,
-                    &mut r.moe.router,
-                );
+                let quantized = self.when_dense(&r.mix.quantized);
+                self.router(&mut r.moe, layer, &r.mix.mixed, quantized);
                 let mut router_view =
                     self.gpu
                         .view_of(&chunk.router, tok_off * experts, w_m * experts);
                 self.copy_back(&r.moe.router, &mut router_view);
-                self.shared_expert(&mut r.moe, layer, &r.mix.mixed);
+                self.shared_expert(&mut r.moe, layer, &r.mix.mixed, quantized);
                 let mut shared_view =
                     self.gpu
                         .view_of(&chunk.shared_out, tok_off * hidden, w_m * hidden);
@@ -3950,7 +4063,6 @@ impl GpuModel {
                 self.stage_layer(&chunk.work, layer + 1);
             }
             let post_started = std::time::Instant::now();
-            let next_read = self.next_read_norm(layer, None);
             let mut tok_off = 0usize;
             for m in 0..batch_count {
                 let w_m = if (m + 1) * CHUNK_COLUMNS <= tokens_len {
@@ -3972,20 +4084,13 @@ impl GpuModel {
                 let moe_view = self
                     .gpu
                     .view_of(&chunk.moe_out, tok_off * hidden, w_m * hidden);
-                match &next_read {
-                    Some(norm) if self.steps.mix => {
-                        self.inject_norm(&mut r.mix, &s_view, &moe_view, &mut r.spare, norm);
-                    }
-                    _ => {
-                        self.inject(
-                            &s_view,
-                            &moe_view,
-                            &micro_m.inject_logits,
-                            w_m,
-                            &mut r.spare,
-                        );
-                    }
-                }
+                self.inject(
+                    &s_view,
+                    &moe_view,
+                    &micro_m.inject_logits,
+                    w_m,
+                    &mut r.spare,
+                );
                 self.copy_back(&r.spare, &mut s_view);
                 tok_off += w_m;
             }
@@ -4026,8 +4131,13 @@ impl GpuModel {
         for (layer, ple) in &kept.ple {
             let ids_before = ple.recent_ids.clone();
             let mut recent_ids = ids_before.clone();
-            let rows =
-                ple_rows_of_round(&self.config, &self.weights, *layer, &mut recent_ids, tokens);
+            let rows = ple_rows_of_round(
+                &self.config,
+                &self.weights,
+                &self.ngram_tables[layer],
+                &mut recent_ids,
+                tokens,
+            );
             layers.insert(*layer, LayerRows { ids_before, rows });
         }
         ChunkRows {
@@ -4063,7 +4173,6 @@ impl GpuModel {
         if tokens.len() <= ROUND_WIDTH
             || !self.captures
             || self.drafter
-            || self.steps.mix
             || self.steps.cpu_experts
             || self.steps.swaps_on()
         {
@@ -4079,6 +4188,7 @@ impl GpuModel {
             self.gpu.make_room_for_kv(CHUNK_SCRATCH_RESERVE_BYTES);
         }
         self.sync_graph_generation(state);
+        self.restage_moved_experts(state);
         let mut chunk = match state.chunk.take() {
             Some(c) => c,
             None => self.new_chunk_scratch(),
@@ -4125,11 +4235,9 @@ impl GpuModel {
             };
             self.stage_head(pos_cursor, &mut r.inputs, sub);
             for (layer, pinned) in r.inputs.ple_rows.iter_mut() {
-                let layer_rows = &rows.layers[layer].rows[tok_off..tok_off + w_m];
-                let row_len = pinned.len() / w_m;
-                for (slots, row) in pinned.chunks_mut(row_len).zip(layer_rows) {
-                    slots.copy_from_slice(row);
-                }
+                let first = tok_off * (pinned.len() / w_m);
+                let layer_rows = &rows.layers[layer].rows[first..first + pinned.len()];
+                pinned.copy_from_slice(layer_rows);
             }
             self.upload(&r.inputs.position, &mut micro_m.positions);
             let mut s_view =
@@ -4296,16 +4404,34 @@ impl GpuModel {
         self.feed_round_with(state, tokens, false);
     }
 
-    pub fn check(&self, state: &mut GpuState, tokens: &[u32]) -> Vec<Vec<f32>> {
+    pub fn check_scores<'a>(&self, state: &'a mut GpuState, tokens: &[u32]) -> &'a mut [f32] {
         self.check_with(state, tokens, true)
     }
 
     #[cfg(test)]
-    fn check_eager(&self, state: &mut GpuState, tokens: &[u32]) -> Vec<Vec<f32>> {
-        self.check_with(state, tokens, false)
+    fn check(&self, state: &mut GpuState, tokens: &[u32]) -> Vec<Vec<f32>> {
+        self.score_rows(self.check_with(state, tokens, true))
     }
 
-    fn check_with(&self, state: &mut GpuState, tokens: &[u32], capture: bool) -> Vec<Vec<f32>> {
+    #[cfg(test)]
+    fn check_eager(&self, state: &mut GpuState, tokens: &[u32]) -> Vec<Vec<f32>> {
+        self.score_rows(self.check_with(state, tokens, false))
+    }
+
+    #[cfg(test)]
+    fn score_rows(&self, scores: &[f32]) -> Vec<Vec<f32>> {
+        scores
+            .chunks(self.config.vocab_size)
+            .map(|row| row.to_vec())
+            .collect()
+    }
+
+    fn check_with<'a>(
+        &self,
+        state: &'a mut GpuState,
+        tokens: &[u32],
+        capture: bool,
+    ) -> &'a mut [f32] {
         assert!(self.captures, "a check needs 4-bit experts");
         assert!(
             (2..=ROUND_WIDTH).contains(&tokens.len()),
@@ -4335,28 +4461,16 @@ impl GpuModel {
             tokens,
             capture,
         );
-        let rows = self.gpu.host_time(Part::Copy, || self.check_rows(&round));
-        state.checks.insert(columns, round);
         state.pending = Some(Pending {
             tokens: tokens.to_vec(),
             recent_ids,
         });
-        rows
-    }
-
-    fn check_rows(&self, round: &Round) -> Vec<Vec<f32>> {
+        let round = state.checks.entry(columns).insert_entry(round).into_mut();
         let check = round
             .check
-            .as_ref()
-            .expect("a check round holds its logits");
-        let logits = check
-            .logits
-            .to_host_vec(&self.gpu.stream)
-            .expect("copy the checked scores back from the GPU");
-        logits
-            .chunks(self.config.vocab_size)
-            .map(|row| row.to_vec())
-            .collect()
+            .as_mut()
+            .expect("a check round holds its scores");
+        &mut check.scores
     }
 
     fn settle(&self, state: &mut GpuState) {
@@ -4497,7 +4611,7 @@ impl GpuModel {
         self.gather_hidden(round, previous);
         self.run_mtp(kept, round);
         self.mix(&mut round.mix, 1, MTP_MIXER, &round.streams);
-        self.lm_head(&mut round.mix, logits);
+        self.lm_head(&round.mix, logits);
     }
 
     fn capture_draft(
@@ -4582,6 +4696,7 @@ impl GpuModel {
             key_normed: self.zeroed(rows * key_width),
             key: self.zeroed(rows * key_width),
             value: self.zeroed(rows * key_width),
+            split_work: self.zeroed(rows * config.heads * RING_SPLITS * RING_SPLIT_STRIDE),
             core: self.zeroed(rows * query_width),
             o: self.zeroed(rows * hidden),
             gate: self.zeroed(rows * config.intermediate),
@@ -4589,7 +4704,11 @@ impl GpuModel {
             act: self.zeroed(rows * config.intermediate),
             norm_out: self.zeroed(rows * hidden),
             logits: self.zeroed((rows - 1) * self.config.vocab_size),
+            scores: PinnedHostBuffer::zeroed(context, (rows - 1) * self.config.vocab_size)
+                .expect("pin the block's scores"),
             projected: self.zeroed((rows - 1) * config.rank),
+            ranks: PinnedHostBuffer::zeroed(context, (rows - 1) * config.rank)
+                .expect("pin the block's projections"),
             quantized: self.gpu.quantized(rows * widest),
             graph: None,
         }
@@ -4660,14 +4779,7 @@ impl GpuModel {
         );
         self.kv_append_ring_columns(&block.key, &block.positions, &mut cache.keys);
         self.kv_append_ring_columns(&block.value, &block.positions, &mut cache.values);
-        self.attend_ring_columns(
-            &block.query,
-            cache,
-            config.head_dim,
-            dflash_key_value_width(config),
-            &block.positions,
-            &mut block.core,
-        );
+        self.attend_ring(config, cache, block);
     }
 
     fn block_attention(
@@ -4813,6 +4925,7 @@ impl GpuModel {
             .view_of(&block.logits, 0, (ROUND_WIDTH - 1) * vocab);
         let quantized = self.quantized_input(&x, &mut block.quantized);
         self.gpu.multiply_read(LM_HEAD, &x, quantized, &mut y);
+        self.copy_to_host(&block.logits, &mut block.scores);
         self.gpu.mark(Part::DraftHead);
         self.gpu.multiply_read(
             &format!("{DFLASH_PREFIX}candidate_selector.hidden_projection.weight"),
@@ -4820,6 +4933,7 @@ impl GpuModel {
             quantized,
             &mut block.projected,
         );
+        self.copy_to_host(&block.projected, &mut block.ranks);
         self.gpu.mark(Part::DraftProjection);
     }
 
@@ -4849,19 +4963,8 @@ impl GpuModel {
     }
 
     fn pick_block(&self, drafter: &Dflash, token: u32, block: &Block, adaptive: bool) -> Vec<u32> {
-        let (logits, projected) = self.gpu.host_time(Part::Copy, || {
-            let logits = block
-                .logits
-                .to_host_vec(&self.gpu.stream)
-                .expect("copy the block's scores back from the GPU");
-            let projected = block
-                .projected
-                .to_host_vec(&self.gpu.stream)
-                .expect("copy the block's projections back from the GPU");
-            (logits, projected)
-        });
-        let scores: Vec<&[f32]> = logits.chunks(self.config.vocab_size).collect();
-        let ranks: Vec<&[f32]> = projected.chunks(drafter.config.rank).collect();
+        let scores: Vec<&[f32]> = block.scores.chunks(self.config.vocab_size).collect();
+        let ranks: Vec<&[f32]> = block.ranks.chunks(drafter.config.rank).collect();
         let predecessor = drafter
             .weights
             .bytes(PREDECESSOR)
@@ -5164,6 +5267,7 @@ mod tests {
         dflash_key_value_width, inverse_frequencies, is_random_read, is_warm_table, layer_prefix,
         mlp_name,
     };
+    use super::{load_checkpoints, save_checkpoints};
     use crate::cpu::check::{TINY_KEY_DIR, check, golden, token_ids};
     use crate::cpu::config::{Config, LayerKind};
     use crate::cpu::math::{rms_norm, silu};
@@ -5178,6 +5282,7 @@ mod tests {
     use crate::weights::{Dtype, NewTensor, Tensor, WeightFile, WeightSet};
     use cuda_core::DeviceBuffer;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
 
     fn open_tiny() -> GpuModel {
         GpuModel::open(&format!("{TINY_KEY_DIR}/model")).expect("the tiny model opens on the GPU")
@@ -5454,6 +5559,7 @@ mod tests {
                 &mut state.round.delta,
                 1,
                 &x_dev,
+                None,
             );
             let got = state
                 .round
@@ -5483,7 +5589,7 @@ mod tests {
                 .get_mut(&1)
                 .expect("layer 1 has a cache");
             layer_cache.ensure_positions(&model.gpu.stream, &[position as u32]);
-            model.attention(1, layer_cache, &mut state.round.attention, 1, &x_dev);
+            model.attention(1, layer_cache, &mut state.round.attention, 1, &x_dev, None);
             let got = state
                 .round
                 .attention
@@ -5510,7 +5616,7 @@ mod tests {
             .get_mut(&1)
             .expect("layer 1 has a cache");
         layer_cache.ensure_positions(&model.gpu.stream, &[(CONTEXT_LIMIT - 1) as u32]);
-        model.attention(1, layer_cache, &mut state.round.attention, 1, &x_dev);
+        model.attention(1, layer_cache, &mut state.round.attention, 1, &x_dev, None);
         let last = state.kept.attention[&1].read_keys_at(&model.gpu.stream, CONTEXT_LIMIT - 1);
         assert_eq!(
             state.kept.attention[&1].allocated_pages(),
@@ -5558,7 +5664,7 @@ mod tests {
             let positions = inputs.chunks(hidden).zip(blocks.chunks(hidden));
             for (position, (x, want)) in positions.enumerate() {
                 let x_dev = on_card(&model, x);
-                model.moe(&mut state.kept, &mut state.round.moe, layer, &x_dev);
+                model.moe(&mut state.kept, &mut state.round.moe, layer, &x_dev, None);
                 let got = state
                     .round
                     .moe
@@ -7990,7 +8096,7 @@ mod tests {
                 (Part::Start, starts),
                 (Part::Ple, ples),
                 (Part::Mixes, 3 * layers),
-                (Part::DeltaProjection, 4 * deltas),
+                (Part::DeltaProjection, 2 * deltas),
                 (Part::DeltaConvStep, 3 * deltas),
                 (Part::DeltaKeep, 0),
                 (Part::AttentionProjection, 2 * attentions),
@@ -8010,7 +8116,7 @@ mod tests {
                 (Part::Start, starts),
                 (Part::Ple, ples),
                 (Part::Mixes, 3 * layers),
-                (Part::DeltaProjection, 4 * deltas),
+                (Part::DeltaProjection, 2 * deltas),
                 (Part::DeltaConvStep, check_conv * deltas),
                 (Part::DeltaKeep, check_keep * deltas),
                 (Part::AttentionProjection, 2 * attentions),
@@ -8111,7 +8217,6 @@ mod tests {
             Part::Capture,
             Part::LaunchAndWait,
             Part::Reading,
-            Part::Copy,
             Part::Select,
             Part::RollBack,
             Part::Scores,
@@ -8565,7 +8670,7 @@ mod tests {
         // Overwrite state with an unrelated prompt, then restore checkpoint + suffix.
         model.reset_state(&mut chunk_state);
         model.feed_round(&mut chunk_state, &[5, 6, 7]);
-        model.restore_checkpoint(&mut chunk_state, &ckpt, true);
+        model.restore_checkpoint(&mut chunk_state, &ckpt, Some(&ckpt));
         model.feed_chunk(&mut chunk_state, &tokens[13..19], &[], true, true);
         let restored_scores = model.scores(&mut chunk_state);
         assert_close(
@@ -8576,25 +8681,30 @@ mod tests {
 
         let ckpt_path = std::path::PathBuf::from(&folder).join("static-prefix.ckpt");
         let tag = model.cache_tag();
-        ckpt.save_to_path(&ckpt_path, &tag, &model.gpu.stream)
-            .expect("save prefix checkpoint to disk");
-        let bytes_path = std::path::PathBuf::from(&folder).join("encoded-prefix.ckpt");
-        std::fs::write(
-            &bytes_path,
-            ckpt.to_bytes(&tag, &model.gpu.stream)
-                .expect("encode prefix checkpoint"),
-        )
-        .expect("write encoded checkpoint");
-        super::PrefixCheckpoint::load_from_path(&bytes_path, &tag)
-            .expect("load encoded checkpoint from disk");
-        let loaded_ckpt = super::PrefixCheckpoint::load_from_path(&ckpt_path, &tag)
-            .expect("load prefix checkpoint from disk");
-        assert!(super::PrefixCheckpoint::load_from_path(&ckpt_path, "wrong-tag").is_err());
-        model.reset_state(&mut chunk_state);
-        model.restore_checkpoint(&mut chunk_state, &loaded_ckpt, true);
-        model.feed_chunk(&mut chunk_state, &tokens[13..19], &[], true, true);
-        let disk_scores = model.scores(&mut chunk_state);
-        assert_close(&disk_scores, &ref_scores, "disk checkpoint vs reference");
+        let mut parked_state = model.new_state();
+        model.feed_chunk(
+            &mut parked_state,
+            &tokens[..13],
+            &tokens[13..19],
+            false,
+            true,
+        );
+        let parked = model.parked_checkpoint(&parked_state, None);
+        let again = model.parked_checkpoint(&parked_state, Some(&parked));
+        let saved = [parked, again, ckpt].map(Arc::new);
+        save_checkpoints(&ckpt_path, &saved, &tag, &model.gpu.stream)
+            .expect("save the checkpoints to disk");
+        let loaded = load_checkpoints(&ckpt_path, &tag).expect("load the checkpoints from disk");
+        assert_eq!(loaded.len(), saved.len());
+        assert!(load_checkpoints(&ckpt_path, "wrong-tag").is_err());
+        for checkpoint in saved.iter().map(Arc::as_ref).chain(&loaded) {
+            model.reset_state(&mut chunk_state);
+            model.feed_round(&mut chunk_state, &[5, 6, 7]);
+            model.restore_checkpoint(&mut chunk_state, checkpoint, Some(checkpoint));
+            model.feed_chunk(&mut chunk_state, &tokens[13..19], &[], true, true);
+            let scores = model.scores(&mut chunk_state);
+            assert_close(&scores, &ref_scores, "parked and loaded vs reference");
+        }
 
         std::fs::remove_dir_all(&folder).expect("remove the test folder");
         std::fs::remove_dir_all(&dflash).expect("remove the test folder");
@@ -8705,7 +8815,7 @@ mod tests {
 
         let mut split_work = DeviceBuffer::<f32>::zeroed(
             &gpu.stream,
-            q_heads * super::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+            q_heads * crate::gpu::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
         )
         .expect("alloc split work");
         let mut gqa_out = DeviceBuffer::<f32>::zeroed(&gpu.stream, q_width).expect("alloc gqa out");
@@ -8713,13 +8823,13 @@ mod tests {
             gpu.module
                 .attend_paged_gqa_split(
                     &gpu.stream,
-                    crate::gpu::launch_blocks(kv_heads * super::MOST_ATTN_SPLITS, head_dim),
+                    crate::gpu::launch_blocks(kv_heads * crate::gpu::MOST_ATTN_SPLITS, head_dim),
                     &q_dev,
                     &kv.keys_ptrs,
                     &kv.values_ptrs,
                     kv_width as u32,
                     &pos_dev,
-                    super::MOST_ATTN_SPLITS as u32,
+                    crate::gpu::MOST_ATTN_SPLITS as u32,
                     &mut split_work,
                 )
                 .expect("attend_paged_gqa_split");
@@ -8728,7 +8838,8 @@ mod tests {
                     &gpu.stream,
                     crate::gpu::launch_blocks(q_heads, head_dim),
                     &split_work,
-                    super::MOST_ATTN_SPLITS as u32,
+                    &pos_dev,
+                    crate::gpu::MOST_ATTN_SPLITS as u32,
                     &mut gqa_out,
                 )
                 .expect("attend_paged_gqa_reduce");
@@ -8799,12 +8910,12 @@ mod tests {
 
         let mut split_ref = DeviceBuffer::<f32>::zeroed(
             &gpu.stream,
-            cols * q_heads * super::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+            cols * q_heads * crate::gpu::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
         )
         .expect("split_ref");
         let mut split_tile = DeviceBuffer::<f32>::zeroed(
             &gpu.stream,
-            cols * q_heads * super::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+            cols * q_heads * crate::gpu::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
         )
         .expect("split_tile");
         let mut out_ref =
@@ -8816,13 +8927,16 @@ mod tests {
             gpu.module
                 .attend_paged_gqa_split(
                     &gpu.stream,
-                    crate::gpu::launch_blocks(cols * kv_heads * super::MOST_ATTN_SPLITS, head_dim),
+                    crate::gpu::launch_blocks(
+                        cols * kv_heads * crate::gpu::MOST_ATTN_SPLITS,
+                        head_dim,
+                    ),
                     &q_dev,
                     &kv.keys_ptrs,
                     &kv.values_ptrs,
                     kv_width as u32,
                     &pos_dev,
-                    super::MOST_ATTN_SPLITS as u32,
+                    crate::gpu::MOST_ATTN_SPLITS as u32,
                     &mut split_ref,
                 )
                 .expect("attend_paged_gqa_split");
@@ -8831,7 +8945,8 @@ mod tests {
                     &gpu.stream,
                     crate::gpu::launch_blocks(cols * q_heads, head_dim),
                     &split_ref,
-                    super::MOST_ATTN_SPLITS as u32,
+                    &pos_dev,
+                    crate::gpu::MOST_ATTN_SPLITS as u32,
                     &mut out_ref,
                 )
                 .expect("attend_paged_gqa_reduce ref");
@@ -8839,7 +8954,9 @@ mod tests {
                 .attend_paged_gqa_prefill_split(
                     &gpu.stream,
                     crate::gpu::launch_blocks(
-                        cols.div_ceil(super::PREFILL_Q_COLS) * kv_heads * super::MOST_ATTN_SPLITS,
+                        cols.div_ceil(super::PREFILL_Q_COLS)
+                            * kv_heads
+                            * crate::gpu::MOST_ATTN_SPLITS,
                         super::PREFILL_ATTN_THREADS,
                     ),
                     &q_dev,
@@ -8847,7 +8964,7 @@ mod tests {
                     &kv.values_ptrs,
                     kv_width as u32,
                     &pos_dev,
-                    super::MOST_ATTN_SPLITS as u32,
+                    crate::gpu::MOST_ATTN_SPLITS as u32,
                     &mut split_tile,
                 )
                 .expect("attend_paged_gqa_prefill_split");
@@ -8856,7 +8973,8 @@ mod tests {
                     &gpu.stream,
                     crate::gpu::launch_blocks(cols * q_heads, head_dim),
                     &split_tile,
-                    super::MOST_ATTN_SPLITS as u32,
+                    &pos_dev,
+                    crate::gpu::MOST_ATTN_SPLITS as u32,
                     &mut out_tile,
                 )
                 .expect("attend_paged_gqa_reduce tile");
@@ -8969,12 +9087,12 @@ mod tests {
 
             let mut split_16 = DeviceBuffer::<f32>::zeroed(
                 &gpu.stream,
-                cols * q_heads * super::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+                cols * q_heads * crate::gpu::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
             )
             .expect("split_16");
             let mut split_8p = DeviceBuffer::<f32>::zeroed(
                 &gpu.stream,
-                cols * q_heads * super::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
+                cols * q_heads * crate::gpu::MOST_ATTN_SPLITS * super::ATTN_SPLIT_STRIDE,
             )
             .expect("split_8p");
             let mut out_16 =
@@ -8987,7 +9105,7 @@ mod tests {
                     .attend_paged_gqa_split(
                         &gpu.stream,
                         crate::gpu::launch_blocks(
-                            cols * kv_heads * super::MOST_ATTN_SPLITS,
+                            cols * kv_heads * crate::gpu::MOST_ATTN_SPLITS,
                             head_dim,
                         ),
                         &q_dev,
@@ -8995,7 +9113,7 @@ mod tests {
                         &kv16.values_ptrs,
                         kv_width as u32,
                         &pos_dev,
-                        super::MOST_ATTN_SPLITS as u32,
+                        crate::gpu::MOST_ATTN_SPLITS as u32,
                         &mut split_16,
                     )
                     .expect("fp16 ref");
@@ -9004,7 +9122,8 @@ mod tests {
                         &gpu.stream,
                         crate::gpu::launch_blocks(cols * q_heads, head_dim),
                         &split_16,
-                        super::MOST_ATTN_SPLITS as u32,
+                        &pos_dev,
+                        crate::gpu::MOST_ATTN_SPLITS as u32,
                         &mut out_16,
                     )
                     .expect("reduce 16");
@@ -9014,7 +9133,7 @@ mod tests {
                         crate::gpu::launch_blocks(
                             cols.div_ceil(super::PREFILL8_Q_COLS)
                                 * kv_heads
-                                * super::MOST_ATTN_SPLITS,
+                                * crate::gpu::MOST_ATTN_SPLITS,
                             super::PREFILL8_ATTN_THREADS,
                         ),
                         &q_dev,
@@ -9022,7 +9141,7 @@ mod tests {
                         &kv8.values_ptrs,
                         kv_width as u32,
                         &pos_dev,
-                        super::MOST_ATTN_SPLITS as u32,
+                        crate::gpu::MOST_ATTN_SPLITS as u32,
                         &mut split_8p,
                     )
                     .expect("fp8 prefill 8-col");
@@ -9031,7 +9150,8 @@ mod tests {
                         &gpu.stream,
                         crate::gpu::launch_blocks(cols * q_heads, head_dim),
                         &split_8p,
-                        super::MOST_ATTN_SPLITS as u32,
+                        &pos_dev,
+                        crate::gpu::MOST_ATTN_SPLITS as u32,
                         &mut out_8p,
                     )
                     .expect("reduce 8p");

@@ -1,29 +1,24 @@
 use crate::chat::{END_OF_TEXT, IM_END};
-use crate::cpu::check::top_index;
+use crate::cpu::check::{SCORE_BLOCK, largest, top_index};
 use crate::cpu::model::CONTEXT_LIMIT;
 use crate::gpu::expert_use::ExpertUse;
 use crate::gpu::kv::DFLASH_WINDOW;
 use crate::gpu::model::{GpuModel, GpuState, PrefixCheckpoint};
 use crate::gpu::{PREFILL_CHUNK, PickHomes, ROUND_WIDTH};
+use crate::sessions::{Session, Sessions, common_prefix_len};
 use crate::tool_calls::THINK_CLOSE_ID;
 use cuda_core::Stream;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 use tokenizers::Tokenizer;
 
 const CHECKPOINT_STRIDE: usize = PREFILL_CHUNK;
 const MAX_PREFIX_CHECKPOINTS: usize = 48;
-const KV_CHECKPOINT_STRIDE: usize = 8_192;
-const MAX_KV_RING_CHECKPOINTS: usize = 8;
-const MAX_KV_RING_BYTES: usize = 4usize << 30;
-const MAX_SESSION_CHECKPOINTS: usize = 4;
-const MAX_SESSION_KV_BYTES: usize = 6usize << 30;
-const MAX_KV_CHECKPOINT_TOKENS: usize = 65_536;
+const MIN_PARKED_TOKENS: usize = PREFILL_CHUNK;
+const MAX_STATIC_PREFIX_TOKENS: usize = 65_536;
 const MIN_STATIC_PREFIX_TOKENS: usize = 256;
-const MAX_RADIX_LEAVES: usize = 32;
-const RADIX_MIN_FREE_VRAM_BYTES: usize = 256 << 20;
-const CHUNK_SCRATCH_RESERVE_BYTES: usize = 512 << 20;
 
 pub const OURS_DIR: &str = "/home/user/models/qwen4-ours";
 pub const DFLASH_DIR: &str = "/home/user/models/qwen4-dflash2";
@@ -91,7 +86,7 @@ pub trait Engine {
     fn scores(&mut self) -> Vec<f32>;
     fn draft_width(&self) -> usize;
     fn draft(&mut self, id: u32) -> Vec<u32>;
-    fn check(&mut self, ids: &[u32]) -> Vec<Vec<f32>>;
+    fn check(&mut self, ids: &[u32]) -> &mut [f32];
     fn keep(&mut self, count: usize);
 
     fn prefill_cached(
@@ -120,12 +115,9 @@ pub struct GpuEngine<'a> {
     state: GpuState,
     drafts: usize,
     adaptive_drafts: bool,
-    static_ckpt: Option<PrefixCheckpoint>,
-    session_kv_ckpts: VecDeque<PrefixCheckpoint>,
-    ring_ckpts: VecDeque<PrefixCheckpoint>,
-    kv_ring_ckpts: VecDeque<PrefixCheckpoint>,
-    paused_kv_tokens: Vec<Vec<u32>>,
-    radix: RadixCache,
+    static_ckpt: Option<Arc<PrefixCheckpoint>>,
+    ring_ckpts: VecDeque<Arc<PrefixCheckpoint>>,
+    sessions: Sessions,
 }
 
 impl<'a> GpuEngine<'a> {
@@ -140,11 +132,8 @@ impl<'a> GpuEngine<'a> {
             drafts,
             adaptive_drafts: adaptive_drafts_from_env(),
             static_ckpt: None,
-            session_kv_ckpts: VecDeque::new(),
             ring_ckpts: VecDeque::new(),
-            kv_ring_ckpts: VecDeque::new(),
-            paused_kv_tokens: Vec::new(),
-            radix: RadixCache::new(),
+            sessions: Sessions::default(),
         }
     }
 
@@ -166,31 +155,62 @@ impl<'a> GpuEngine<'a> {
         } else if self.ring_ckpts.len() >= MAX_PREFIX_CHECKPOINTS {
             self.ring_ckpts.pop_front();
         }
-        self.ring_ckpts.push_back(ckpt);
+        self.ring_ckpts.push_back(Arc::new(ckpt));
     }
 
-    fn push_kv_ring_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
-        self.radix.insert(ckpt.clone(), false);
-        push_kv_ring_bounded(
-            &mut self.kv_ring_ckpts,
-            ckpt,
-            MAX_KV_RING_CHECKPOINTS,
-            MAX_KV_RING_BYTES,
+    pub fn park_live(&mut self) -> Option<Session> {
+        let tokens = self.model.fed_tokens(&self.state);
+        if tokens.len() < MIN_PARKED_TOKENS {
+            return None;
+        }
+        if let Some(session) = self.sessions.covering(tokens) {
+            return Some(session.clone());
+        }
+        let started = Instant::now();
+        let known = self.sessions.closest(tokens).map(Arc::as_ref);
+        let live = self.model.parked_checkpoint(&self.state, known);
+        eprintln!(
+            "parked a conversation of {} tokens in RAM in {} ms",
+            tokens.len(),
+            started.elapsed().as_millis()
         );
+        let session = Session::new(live, self.ring_ckpts.iter());
+        self.sessions.park(session.clone());
+        Some(session)
     }
 
-    pub fn latest_session_checkpoint(&self) -> Option<&PrefixCheckpoint> {
-        self.session_kv_ckpts.back()
+    pub fn add_session(&mut self, session: Session) {
+        self.sessions.park(session);
     }
 
-    pub fn add_session_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
-        self.radix.insert(ckpt.clone(), false);
-        push_session_lru(
-            &mut self.session_kv_ckpts,
-            ckpt,
-            MAX_SESSION_CHECKPOINTS,
-            MAX_SESSION_KV_BYTES,
-        );
+    fn start_from_best(&mut self, ids: &[u32], live_common: usize) -> usize {
+        let live_length = self.model.fed_tokens(&self.state).len();
+        let live_start = if live_common == live_length {
+            live_length
+        } else {
+            0
+        };
+        let others = self.static_ckpt.iter().chain(&self.ring_ckpts);
+        match self.sessions.best_start(others, ids, live_common) {
+            Some(start) if start.state.tokens.len() > live_start => {
+                let started = Instant::now();
+                self.model
+                    .restore_checkpoint(&mut self.state, &start.state, start.kv.as_deref());
+                if start.kv.is_some() {
+                    eprintln!(
+                        "restored a conversation of {} tokens in {} ms",
+                        start.state.tokens.len(),
+                        started.elapsed().as_millis()
+                    );
+                }
+                start.state.tokens.len()
+            }
+            _ if live_start > 0 => live_start,
+            _ => {
+                self.model.reset_state(&mut self.state);
+                0
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -214,7 +234,6 @@ impl<'a> GpuEngine<'a> {
             None
         };
         let mut last_ckpt = start;
-        let mut last_kv_ckpt = start;
         let mut cursor = start;
         while cursor < end {
             let mut chunk_end = (cursor + PREFILL_CHUNK).min(end);
@@ -246,10 +265,6 @@ impl<'a> GpuEngine<'a> {
                     self.push_ring_checkpoint(self.model.checkpoint(&self.state, false));
                     last_ckpt = cursor;
                 }
-                if cursor >= last_kv_ckpt + KV_CHECKPOINT_STRIDE {
-                    self.push_kv_ring_checkpoint(self.model.checkpoint(&self.state, true));
-                    last_kv_ckpt = cursor;
-                }
             }
         }
         true
@@ -259,28 +274,12 @@ impl<'a> GpuEngine<'a> {
         self.model.checkpoint_stream()
     }
 
-    /// Save the live state after a prefill was paused so a later resume can restore it.
-    pub fn save_live_checkpoint(&mut self) {
-        let ckpt = self.model.checkpoint(&self.state, true);
-        if !ckpt.tokens.is_empty() {
-            if !self.paused_kv_tokens.contains(&ckpt.tokens) {
-                self.paused_kv_tokens.push(ckpt.tokens.clone());
-            }
-            self.push_kv_ring_checkpoint(ckpt);
-        }
-    }
-
-    pub fn unprotect_kv_checkpoints(&mut self) {
-        self.paused_kv_tokens.clear();
-    }
-
-    pub fn static_checkpoint(&self) -> Option<&PrefixCheckpoint> {
+    pub fn static_checkpoint(&self) -> Option<&Arc<PrefixCheckpoint>> {
         self.static_ckpt.as_ref()
     }
 
     pub fn set_static_checkpoint(&mut self, ckpt: PrefixCheckpoint) {
-        self.radix.insert(ckpt.clone(), true);
-        self.static_ckpt = Some(ckpt);
+        self.static_ckpt = Some(Arc::new(ckpt));
     }
 }
 
@@ -314,8 +313,8 @@ impl Engine for GpuEngine<'_> {
         guesses
     }
 
-    fn check(&mut self, ids: &[u32]) -> Vec<Vec<f32>> {
-        self.model.check(&mut self.state, ids)
+    fn check(&mut self, ids: &[u32]) -> &mut [f32] {
+        self.model.check_scores(&mut self.state, ids)
     }
 
     fn keep(&mut self, count: usize) {
@@ -331,63 +330,12 @@ impl Engine for GpuEngine<'_> {
         if ids.is_empty() {
             return Some(0);
         }
-        let free = crate::gpu::kv::free_vram_bytes().unwrap_or(usize::MAX);
-        let needed = self
-            .model
-            .kv_bytes_for_tokens(ids.len())
-            .saturating_add(CHUNK_SCRATCH_RESERVE_BYTES);
-        let keep_unmatched = free >= needed;
-        let protected = self.paused_kv_tokens.clone();
-        self.kv_ring_ckpts.retain(|c| {
-            ids.starts_with(&c.tokens) || protected.contains(&c.tokens) || keep_unmatched
-        });
         let live = self.model.fed_tokens(&self.state);
-        let live_lcp = common_prefix_len(live, ids).min(ids.len() - 1);
-        let cached = if live_lcp == live.len() && live_lcp > 0 {
-            live_lcp
-        } else {
-            let radix_hit = self
-                .radix
-                .longest_match(ids, live_lcp)
-                .map(|(ckpt, need_kv)| (ckpt.clone(), need_kv));
-            let ring_hit = {
-                let candidates = [self.static_ckpt.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .chain(self.session_kv_ckpts.iter())
-                    .chain(self.ring_ckpts.iter())
-                    .chain(self.kv_ring_ckpts.iter());
-                pick_best_checkpoint(candidates, ids, live_lcp)
-                    .map(|(ckpt, need_kv)| (ckpt.clone(), need_kv))
-            };
-            let best_hit = match (radix_hit, ring_hit) {
-                (Some((rc, r_kv)), Some((bc, b_kv))) => {
-                    if rc.tokens.len() > bc.tokens.len()
-                        || (rc.tokens.len() == bc.tokens.len() && !r_kv && b_kv)
-                    {
-                        Some((rc, r_kv))
-                    } else {
-                        Some((bc, b_kv))
-                    }
-                }
-                (Some(r), None) => Some(r),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            match best_hit {
-                Some((ckpt, need_kv)) => {
-                    let tokens_len = ckpt.tokens.len();
-                    self.model
-                        .restore_checkpoint(&mut self.state, &ckpt, need_kv);
-                    tokens_len
-                }
-                None => {
-                    self.model.reset_state(&mut self.state);
-                    0
-                }
-            }
-        };
-        self.radix.evict_for_vram(RADIX_MIN_FREE_VRAM_BYTES);
+        let live_common = common_prefix_len(live, ids).min(ids.len() - 1);
+        if live.len() >= live_common + MIN_PARKED_TOKENS {
+            self.park_live();
+        }
+        let cached = self.start_from_best(ids, live_common);
         if !on(Progress::Read {
             done: cached,
             total: ids.len(),
@@ -396,14 +344,12 @@ impl Engine for GpuEngine<'_> {
         }
         let total = ids.len();
         match static_prefix_len {
-            Some(sp) if sp > cached && sp < total && sp <= MAX_KV_CHECKPOINT_TOKENS => {
+            Some(sp) if sp > cached && sp < total && sp <= MAX_STATIC_PREFIX_TOKENS => {
                 if !self.feed_range_chunked(ids, cached, sp, total, false, false, on) {
                     return None;
                 }
-                if should_save_static(self.static_ckpt.as_ref(), &ids[..sp]) {
-                    let ckpt = self.model.checkpoint(&self.state, true);
-                    self.radix.insert(ckpt.clone(), true);
-                    self.static_ckpt = Some(ckpt);
+                if should_save_static(self.static_ckpt.as_deref(), &ids[..sp]) {
+                    self.set_static_checkpoint(self.model.checkpoint(&self.state, true));
                 }
                 if !self.feed_range_chunked(ids, sp, total, total, true, true, on) {
                     return None;
@@ -418,12 +364,6 @@ impl Engine for GpuEngine<'_> {
         self.model.release_chunk_and_promote(&mut self.state);
         if total > 64 {
             self.push_ring_checkpoint(self.model.checkpoint(&self.state, false));
-        }
-        if (MIN_STATIC_PREFIX_TOKENS..=MAX_KV_CHECKPOINT_TOKENS).contains(&total) {
-            let matches_static = self.static_ckpt.as_ref().is_some_and(|s| s.tokens == ids);
-            if !matches_static && should_record_session(&self.session_kv_ckpts, ids) {
-                self.add_session_checkpoint(self.model.checkpoint(&self.state, true));
-            }
         }
         Some(cached)
     }
@@ -441,341 +381,6 @@ fn should_save_static(existing: Option<&PrefixCheckpoint>, candidate: &[u32]) ->
                     || common_prefix_len(&prev.tokens, candidate) * 2 >= prev.tokens.len())
         }
     }
-}
-
-fn should_record_session(sessions: &VecDeque<PrefixCheckpoint>, ids: &[u32]) -> bool {
-    let mut best_match: Option<&PrefixCheckpoint> = None;
-    for prev in sessions {
-        let lcp = common_prefix_len(&prev.tokens, ids);
-        if lcp * 4 >= prev.tokens.len() * 3 {
-            best_match = Some(prev);
-        }
-    }
-    match best_match {
-        None => true,
-        Some(prev) => {
-            ids.len() >= prev.tokens.len()
-                || common_prefix_len(&prev.tokens, ids) * 4 >= prev.tokens.len() * 3
-        }
-    }
-}
-
-fn push_kv_ring_bounded(
-    ring: &mut VecDeque<PrefixCheckpoint>,
-    ckpt: PrefixCheckpoint,
-    max_entries: usize,
-    max_bytes: usize,
-) {
-    if let Some(pos) = ring.iter().position(|c| c.tokens == ckpt.tokens) {
-        ring.remove(pos);
-    }
-    let new_bytes = ckpt.kv_bytes();
-    while !ring.is_empty()
-        && (ring.len() >= max_entries
-            || ring.iter().map(PrefixCheckpoint::kv_bytes).sum::<usize>() + new_bytes > max_bytes)
-    {
-        ring.pop_front();
-    }
-    ring.push_back(ckpt);
-}
-
-fn push_session_lru(
-    sessions: &mut VecDeque<PrefixCheckpoint>,
-    ckpt: PrefixCheckpoint,
-    max_entries: usize,
-    max_bytes: usize,
-) {
-    if !ckpt.has_kv() {
-        return;
-    }
-    let match_idx = sessions.iter().rposition(|prev| {
-        prev.tokens == ckpt.tokens
-            || common_prefix_len(&prev.tokens, &ckpt.tokens) * 4 >= prev.tokens.len() * 3
-            || ckpt.tokens.starts_with(&prev.tokens)
-    });
-    if let Some(idx) = match_idx {
-        let prev_len = sessions[idx].tokens.len();
-        if ckpt.tokens.len() < prev_len
-            && common_prefix_len(&sessions[idx].tokens, &ckpt.tokens) * 4 < prev_len * 3
-        {
-            return;
-        }
-        sessions.remove(idx);
-    }
-    let new_bytes = ckpt.kv_bytes();
-    while !sessions.is_empty()
-        && (sessions.len() >= max_entries
-            || sessions
-                .iter()
-                .map(PrefixCheckpoint::kv_bytes)
-                .sum::<usize>()
-                + new_bytes
-                > max_bytes)
-    {
-        sessions.pop_front();
-    }
-    sessions.push_back(ckpt);
-}
-
-struct RadixNode {
-    edge: Vec<u32>,
-    ckpt: Option<PrefixCheckpoint>,
-    last_used: u64,
-    pinned: bool,
-    children: Vec<RadixNode>,
-}
-
-pub struct RadixCache {
-    root: RadixNode,
-    tick: u64,
-}
-
-impl RadixCache {
-    pub fn new() -> Self {
-        Self {
-            root: RadixNode {
-                edge: Vec::new(),
-                ckpt: None,
-                last_used: 0,
-                pinned: true,
-                children: Vec::new(),
-            },
-            tick: 0,
-        }
-    }
-
-    pub fn leaf_count(&self) -> usize {
-        fn count(node: &RadixNode) -> usize {
-            if node.children.is_empty() {
-                usize::from(node.ckpt.is_some())
-            } else {
-                node.children.iter().map(count).sum()
-            }
-        }
-        count(&self.root)
-    }
-
-    pub fn insert(&mut self, ckpt: PrefixCheckpoint, pinned: bool) {
-        if ckpt.tokens.is_empty() {
-            return;
-        }
-        self.tick += 1;
-        let tick = self.tick;
-        let tokens = ckpt.tokens.clone();
-        insert_into_node(&mut self.root, &tokens, ckpt, pinned, tick);
-        while self.leaf_count() > MAX_RADIX_LEAVES {
-            if !evict_lru_leaf(&mut self.root) {
-                break;
-            }
-        }
-    }
-
-    pub fn longest_match(
-        &mut self,
-        ids: &[u32],
-        live_lcp: usize,
-    ) -> Option<(&PrefixCheckpoint, bool)> {
-        if ids.is_empty() {
-            return None;
-        }
-        self.tick += 1;
-        let tick = self.tick;
-        let mut path = Vec::new();
-        let mut cursor = 0usize;
-        let mut best_depth: Option<(usize, bool)> = None;
-        let mut node = &mut self.root;
-        while cursor < ids.len() {
-            let next_tok = ids[cursor];
-            let Some(child_idx) = node
-                .children
-                .iter()
-                .position(|c| c.edge.first() == Some(&next_tok))
-            else {
-                break;
-            };
-            let child = &mut node.children[child_idx];
-            if !ids[cursor..].starts_with(&child.edge) {
-                break;
-            }
-            cursor += child.edge.len();
-            child.last_used = tick;
-            path.push(child_idx);
-            if let Some(ckpt) = &child.ckpt {
-                let len = ckpt.tokens.len();
-                let need_kv = live_lcp < len;
-                if len > 0 && len < ids.len() && (!need_kv || ckpt.has_kv()) {
-                    best_depth = Some((path.len(), need_kv));
-                }
-            }
-            node = child;
-        }
-        let (depth, need_kv) = best_depth?;
-        let mut cur = &self.root;
-        for &idx in &path[..depth] {
-            cur = &cur.children[idx];
-        }
-        cur.ckpt.as_ref().map(|c| (c, need_kv))
-    }
-
-    pub fn evict_for_vram(&mut self, min_free_vram_bytes: usize) {
-        while crate::gpu::kv::free_vram_bytes().is_some_and(|free| free < min_free_vram_bytes) {
-            if !evict_lru_leaf(&mut self.root) {
-                break;
-            }
-        }
-    }
-}
-
-impl Default for RadixCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn insert_into_node(
-    node: &mut RadixNode,
-    rem: &[u32],
-    ckpt: PrefixCheckpoint,
-    pinned: bool,
-    tick: u64,
-) {
-    if rem.is_empty() {
-        node.ckpt = Some(ckpt);
-        node.pinned |= pinned;
-        node.last_used = tick;
-        return;
-    }
-    let first = rem[0];
-    if let Some(pos) = node
-        .children
-        .iter()
-        .position(|c| c.edge.first() == Some(&first))
-    {
-        let child = &mut node.children[pos];
-        let lcp = common_prefix_len(&child.edge, rem);
-        if lcp == child.edge.len() {
-            child.last_used = tick;
-            insert_into_node(child, &rem[lcp..], ckpt, pinned, tick);
-            return;
-        }
-        let old_child = node.children.remove(pos);
-        let shared_edge = old_child.edge[..lcp].to_vec();
-        let mut moved_old = old_child;
-        moved_old.edge = moved_old.edge[lcp..].to_vec();
-        let mut split = RadixNode {
-            edge: shared_edge,
-            ckpt: None,
-            last_used: tick,
-            pinned: false,
-            children: vec![moved_old],
-        };
-        if rem.len() == lcp {
-            split.ckpt = Some(ckpt);
-            split.pinned = pinned;
-        } else {
-            split.children.push(RadixNode {
-                edge: rem[lcp..].to_vec(),
-                ckpt: Some(ckpt),
-                last_used: tick,
-                pinned,
-                children: Vec::new(),
-            });
-        }
-        node.children.push(split);
-        return;
-    }
-    node.children.push(RadixNode {
-        edge: rem.to_vec(),
-        ckpt: Some(ckpt),
-        last_used: tick,
-        pinned,
-        children: Vec::new(),
-    });
-}
-
-fn evict_lru_leaf(root: &mut RadixNode) -> bool {
-    fn find_oldest(
-        node: &RadixNode,
-        depth: usize,
-        best: &mut Option<(u64, Vec<usize>)>,
-        path: &mut Vec<usize>,
-    ) {
-        if depth > 0 && node.children.is_empty() && !node.pinned {
-            if best.as_ref().is_none_or(|(t, _)| node.last_used < *t) {
-                *best = Some((node.last_used, path.clone()));
-            }
-            return;
-        }
-        for (idx, child) in node.children.iter().enumerate() {
-            path.push(idx);
-            find_oldest(child, depth + 1, best, path);
-            path.pop();
-        }
-    }
-    let mut best = None;
-    let mut path = Vec::new();
-    find_oldest(root, 0, &mut best, &mut path);
-    let Some((_, victim)) = best else {
-        return false;
-    };
-    fn remove_at(node: &mut RadixNode, path: &[usize]) {
-        if path.len() == 1 {
-            node.children.remove(path[0]);
-            return;
-        }
-        let idx = path[0];
-        remove_at(&mut node.children[idx], &path[1..]);
-        if node.children[idx].children.is_empty()
-            && node.children[idx].ckpt.is_none()
-            && !node.children[idx].pinned
-        {
-            node.children.remove(idx);
-        } else if node.children[idx].children.len() == 1
-            && node.children[idx].ckpt.is_none()
-            && !node.children[idx].pinned
-        {
-            let mut mid = node.children.remove(idx);
-            let mut only = mid.children.remove(0);
-            let mut merged = mid.edge;
-            merged.extend_from_slice(&only.edge);
-            only.edge = merged;
-            node.children.push(only);
-        }
-    }
-    remove_at(root, &victim);
-    true
-}
-
-fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
-}
-
-fn pick_best_checkpoint<'a>(
-    candidates: impl IntoIterator<Item = &'a PrefixCheckpoint>,
-    ids: &[u32],
-    live_lcp: usize,
-) -> Option<(&'a PrefixCheckpoint, bool)> {
-    let mut best: Option<(&'a PrefixCheckpoint, bool)> = None;
-    for candidate in candidates {
-        let len = candidate.tokens.len();
-        if len == 0 || len >= ids.len() || !ids.starts_with(&candidate.tokens) {
-            continue;
-        }
-        let need_kv = live_lcp < len;
-        if need_kv && !candidate.has_kv() {
-            continue;
-        }
-        let better = match best {
-            Some((prev, prev_need_kv)) => {
-                len > prev.tokens.len() || (len == prev.tokens.len() && !need_kv && prev_need_kv)
-            }
-            None => true,
-        };
-        if better {
-            best = Some((candidate, need_kv));
-        }
-    }
-    best
 }
 
 #[derive(Clone, Debug)]
@@ -1071,19 +676,26 @@ pub fn answer_with(
             let drafts = engine.draft(token);
             let mut checked = vec![token];
             checked.extend_from_slice(&drafts);
-            let mut rows = engine.check(&checked);
+            let rows = engine.check(&checked);
+            let vocab = rows.len() / checked.len();
             drafted += drafts.len();
             let kept = if options.temperature > 0.0 {
                 accept_stochastic_drafts(
                     &drafts,
-                    &mut rows,
+                    rows.chunks_mut(vocab),
                     options,
                     &mut rng_state,
                     &mut generated,
                 )
             } else {
-                leading_matches(&drafts, &mut rows, options, &mut generated)
+                leading_matches(&drafts, rows.chunks_mut(vocab), options, &mut generated)
             };
+            let next = &mut rows[kept * vocab..(kept + 1) * vocab];
+            if kept == drafts.len() {
+                generated.apply(next, options);
+            }
+            scores.clear();
+            scores.extend_from_slice(next);
             engine.keep(kept + 1);
             accepted += kept;
             if drafts[..kept].contains(&THINK_CLOSE_ID) {
@@ -1100,10 +712,6 @@ pub fn answer_with(
                 }
             }
             fed += kept + 1;
-            if kept == drafts.len() {
-                generated.apply(&mut rows[kept], options);
-            }
-            scores = rows.remove(kept);
         }
     };
     if aborted {
@@ -1161,20 +769,22 @@ fn next_u01(rng_state: &mut u64) -> f32 {
 
 fn candidate_probs(scores: &[f32], options: &SampleOptions) -> Vec<(usize, f32)> {
     let inv_t = 1.0 / options.temperature;
-    let mut max_s = f32::NEG_INFINITY;
-    for &s in scores {
-        max_s = max_s.max(s);
-    }
+    let max_s = largest(scores);
     if !max_s.is_finite() {
         return vec![(argmax(scores) as usize, 1.0)];
     }
     let cutoff = max_s - 20.0 * options.temperature;
-    let mut probs: Vec<(usize, f32)> = scores
-        .iter()
-        .enumerate()
-        .filter(|&(_, &s)| s >= cutoff)
-        .map(|(i, &s)| (i, ((s - max_s) * inv_t).exp()))
-        .collect();
+    let mut probs: Vec<(usize, f32)> = Vec::new();
+    for (number, block) in scores.chunks(SCORE_BLOCK).enumerate() {
+        if largest(block) < cutoff {
+            continue;
+        }
+        for (offset, &s) in block.iter().enumerate() {
+            if s >= cutoff {
+                probs.push((number * SCORE_BLOCK + offset, ((s - max_s) * inv_t).exp()));
+            }
+        }
+    }
     let total: f32 = probs.iter().map(|(_, p)| *p).sum();
     if total <= 0.0 || !total.is_finite() {
         return vec![(argmax(scores) as usize, 1.0)];
@@ -1204,15 +814,15 @@ fn candidate_probs(scores: &[f32], options: &SampleOptions) -> Vec<(usize, f32)>
 
 /// Verifies deterministic speculative drafts losslessly against target `(temperature, top_p)`
 /// probabilities and excludes any rejected draft logit so the caller samples `p(x)/(1-p(draft))`.
-fn accept_stochastic_drafts(
+fn accept_stochastic_drafts<'a>(
     drafts: &[u32],
-    rows: &mut [Vec<f32>],
+    rows: impl Iterator<Item = &'a mut [f32]>,
     options: &SampleOptions,
     rng_state: &mut u64,
     generated: &mut GeneratedCounts,
 ) -> usize {
     let mut kept = 0usize;
-    for (&draft, row) in drafts.iter().zip(rows.iter_mut()) {
+    for (&draft, row) in drafts.iter().zip(rows) {
         generated.apply(row, options);
         let probs = candidate_probs(row, options);
         let p = probs
@@ -1252,14 +862,14 @@ fn send_piece(on: &mut dyn FnMut(Progress) -> bool, piece: &str) -> bool {
     piece.is_empty() || on(Progress::Piece(piece))
 }
 
-fn leading_matches(
+fn leading_matches<'a>(
     drafts: &[u32],
-    rows: &mut [Vec<f32>],
+    rows: impl Iterator<Item = &'a mut [f32]>,
     options: &SampleOptions,
     generated: &mut GeneratedCounts,
 ) -> usize {
     let mut matches = 0;
-    for (draft, row) in drafts.iter().zip(rows.iter_mut()) {
+    for (draft, row) in drafts.iter().zip(rows) {
         generated.apply(row, options);
         if argmax(row) != *draft {
             break;
@@ -1301,6 +911,7 @@ mod tests {
         replies: Vec<u32>,
         guesses: Vec<Vec<u32>>,
         rows: Vec<Vec<u32>>,
+        checked: Vec<f32>,
         rounds: Vec<Vec<u32>>,
         fed: Vec<u32>,
         calls: Vec<String>,
@@ -1329,9 +940,19 @@ mod tests {
             self.guesses.remove(0)
         }
 
-        fn check(&mut self, ids: &[u32]) -> Vec<Vec<f32>> {
+        fn check(&mut self, ids: &[u32]) -> &mut [f32] {
             self.calls.push(format!("check {ids:?}"));
-            self.rows.remove(0).into_iter().map(one_hot).collect()
+            let replies = self.rows.remove(0);
+            let vocab = replies.iter().max().map_or(0, |most| *most as usize + 1);
+            self.checked = replies
+                .iter()
+                .flat_map(|reply| {
+                    let mut scores = one_hot(*reply);
+                    scores.resize(vocab, 0.0);
+                    scores
+                })
+                .collect();
+            &mut self.checked
         }
 
         fn keep(&mut self, count: usize) {
@@ -2464,12 +2085,17 @@ mod tests {
             stop: Vec::new(),
             thinking: None,
         };
-        let drafts = vec![2u32, 1u32];
-        let mut rows = vec![vec![-30.0, -30.0, 20.0], vec![20.0, -30.0, -30.0]];
+        let drafts = [2u32, 1u32];
+        let mut rows = [vec![-30.0, -30.0, 20.0], vec![20.0, -30.0, -30.0]];
         let mut rng = 42u64;
         let mut generated = super::GeneratedCounts::default();
-        let kept =
-            super::accept_stochastic_drafts(&drafts, &mut rows, &options, &mut rng, &mut generated);
+        let kept = super::accept_stochastic_drafts(
+            &drafts,
+            rows.iter_mut().map(Vec::as_mut_slice),
+            &options,
+            &mut rng,
+            &mut generated,
+        );
         assert_eq!(
             kept, 1,
             "token 2 has p=1 so accepted; token 1 has p=0 so rejected"
@@ -2511,89 +2137,9 @@ mod tests {
     }
 
     #[test]
-    fn pick_best_checkpoint_handles_mid_session_rewrite_and_side_requests() {
-        let base: Vec<u32> = (1..=40).collect();
-        let static_ckpt = super::PrefixCheckpoint::dummy_for_test(base[..10].to_vec(), true);
-        let ring_20 = super::PrefixCheckpoint::dummy_for_test(base[..20].to_vec(), false);
-        let ring_30 = super::PrefixCheckpoint::dummy_for_test(base[..30].to_vec(), false);
-        let session_36 = super::PrefixCheckpoint::dummy_for_test(base[..36].to_vec(), true);
-
-        // Simulate SoL-Pi packing token 34..36 while live KV still matches 0..33.
-        let mut rewritten = base[..38].to_vec();
-        rewritten[33] = 999;
-        let candidates = [&static_ckpt, &session_36, &ring_20, &ring_30];
-        let (picked, need_kv) = super::pick_best_checkpoint(candidates, &rewritten, 33)
-            .expect("must pick ring_30 instead of dropping to static_10");
-        assert_eq!(picked.tokens.len(), 30);
-        assert!(!need_kv);
-
-        // Simulate another request wiping live state (live_lcp = 0) before returning to session.
-        let (picked_full, need_kv_full) =
-            super::pick_best_checkpoint(candidates, &base, 0).expect("must restore session KV");
-        assert_eq!(picked_full.tokens.len(), 36);
-        assert!(need_kv_full);
-    }
-
-    #[test]
-    fn kv_ring_evicts_oldest_when_memory_cap_is_exceeded() {
-        let mut ring = std::collections::VecDeque::new();
-        for i in 0..4u32 {
-            let tokens: Vec<u32> = (0..(i + 1) * 10).collect();
-            let ckpt = super::PrefixCheckpoint::dummy_with_kv_bytes_for_test(tokens, 400);
-            super::push_kv_ring_bounded(&mut ring, ckpt, 8, 1000);
-        }
-        assert_eq!(ring.len(), 2);
-        assert_eq!(ring[0].tokens.len(), 30);
-        assert_eq!(ring[1].tokens.len(), 40);
-    }
-
-    #[test]
-    fn session_lru_retains_multiple_distinct_sessions_and_updates_matching() {
-        let mut sessions = std::collections::VecDeque::new();
-        let s1: Vec<u32> = (1..=300).collect();
-        let s2: Vec<u32> = (1000..=1300).collect();
-        let s3: Vec<u32> = (2000..=2300).collect();
-        super::push_session_lru(
-            &mut sessions,
-            super::PrefixCheckpoint::dummy_with_kv_bytes_for_test(s1.clone(), 100),
-            2,
-            1024,
-        );
-        super::push_session_lru(
-            &mut sessions,
-            super::PrefixCheckpoint::dummy_with_kv_bytes_for_test(s2.clone(), 100),
-            2,
-            1024,
-        );
-        assert_eq!(sessions.len(), 2);
-
-        let mut s1_ext = s1.clone();
-        s1_ext.extend(301..=350);
-        super::push_session_lru(
-            &mut sessions,
-            super::PrefixCheckpoint::dummy_with_kv_bytes_for_test(s1_ext.clone(), 100),
-            2,
-            1024,
-        );
-        assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[0].tokens, s2);
-        assert_eq!(sessions[1].tokens, s1_ext);
-
-        super::push_session_lru(
-            &mut sessions,
-            super::PrefixCheckpoint::dummy_with_kv_bytes_for_test(s3.clone(), 100),
-            2,
-            1024,
-        );
-        assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[0].tokens, s1_ext);
-        assert_eq!(sessions[1].tokens, s3);
-    }
-
-    #[test]
     fn static_prefix_protection_rejects_unrelated_shorter_overwrite() {
         let existing_tokens: Vec<u32> = (1..=1000).collect();
-        let existing = super::PrefixCheckpoint::dummy_for_test(existing_tokens.clone(), true);
+        let existing = super::PrefixCheckpoint::dummy_for_test(existing_tokens.clone(), 0);
         let unrelated_short: Vec<u32> = (5000..=5400).collect();
         assert!(!super::should_save_static(
             Some(&existing),
@@ -2604,54 +2150,5 @@ mod tests {
         assert!(super::should_save_static(Some(&existing), &updated_same));
         let longer: Vec<u32> = (5000..=6200).collect();
         assert!(super::should_save_static(Some(&existing), &longer));
-    }
-
-    #[test]
-    fn radix_cache_splits_branches_matches_longest_and_evicts_lru_unpinned() {
-        let mut radix = super::RadixCache::new();
-        let sys: Vec<u32> = (1..=10).collect();
-        let mut branch_a = sys.clone();
-        branch_a.extend(11..=20);
-        let mut branch_b = sys.clone();
-        branch_b.extend(11..=15);
-        branch_b.extend(100..=105);
-
-        radix.insert(
-            super::PrefixCheckpoint::dummy_for_test(sys.clone(), true),
-            true,
-        );
-        radix.insert(
-            super::PrefixCheckpoint::dummy_for_test(branch_a.clone(), true),
-            false,
-        );
-        radix.insert(
-            super::PrefixCheckpoint::dummy_for_test(branch_b.clone(), true),
-            false,
-        );
-
-        let mut query_a = branch_a.clone();
-        query_a.push(999);
-        let (hit_a, need_kv_a) = radix
-            .longest_match(&query_a, 0)
-            .expect("branch_a prefix must hit");
-        assert_eq!(hit_a.tokens, branch_a);
-        assert!(need_kv_a);
-
-        let mut query_b = branch_b.clone();
-        query_b.push(888);
-        let (hit_b, _) = radix
-            .longest_match(&query_b, 0)
-            .expect("branch_b split prefix must hit");
-        assert_eq!(hit_b.tokens, branch_b);
-
-        assert!(super::evict_lru_leaf(&mut radix.root));
-        assert_eq!(radix.longest_match(&query_a, 0).unwrap().0.tokens.len(), 10);
-        assert_eq!(
-            radix.longest_match(&query_b, 0).unwrap().0.tokens.len(),
-            branch_b.len()
-        );
-
-        assert!(super::evict_lru_leaf(&mut radix.root));
-        assert!(!super::evict_lru_leaf(&mut radix.root));
     }
 }

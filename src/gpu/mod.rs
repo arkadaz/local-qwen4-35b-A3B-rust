@@ -17,6 +17,7 @@ use crate::formats::{
     to_f16,
 };
 use crate::weights::{Dtype, Tensor, WeightSet};
+use cuda_core::completion::retain_until_complete;
 use cuda_core::memory::{memcpy_dtod_async, memcpy_htod_async};
 use cuda_core::{
     CudaContext, DeviceBuffer, IntoResult, LaunchConfig, PinnedHostBuffer, RawDeviceBuffer, Stream,
@@ -34,7 +35,7 @@ use rayon::prelude::*;
 use stage::ExpertStage;
 use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 use timer::{Part, Timer, Timings};
 
@@ -66,6 +67,7 @@ const DFLASH_RESERVE_BYTES: usize = 256 * MIB;
 const SPARE_SLOTS_PER_LAYER: usize = 10;
 const KV_ROOM_MARGIN: usize = 64 << 20;
 const KV_ROOM_STEP: usize = 256 << 20;
+const FREE_QUEUE_PASSES: usize = 2;
 const IDLE_VRAM_BYTES: usize = 768 << 20;
 const LEAST_RESTORE_BYTES: usize = 256 << 20;
 const INJECT_MAX: f32 = 2.0;
@@ -75,6 +77,10 @@ const LOAD_VALUES: usize = 8;
 const BLOCK_THREADS: usize = 256;
 const WARPS_PER_BLOCK: usize = BLOCK_THREADS / WARP_SIZE;
 const EXPERT_BLOCKS: usize = 560;
+const DOWN_BLOCKS: usize = 2240;
+const DOWN_BLOCK_THREADS: usize = 64;
+const TILE_PARTS: usize = 4;
+const TILE_BLOCK_THREADS: usize = TILE_PARTS * WARP_SIZE;
 const WIDE_MIN_COLS: usize = 256;
 const BLOCK_ROW_LIMIT: usize = 512;
 const INT8_WIDE_ROWS: usize = 2;
@@ -87,12 +93,15 @@ const PREFILL_Q_ROWS: usize = PREFILL_Q_COLS * MAX_GQA_GROUP;
 pub const PREFILL8_Q_COLS: usize = 8;
 pub const PREFILL8_ATTN_THREADS: usize = 256;
 const PREFILL8_Q_ROWS: usize = PREFILL8_Q_COLS * MAX_GQA_GROUP;
+const VALUE_GAIN: f32 = 1024.0;
 const KV8_SH_STRIDE: usize = MAX_HEAD_DIM / 4 + 4;
 pub const PREFILL_ATTN_MIN_COLS: usize = 16;
 const MAX_HEAD_DIM: usize = 256;
 const SCORE_TILE: usize = 2048;
-pub const RING_THREADS: usize = 1024;
-pub const MOST_ATTN_SPLITS: usize = 32;
+pub const RING_HEAD_DIM: usize = 128;
+pub const RING_SPLITS: usize = 32;
+pub const RING_SPLIT_STRIDE: usize = RING_HEAD_DIM + 2;
+pub const MOST_ATTN_SPLITS: usize = 64;
 const LEAST_ATTN_SPLITS: usize = 8;
 const ATTN_TILES: usize = 256;
 pub const MAX_GQA_GROUP: usize = 8;
@@ -124,7 +133,18 @@ const PLAN_COUNT: usize = 0;
 const PLAN_COLUMNS: usize = 1;
 const PLAN_HOMES: usize = 2;
 const PLAN_RANKS: usize = PLAN_HOMES + MOST_DISTINCT;
-const PLAN_LEN: usize = PLAN_RANKS + MOST_DISTINCT * ROUND_WIDTH;
+const PLAN_STAGED: usize = PLAN_RANKS + MOST_DISTINCT * ROUND_WIDTH;
+const PLAN_FETCH_COUNT: usize = PLAN_STAGED + MOST_DISTINCT;
+const PLAN_FETCH: usize = PLAN_FETCH_COUNT + 1;
+const PLAN_LEN: usize = PLAN_FETCH + FETCH_WORDS * FETCH_SLOTS;
+const FETCH_WORDS: usize = 2;
+const FETCH_SLOTS: usize = 24;
+const FETCH_BLOCKS: usize = 140;
+const LIVE_SLOTS: usize = 64;
+const LIVE_WORDS: usize = 3;
+const COUNT_TABLES: usize = 4;
+const PICK_THREADS: usize = 4 * BLOCK_THREADS;
+const PINNED_FLAG: u32 = 1 << 16;
 const BOX_SEQUENCE: usize = 0;
 const BOX_DONE: usize = 1;
 const BOX_ERROR: usize = 2;
@@ -600,6 +620,24 @@ pub mod kernels {
     }
 
     #[device]
+    fn put_quantized(
+        q: &mut DisjointSlice<u32>,
+        words: usize,
+        word: usize,
+        quad: [f32; FLOATS_PER_QUAD],
+        scale: f32,
+    ) {
+        put_word(q, word, pack_word(quad, scale));
+        if word.is_multiple_of(QUANT_BLOCK / FLOATS_PER_QUAD) {
+            put_word(
+                q,
+                words + word / (QUANT_BLOCK / FLOATS_PER_QUAD),
+                scale.to_bits(),
+            );
+        }
+    }
+
+    #[device]
     fn code_byte(value: f32, scale: f32) -> u32 {
         let level = if scale == 0.0 {
             0.0
@@ -1039,6 +1077,66 @@ pub mod kernels {
                 write_dense_totals(totals, columns, row, rows, row_scales[row], &mut y_b);
             } else {
                 write_dense_totals(totals, columns, row, rows, row_scales[row], &mut y_a);
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn dense_matmul_pair_by_column(
+        w_a: &[u32],
+        scales_a: &[f32],
+        w_b: &[u32],
+        scales_b: &[f32],
+        q: &[u32],
+        mut y_a: DisjointSlice<f32>,
+        mut y_b: DisjointSlice<f32>,
+    ) {
+        let rows_a = scales_a.len();
+        let columns = y_a.len() / rows_a;
+        let warp_index = thread::index_1d().get() / WARP_SIZE;
+        let column = warp_index % columns;
+        let pair_row = warp_index / columns;
+        let on_b = pair_row >= rows_a;
+        let row = if on_b { pair_row - rows_a } else { pair_row };
+        let (w, row_scales) = if on_b {
+            (w_b, scales_b)
+        } else {
+            (w_a, scales_a)
+        };
+        if row >= row_scales.len() {
+            return;
+        }
+        let weights = match as_vectors::<U32x4>(w) {
+            Some(weights) => weights,
+            None => return,
+        };
+        let codes = match as_vectors::<U32x4>(q) {
+            Some(codes) => codes,
+            None => return,
+        };
+        let cols = WORD_BYTES * w_a.len() / rows_a;
+        let groups = cols / VECTOR_BYTES;
+        let lanes = DENSE_CHUNK / VECTOR_BYTES;
+        let lane = warp::lane_id() as usize;
+        let scales = &q[columns * cols / WORD_BYTES..];
+        let mut sum = 0.0f32;
+        for chunk in 0..cols / DENSE_CHUNK {
+            let at = chunk * lanes + lane;
+            let lane_dot = dense_dot(weights[row * groups + at].0, codes[column * groups + at].0);
+            let block_dot = lane_dot + warp::shuffle_xor(lane_dot as u32, 1) as i32;
+            let block = (column * cols + chunk * DENSE_CHUNK) / QUANT_BLOCK + lane / 2;
+            sum += f32::from_bits(scales[block]) * block_dot as f32;
+        }
+        let total = parity_sum(sum) * row_scales[row];
+        if lane == 0 {
+            let at = column * row_scales.len() + row;
+            let (y, len) = if on_b {
+                (y_b.as_mut_ptr(), y_b.len())
+            } else {
+                (y_a.as_mut_ptr(), y_a.len())
+            };
+            if at < len {
+                unsafe { y.add(at).write(total) };
             }
         }
     }
@@ -1785,16 +1883,38 @@ pub mod kernels {
         }
     }
 
-    const TILE_ROWS: usize = 16;
+    pub const TILE_ROWS: usize = 16;
     const HALF_TILE_ROWS: usize = 8;
     const LANES_PER_COLUMN: usize = 4;
     pub const TILE_VALUES: usize = 64;
+
+    const FP4_BITS_TO_F16: u32 = 0x7400_7400;
+    const FP8_BITS_TO_F16: u32 = 0x5C00_5C00;
+    const NEGATIVE_ZEROS: u32 = 0x8000_8000;
 
     #[derive(Clone, Copy)]
     struct TileRun {
         first: u32,
         second: u32,
-        scale: f32,
+        scale: u32,
+    }
+
+    fn half_products(a: u32, b: u32) -> u32 {
+        cuda_device::f16x2::fma_f16x2(a, b, NEGATIVE_ZEROS)
+    }
+
+    fn fp8_halves(byte: u8) -> u32 {
+        let magnitude = u32::from(byte & 0x7F) << 7;
+        let sign = u32::from(byte & 0x80) << 8;
+        let half = magnitude | sign;
+        half_products(half | (half << 16), FP8_BITS_TO_F16)
+    }
+
+    fn fp4_halves(codes: u32) -> u32 {
+        let apart = (codes & 0x0F) | ((codes & 0xF0) << 12);
+        let magnitudes = (apart & 0x0007_0007) << 9;
+        let signs = (apart & 0x0008_0008) << 12;
+        half_products(magnitudes | signs, FP4_BITS_TO_F16)
     }
 
     #[derive(Clone, Copy)]
@@ -1821,7 +1941,7 @@ pub mod kernels {
         TileRun {
             first: records[codes_at / WORD_BYTES],
             second: records[codes_at / WORD_BYTES + 1],
-            scale: from_fp8(byte_at(records, scale_at)),
+            scale: fp8_halves(byte_at(records, scale_at)),
         }
     }
 
@@ -1831,10 +1951,7 @@ pub mod kernels {
         } else {
             run.second
         };
-        let codes = (word >> (8 * (byte % WORD_BYTES))) as u8;
-        let low = from_fp4(codes & CODE_MASK) * run.scale;
-        let high = from_fp4(codes >> CODE_BITS) * run.scale;
-        cuda_device::convert::cvt_f16x2_f32(low, high)
+        half_products(fp4_halves(word >> (8 * (byte % WORD_BYTES))), run.scale)
     }
 
     fn k16_product(lo: TileRun, hi: TileRun, byte: usize, b: [u32; 2]) -> [f32; 4] {
@@ -1869,21 +1986,20 @@ pub mod kernels {
         ]
     }
 
-    fn activation_pair(x: &[f32], start: Option<usize>, at: usize) -> u32 {
+    fn activation_fragment(x: &[F32x4], start: Option<usize>, at: usize) -> [u32; 2] {
         match start {
-            Some(start) => cuda_device::convert::cvt_f16x2_f32(x[start + at], x[start + at + 1]),
-            None => 0,
+            Some(start) => {
+                let four = x[(start + at) / FLOATS_PER_QUAD].0;
+                [
+                    cuda_device::convert::cvt_f16x2_f32(four[0], four[1]),
+                    cuda_device::convert::cvt_f16x2_f32(four[2], four[3]),
+                ]
+            }
+            None => [0; 2],
         }
     }
 
-    fn activation_fragment(x: &[f32], start: Option<usize>, at: usize) -> [u32; 2] {
-        [
-            activation_pair(x, start, at),
-            activation_pair(x, start, at + 2),
-        ]
-    }
-
-    fn group_fragments(x: &[f32], start: Option<usize>, first: usize) -> [[u32; 2]; 4] {
+    fn group_fragments(x: &[F32x4], start: Option<usize>, first: usize) -> [[u32; 2]; 4] {
         [
             activation_fragment(x, start, first),
             activation_fragment(x, start, first + 4),
@@ -1914,20 +2030,56 @@ pub mod kernels {
         }
     }
 
-    #[kernel]
-    pub fn experts_gate_up_tiles(
-        vram_records: &[u32],
+    #[device]
+    fn is_fetched(home: u32) -> bool {
+        (home & (PINNED_HOME | STAGED_HOME)) != 0
+    }
+
+    #[device]
+    fn fetch_records(
         pinned_records: &[u32],
+        plan: &[u32],
+        record_bytes: usize,
+        vram_records: &mut DisjointSlice<u32>,
+    ) {
+        let pinned_records = match as_vectors::<U32x4>(pinned_records) {
+            Some(records) => records,
+            None => return,
+        };
+        let vectors = record_bytes / VECTOR_BYTES;
+        let total = plan[PLAN_FETCH_COUNT] as usize * vectors;
+        let room = vram_records.len() * WORD_BYTES / VECTOR_BYTES;
+        let vram_records = vram_records.as_mut_ptr().cast::<U32x4>();
+        let mut at = thread::index_1d().get();
+        while at < total {
+            let fetch = PLAN_FETCH + at / vectors * FETCH_WORDS;
+            let from = plan[fetch] as usize * vectors + at % vectors;
+            let to = plan[fetch + 1] as usize * vectors + at % vectors;
+            if to < room {
+                unsafe { vram_records.add(to).write(pinned_records[from]) };
+            }
+            at += FETCH_BLOCKS * TILE_BLOCK_THREADS;
+        }
+    }
+
+    #[device]
+    fn gate_up_tile(
+        records: &[u32],
         x: &[f32],
         plan: &[u32],
         factors: &[f32],
-        record_bytes: u32,
-        mut act: DisjointSlice<f32>,
+        place: [usize; 2],
+        parts: *mut [f32; 8],
+        act: &mut DisjointSlice<f32>,
     ) {
-        let distinct = plan[PLAN_COUNT] as usize;
+        let [record_bytes, tile] = place;
         let inner = act.len() / MOST_DISTINCT;
         let columns = plan[PLAN_COLUMNS] as usize;
         let hidden = x.len() / columns;
+        let x = match as_vectors::<F32x4>(x) {
+            Some(x) => x,
+            None => return,
+        };
         let lane = warp::lane_id() as usize;
         let lane_column = lane / LANES_PER_COLUMN;
         let quad = lane % LANES_PER_COLUMN;
@@ -1937,72 +2089,156 @@ pub mod kernels {
             None
         };
         let tiles = inner / TILE_ROWS;
-        let warps = distinct * tiles;
-        let mut warp_number = thread::index_1d().get() / WARP_SIZE;
-        while warp_number < warps {
-            let distinct_expert = warp_number / tiles;
-            let tile_row = (warp_number % tiles) * TILE_ROWS;
-            let home = plan[PLAN_HOMES + distinct_expert];
-            let records = expert_records(home, vram_records, pinned_records);
-            let record = expert_slot(home) * record_bytes as usize;
-            let matrix = TileMatrix {
-                codes: record,
-                row_bytes: hidden / CODES_PER_BYTE,
-                scales: record + inner * hidden,
-                row_blocks: hidden / NVFP4_BLOCK,
-            };
-            let row = tile_row + lane_column;
-            let mut gate = [0.0f32; 4];
-            let mut up = [0.0f32; 4];
-            for group in 0..hidden / TILE_VALUES {
-                let b = group_fragments(x, start, group * TILE_VALUES + quad * NVFP4_BLOCK);
-                let gate_lo = tile_run(records, matrix, row, group, quad);
-                let gate_hi = tile_run(records, matrix, row + HALF_TILE_ROWS, group, quad);
-                let up_lo = tile_run(records, matrix, inner + row, group, quad);
-                let up_hi = tile_run(records, matrix, inner + row + HALF_TILE_ROWS, group, quad);
-                gate = add_group(gate, group_sums(gate_lo, gate_hi, b));
-                up = add_group(up, group_sums(up_lo, up_hi, b));
-            }
-            let scale = factors[distinct_expert];
-            let column = 2 * quad;
-            store_element(
-                &mut act,
-                plan,
-                distinct_expert,
-                column,
-                row,
-                inner,
-                gated(gate[0], up[0], scale),
-            );
-            store_element(
-                &mut act,
-                plan,
-                distinct_expert,
-                column + 1,
-                row,
-                inner,
-                gated(gate[1], up[1], scale),
-            );
-            store_element(
-                &mut act,
-                plan,
-                distinct_expert,
-                column,
-                row + HALF_TILE_ROWS,
-                inner,
-                gated(gate[2], up[2], scale),
-            );
-            store_element(
-                &mut act,
-                plan,
-                distinct_expert,
-                column + 1,
-                row + HALF_TILE_ROWS,
-                inner,
-                gated(gate[3], up[3], scale),
-            );
-            warp_number += thread::gridDim_x() as usize * WARPS_PER_BLOCK;
+        let distinct_expert = tile / tiles;
+        let tile_row = (tile % tiles) * TILE_ROWS;
+        let home = plan[PLAN_STAGED + distinct_expert];
+        let record = expert_slot(home) * record_bytes;
+        let matrix = TileMatrix {
+            codes: record,
+            row_bytes: hidden / CODES_PER_BYTE,
+            scales: record + inner * hidden,
+            row_blocks: hidden / NVFP4_BLOCK,
+        };
+        let row = tile_row + lane_column;
+        let mut gate = [0.0f32; 4];
+        let mut up = [0.0f32; 4];
+        let part = thread::threadIdx_x() as usize / WARP_SIZE;
+        let groups = hidden / TILE_VALUES;
+        for group in part * groups / TILE_PARTS..(part + 1) * groups / TILE_PARTS {
+            let b = group_fragments(x, start, group * TILE_VALUES + quad * NVFP4_BLOCK);
+            let gate_lo = tile_run(records, matrix, row, group, quad);
+            let gate_hi = tile_run(records, matrix, row + HALF_TILE_ROWS, group, quad);
+            let up_lo = tile_run(records, matrix, inner + row, group, quad);
+            let up_hi = tile_run(records, matrix, inner + row + HALF_TILE_ROWS, group, quad);
+            gate = add_group(gate, group_sums(gate_lo, gate_hi, b));
+            up = add_group(up, group_sums(up_lo, up_hi, b));
         }
+        let sums = [
+            gate[0], gate[1], gate[2], gate[3], up[0], up[1], up[2], up[3],
+        ];
+        unsafe { parts.add(thread::threadIdx_x() as usize).write(sums) };
+        thread::sync_threads();
+        if part > 0 {
+            return;
+        }
+        for part in 1..TILE_PARTS {
+            let other = unsafe { parts.add(part * WARP_SIZE + lane).read() };
+            gate = add_group(gate, [other[0], other[1], other[2], other[3]]);
+            up = add_group(up, [other[4], other[5], other[6], other[7]]);
+        }
+        let scale = factors[distinct_expert];
+        let column = 2 * quad;
+        store_element(
+            act,
+            plan,
+            distinct_expert,
+            column,
+            row,
+            inner,
+            gated(gate[0], up[0], scale),
+        );
+        store_element(
+            act,
+            plan,
+            distinct_expert,
+            column + 1,
+            row,
+            inner,
+            gated(gate[1], up[1], scale),
+        );
+        store_element(
+            act,
+            plan,
+            distinct_expert,
+            column,
+            row + HALF_TILE_ROWS,
+            inner,
+            gated(gate[2], up[2], scale),
+        );
+        store_element(
+            act,
+            plan,
+            distinct_expert,
+            column + 1,
+            row + HALF_TILE_ROWS,
+            inner,
+            gated(gate[3], up[3], scale),
+        );
+    }
+
+    #[kernel]
+    pub fn fetch_and_gate_up_tiles(
+        pinned_records: &[u32],
+        x: &[f32],
+        plan: &[u32],
+        factors: &[f32],
+        record_bytes: u32,
+        mut vram_records: DisjointSlice<u32>,
+        mut act: DisjointSlice<f32>,
+    ) {
+        static mut GATE_UP_PARTS: SharedArray<[f32; 8], TILE_BLOCK_THREADS> = SharedArray::UNINIT;
+        let block = thread::blockIdx_x() as usize;
+        let record_bytes = record_bytes as usize;
+        if block < FETCH_BLOCKS {
+            fetch_records(pinned_records, plan, record_bytes, &mut vram_records);
+            return;
+        }
+        let tile = block - FETCH_BLOCKS;
+        let distinct_expert = tile / (act.len() / MOST_DISTINCT / TILE_ROWS);
+        if distinct_expert >= plan[PLAN_COUNT] as usize
+            || is_fetched(plan[PLAN_STAGED + distinct_expert])
+        {
+            return;
+        }
+        let vram_records = unsafe {
+            core::slice::from_raw_parts(vram_records.as_mut_ptr().cast_const(), vram_records.len())
+        };
+        let parts = &raw mut GATE_UP_PARTS;
+        let parts = parts.cast::<[f32; 8]>();
+        gate_up_tile(
+            vram_records,
+            x,
+            plan,
+            factors,
+            [record_bytes, tile],
+            parts,
+            &mut act,
+        );
+    }
+
+    #[kernel]
+    pub fn gate_up_fetched_tiles(
+        vram_records: &[u32],
+        pinned_records: &[u32],
+        x: &[f32],
+        plan: &[u32],
+        factors: &[f32],
+        record_bytes: u32,
+        mut act: DisjointSlice<f32>,
+    ) {
+        static mut GATE_UP_PARTS: SharedArray<[f32; 8], TILE_BLOCK_THREADS> = SharedArray::UNINIT;
+        let tile = thread::blockIdx_x() as usize;
+        let distinct_expert = tile / (act.len() / MOST_DISTINCT / TILE_ROWS);
+        if distinct_expert >= plan[PLAN_COUNT] as usize {
+            return;
+        }
+        let home = plan[PLAN_STAGED + distinct_expert];
+        if !is_fetched(home) {
+            return;
+        }
+        let records = expert_records(home, vram_records, pinned_records);
+        let parts = &raw mut GATE_UP_PARTS;
+        let parts = parts.cast::<[f32; 8]>();
+        let record_bytes = record_bytes as usize;
+        gate_up_tile(
+            records,
+            x,
+            plan,
+            factors,
+            [record_bytes, tile],
+            parts,
+            &mut act,
+        );
     }
 
     #[kernel]
@@ -2018,6 +2254,10 @@ pub mod kernels {
         let distinct = plan[PLAN_COUNT] as usize;
         let hidden = out.len() / MOST_DISTINCT;
         let inner = act.len() / MOST_DISTINCT;
+        let act = match as_vectors::<F32x4>(act) {
+            Some(act) => act,
+            None => return,
+        };
         let lane = warp::lane_id() as usize;
         let lane_column = lane / LANES_PER_COLUMN;
         let quad = lane % LANES_PER_COLUMN;
@@ -2027,7 +2267,7 @@ pub mod kernels {
         while warp_number < warps {
             let distinct_expert = warp_number / tiles;
             let tile_row = (warp_number % tiles) * TILE_ROWS;
-            let home = plan[PLAN_HOMES + distinct_expert];
+            let home = plan[PLAN_STAGED + distinct_expert];
             let records = expert_records(home, vram_records, pinned_records);
             let record = expert_slot(home) * record_bytes as usize;
             let codes = record + inner * hidden + 2 * inner * hidden / NVFP4_BLOCK;
@@ -2089,48 +2329,23 @@ pub mod kernels {
                 hidden,
                 total[3] * scale,
             );
-            warp_number += thread::gridDim_x() as usize * WARPS_PER_BLOCK;
+            warp_number += thread::gridDim_x() as usize * (DOWN_BLOCK_THREADS / WARP_SIZE);
         }
     }
 
     fn rank_in_column(logits: &[f32], experts: usize, column: usize, t: usize) -> u32 {
-        let score = logits[column * experts + t];
-        let mut rank: usize = 0;
-        for (number, other) in logits
-            .iter()
-            .skip(column * experts)
-            .take(experts)
-            .enumerate()
-        {
-            if *other > score || (*other == score && number < t) {
-                rank += 1;
-            }
+        let first = column * experts;
+        let score = logits[first + t];
+        let mut rank: u32 = 0;
+        for number in 0..experts {
+            let other = logits[first + number];
+            rank += u32::from((other > score) | ((other == score) & (number < t)));
         }
-        if rank < CHOSEN_EXPERTS {
-            rank as u32
+        if rank < CHOSEN_EXPERTS as u32 {
+            rank
         } else {
             NO_RANK
         }
-    }
-
-    fn ranks_of(logits: &[f32], experts: usize, columns: usize, t: usize) -> [u32; ROUND_WIDTH] {
-        let mut ranks = [NO_RANK; ROUND_WIDTH];
-        for (column, rank) in ranks.iter_mut().enumerate() {
-            if column < columns {
-                *rank = rank_in_column(logits, experts, column, t);
-            }
-        }
-        ranks
-    }
-
-    fn count_picks(ranks: &[u32; ROUND_WIDTH]) -> u32 {
-        let mut picks: u32 = 0;
-        for rank in ranks {
-            if *rank != NO_RANK {
-                picks += 1;
-            }
-        }
-        picks
     }
 
     fn flags_below(flags: *const u32, end: usize) -> u32 {
@@ -2142,41 +2357,107 @@ pub mod kernels {
     }
 
     #[kernel]
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_experts(
         logits: &[f32],
         gate_up_scales: &[f32],
         down_scales: &[f32],
-        homes: &[u32],
+        keeps_fetched: u32,
+        mut homes: DisjointSlice<u32>,
+        mut live: DisjointSlice<u32>,
         mut plan: DisjointSlice<u32>,
         mut factors: DisjointSlice<f32>,
         mut counts: DisjointSlice<u32>,
     ) {
         static mut RANKED: SharedArray<f32, MOST_DISTINCT> = SharedArray::UNINIT;
+        static mut RANKS: SharedArray<u32, { ROUND_WIDTH * BLOCK_THREADS }> = SharedArray::UNINIT;
         static mut PICKED: SharedArray<u32, BLOCK_THREADS> = SharedArray::UNINIT;
-        let t = thread::threadIdx_x() as usize;
+        static mut LAST_USED: SharedArray<u32, LIVE_SLOTS> = SharedArray::UNINIT;
+        static mut OLDEST: SharedArray<u32, LIVE_SLOTS> = SharedArray::UNINIT;
+        let thread = thread::threadIdx_x() as usize;
+        let t = thread % BLOCK_THREADS;
         let experts = gate_up_scales.len();
         let columns = logits.len() / experts;
-        let ranks = if t < experts {
-            ranks_of(logits, experts, columns, t)
-        } else {
-            [NO_RANK; ROUND_WIDTH]
-        };
-        let picks = count_picks(&ranks);
-        unsafe { (&raw mut PICKED[t]).write(u32::from(picks > 0)) };
-        for (column, rank) in ranks.iter().enumerate() {
-            if *rank != NO_RANK {
+        let mut column = thread / BLOCK_THREADS;
+        while column < ROUND_WIDTH {
+            let mut rank = NO_RANK;
+            if t < experts && column < columns {
+                rank = rank_in_column(logits, experts, column, t);
+            }
+            if rank != NO_RANK {
                 let score = logits[column * experts + t];
-                unsafe { (&raw mut RANKED[column * CHOSEN_EXPERTS + *rank as usize]).write(score) };
+                unsafe { (&raw mut RANKED[column * CHOSEN_EXPERTS + rank as usize]).write(score) };
+            }
+            unsafe { (&raw mut RANKS[t * ROUND_WIDTH + column]).write(rank) };
+            column += PICK_THREADS / BLOCK_THREADS;
+        }
+        thread::sync_threads();
+        if thread >= BLOCK_THREADS {
+            thread::sync_threads();
+            thread::sync_threads();
+            thread::sync_threads();
+            return;
+        }
+        let ranks = unsafe { &raw const RANKS[t * ROUND_WIDTH] };
+        let mut picks: u32 = 0;
+        for column in 0..ROUND_WIDTH {
+            picks += u32::from(unsafe { ranks.add(column).read() } != NO_RANK);
+        }
+        let homes = homes.as_mut_ptr();
+        let home = if picks > 0 {
+            unsafe { homes.add(t).read() }
+        } else {
+            0
+        };
+        let pinned = (home & PINNED_HOME) != 0;
+        let flag = u32::from(picks > 0) + if pinned { PINNED_FLAG } else { 0 };
+        unsafe { (&raw mut PICKED[t]).write(flag) };
+        thread::sync_threads();
+        let flags = unsafe { &raw const PICKED[0] };
+        let live_slots = if keeps_fetched != 0 {
+            ((live.len() - 1) / LIVE_WORDS).min(LIVE_SLOTS)
+        } else {
+            0
+        };
+        let live = live.as_mut_ptr();
+        let round = unsafe { live.read() } + 1;
+        let entry = unsafe { live.add(1 + t * LIVE_WORDS) };
+        let last_used = unsafe { &raw mut LAST_USED[0] };
+        let oldest = unsafe { &raw mut OLDEST[0] };
+        if t < live_slots {
+            let expert = unsafe { entry.add(1).read() } as usize;
+            if unsafe { flags.add(expert).read() } > 0 {
+                unsafe { entry.add(2).write(round) };
+            }
+            unsafe { last_used.add(t).write(entry.add(2).read()) };
+            unsafe { oldest.add(t).write(NO_RANK) };
+        }
+        thread::sync_threads();
+        let mut free = 0;
+        for slot in 0..live_slots {
+            free += u32::from(unsafe { last_used.add(slot).read() } != round);
+        }
+        if t < live_slots {
+            let mine = unsafe { last_used.add(t).read() };
+            let mut older = 0;
+            for slot in 0..live_slots {
+                let other = unsafe { last_used.add(slot).read() };
+                older += usize::from(other < mine || (other == mine && slot < t));
+            }
+            if mine != round {
+                unsafe { oldest.add(older).write(t as u32) };
             }
         }
         thread::sync_threads();
-        let flags = unsafe { &raw const PICKED[0] };
         if t == 0 {
+            let total = flags_below(flags, experts);
             unsafe {
-                plan.as_mut_ptr()
-                    .add(PLAN_COUNT)
-                    .write(flags_below(flags, experts));
-                plan.as_mut_ptr().add(PLAN_COLUMNS).write(columns as u32);
+                let plan = plan.as_mut_ptr();
+                plan.add(PLAN_COUNT).write(total % PINNED_FLAG);
+                plan.add(PLAN_COLUMNS).write(columns as u32);
+                plan.add(PLAN_FETCH_COUNT)
+                    .write((total / PINNED_FLAG).min(FETCH_SLOTS as u32).min(free));
+                live.write(round);
             }
         }
         if t < columns {
@@ -2197,20 +2478,39 @@ pub mod kernels {
             }
         }
         if picks > 0 {
-            let position = flags_below(flags, t) as usize;
+            let below = flags_below(flags, t);
+            let position = (below % PINNED_FLAG) as usize;
+            let fetched = (below / PINNED_FLAG) as usize;
+            let mut staged = home;
+            if pinned && fetched < FETCH_SLOTS.min(free as usize) {
+                unsafe {
+                    let entry = live.add(1 + oldest.add(fetched).read() as usize * LIVE_WORDS);
+                    let slot = entry.read();
+                    let leaving = entry.add(1).read();
+                    homes.add(leaving as usize).write(PINNED_HOME | leaving);
+                    homes.add(t).write(slot);
+                    entry.add(1).write(t as u32);
+                    entry.add(2).write(round);
+                    let fetch = plan.as_mut_ptr().add(PLAN_FETCH + fetched * FETCH_WORDS);
+                    fetch.write(expert_slot(home) as u32);
+                    fetch.add(1).write(slot);
+                    staged = STAGED_HOME | slot;
+                }
+            }
             unsafe {
-                plan.as_mut_ptr().add(PLAN_HOMES + position).write(homes[t]);
+                plan.as_mut_ptr().add(PLAN_HOMES + position).write(home);
+                plan.as_mut_ptr().add(PLAN_STAGED + position).write(staged);
                 factors.as_mut_ptr().add(position).write(gate_up_scales[t]);
                 factors
                     .as_mut_ptr()
                     .add(FACTOR_DOWN + position)
                     .write(down_scales[t]);
             }
-            for (column, rank) in ranks.iter().enumerate() {
+            for column in 0..ROUND_WIDTH {
                 unsafe {
                     plan.as_mut_ptr()
                         .add(PLAN_RANKS + position * ROUND_WIDTH + column)
-                        .write(*rank)
+                        .write(ranks.add(column).read())
                 };
             }
             unsafe {
@@ -2218,6 +2518,12 @@ pub mod kernels {
                 pick_slot.write(pick_slot.read() + picks);
                 let read_slot = counts.as_mut_ptr().add(experts + t);
                 read_slot.write(read_slot.read() + 1);
+                if pinned {
+                    let pick_slot = counts.as_mut_ptr().add(2 * experts + t);
+                    pick_slot.write(pick_slot.read() + picks);
+                    let read_slot = counts.as_mut_ptr().add(3 * experts + t);
+                    read_slot.write(read_slot.read() + 1);
+                }
             }
         }
     }
@@ -2273,6 +2579,7 @@ pub mod kernels {
             let home = picked_plan[PLAN_HOMES + position];
             if (home & PINNED_HOME) == 0 {
                 put(plan, PLAN_HOMES + vram, home);
+                put(plan, PLAN_STAGED + vram, home);
                 for column in 0..ROUND_WIDTH {
                     let rank = picked_plan[PLAN_RANKS + position * ROUND_WIDTH + column];
                     put(plan, PLAN_RANKS + vram * ROUND_WIDTH + column, rank);
@@ -2288,6 +2595,7 @@ pub mod kernels {
         }
         put(plan, PLAN_COUNT, vram as u32);
         put(plan, PLAN_COLUMNS, picked_plan[PLAN_COLUMNS]);
+        put(plan, PLAN_FETCH_COUNT, 0);
     }
 
     #[kernel]
@@ -2443,24 +2751,36 @@ pub mod kernels {
         hc_count: f32,
         columns: u32,
         mut mixed: DisjointSlice<f32>,
+        mut q: DisjointSlice<u32>,
     ) {
-        let mixed_len = mixed.len();
-        let hidden = mixed_len / columns as usize;
-        let streams = up.len() / mixed_len;
-        let index = thread::index_1d();
-        let j = index.get();
-        let slot = match mixed.get_mut(index) {
-            Some(slot) => slot,
-            None => return,
-        };
-        let column = j / hidden;
-        let within = j % hidden;
-        let mut total: f32 = 0.0;
-        for stream in 0..streams {
-            let at = column * streams * hidden + stream * hidden + within;
-            total += sigmoid(up[at]) * normed[at] / hc_count;
+        let word = thread::index_1d().get();
+        let words = mixed.len() / FLOATS_PER_QUAD;
+        let hidden = mixed.len() / columns as usize;
+        let streams = up.len() / mixed.len();
+        let first = word * FLOATS_PER_QUAD;
+        let column = first / hidden;
+        let within = first % hidden;
+        let mut quad = [0.0f32; FLOATS_PER_QUAD];
+        if word < words {
+            for stream in 0..streams {
+                let at = (column * streams + stream) * hidden + within;
+                quad[0] += sigmoid(up[at]) * normed[at] / hc_count;
+                quad[1] += sigmoid(up[at + 1]) * normed[at + 1] / hc_count;
+                quad[2] += sigmoid(up[at + 2]) * normed[at + 2] / hc_count;
+                quad[3] += sigmoid(up[at + 3]) * normed[at + 3] / hc_count;
+            }
+            unsafe {
+                let mixed = mixed.as_mut_ptr().add(first);
+                mixed.write(quad[0]);
+                mixed.add(1).write(quad[1]);
+                mixed.add(2).write(quad[2]);
+                mixed.add(3).write(quad[3]);
+            }
         }
-        *slot = total;
+        let scale = quantize_block_amax(quad) / QUANT_LEVELS;
+        if word < words {
+            put_quantized(&mut q, words, word, quad, scale);
+        }
     }
 
     #[kernel]
@@ -2486,6 +2806,7 @@ pub mod kernels {
     }
 
     #[kernel]
+    #[allow(clippy::too_many_arguments)]
     pub fn hyper_inject_norm(
         x: &[f32],
         block: &[f32],
@@ -2494,6 +2815,7 @@ pub mod kernels {
         eps: f32,
         mut out: DisjointSlice<f32>,
         mut normed: DisjointSlice<f32>,
+        mut q: DisjointSlice<u32>,
     ) {
         static mut WARP_TOTALS: SharedArray<f32, WARPS_PER_BLOCK> = SharedArray::UNINIT;
         let group_index = thread::blockIdx_x() as usize;
@@ -2525,15 +2847,38 @@ pub mod kernels {
             group_sum += unsafe { (&raw const WARP_TOTALS[warp_index]).read() };
         }
         let scale = 1.0 / (group_sum / group as f32 + eps).sqrt();
-        offset = thread_index;
-        while offset < group {
-            let at = first + offset;
-            let value = unsafe { *out.as_mut_ptr().add(at) };
-            unsafe {
-                *normed.as_mut_ptr().add(at) =
-                    value * scale * (1.0 + norm_weight[at % norm_weight.len()])
-            };
-            offset += BLOCK_THREADS;
+        let words = x.len() / FLOATS_PER_QUAD;
+        let mut base = 0usize;
+        while base < group {
+            let within = base + thread_index * FLOATS_PER_QUAD;
+            let at = first + within;
+            let inside = within < group;
+            let mut quad = [0.0f32; FLOATS_PER_QUAD];
+            if inside {
+                let value = unsafe { out.as_mut_ptr().add(at).cast::<F32x4>().read() }.0;
+                let weight = [
+                    norm_weight[at % norm_weight.len()],
+                    norm_weight[(at + 1) % norm_weight.len()],
+                    norm_weight[(at + 2) % norm_weight.len()],
+                    norm_weight[(at + 3) % norm_weight.len()],
+                ];
+                quad[0] = value[0] * scale * (1.0 + weight[0]);
+                quad[1] = value[1] * scale * (1.0 + weight[1]);
+                quad[2] = value[2] * scale * (1.0 + weight[2]);
+                quad[3] = value[3] * scale * (1.0 + weight[3]);
+                unsafe {
+                    normed
+                        .as_mut_ptr()
+                        .add(at)
+                        .cast::<F32x4>()
+                        .write(F32x4(quad))
+                };
+            }
+            let q_scale = quantize_block_amax(quad) / QUANT_LEVELS;
+            if inside {
+                put_quantized(&mut q, words, at / FLOATS_PER_QUAD, quad, q_scale);
+            }
+            base += BLOCK_THREADS * FLOATS_PER_QUAD;
         }
     }
 
@@ -5111,36 +5456,46 @@ pub mod kernels {
         }
     }
 
+    #[device]
+    fn joined_splits(split_work: &[f32], stride: usize, splits: usize, dim: usize) -> f32 {
+        let mut largest = f32::NEG_INFINITY;
+        let mut total = 0.0f32;
+        let mut core = 0.0f32;
+        for split in 0..splits {
+            let first = split * stride;
+            let split_total = split_work[first + stride - 1];
+            if split_total > 0.0 {
+                let split_largest = split_work[first + stride - 2];
+                let new_largest = largest.max(split_largest);
+                let keep = if largest == f32::NEG_INFINITY {
+                    0.0
+                } else {
+                    (largest - new_largest).exp()
+                };
+                let weight = (split_largest - new_largest).exp();
+                core = core * keep + split_work[first + dim] * weight;
+                total = total * keep + split_total * weight;
+                largest = new_largest;
+            }
+        }
+        core / total
+    }
+
     #[kernel]
-    pub fn attend_paged_gqa_reduce(split_work: &[f32], splits: u32, mut out: DisjointSlice<f32>) {
+    pub fn attend_paged_gqa_reduce(
+        split_work: &[f32],
+        positions: &[u32],
+        splits: u32,
+        mut out: DisjointSlice<f32>,
+    ) {
         let splits = splits as usize;
         let block = thread::blockIdx_x() as usize;
         let within = thread::threadIdx_x() as usize;
         let base = block * splits * ATTN_SPLIT_STRIDE;
-        let mut g_max = f32::NEG_INFINITY;
-        let mut g_sum = 0.0f32;
-        let mut g_acc = 0.0f32;
-        let mut s = 0usize;
-        while s < splits {
-            let off = base + s * ATTN_SPLIT_STRIDE;
-            let l_s = split_work[off + MAX_HEAD_DIM + 1];
-            if l_s > 0.0 {
-                let m_s = split_work[off + MAX_HEAD_DIM];
-                let a_s = split_work[off + within];
-                let new_max = g_max.max(m_s);
-                let scale_old = if g_max == f32::NEG_INFINITY {
-                    0.0
-                } else {
-                    (g_max - new_max).exp()
-                };
-                let scale_new = (m_s - new_max).exp();
-                g_acc = g_acc * scale_old + a_s * scale_new;
-                g_sum = g_sum * scale_old + l_s * scale_new;
-                g_max = new_max;
-            }
-            s += 1;
-        }
-        let val = g_acc / g_sum;
+        let q_heads = out.len() / MAX_HEAD_DIM / positions.len();
+        let last = positions[block / q_heads] as usize;
+        let used = splits.min((last >> KV_PAGE_SHIFT) + 1);
+        let val = joined_splits(&split_work[base..], ATTN_SPLIT_STRIDE, used, within);
         let at = block * MAX_HEAD_DIM + within;
         if at < out.len() {
             unsafe { *out.as_mut_ptr().add(at) = val };
@@ -5244,38 +5599,28 @@ pub mod kernels {
     }
 
     #[device]
-    fn fp8_pv_step(
-        mut acc: [f32; 4],
-        a: [u32; 4],
-        kv_sh: *const u32,
-        coords: [usize; 3],
-        r_scales: [f32; 2],
-        v_scales: [f32; 2],
-        has_v: bool,
-    ) -> [f32; 4] {
-        let [d_dim, quad, stage_base] = coords;
-        let delta = if has_v {
-            let d_quarter = d_dim / 4;
-            let shift8 = (d_dim & 3) * 8;
-            let v0 = unsafe { *kv_sh.add(stage_base + (2 * quad) * KV8_SH_STRIDE + d_quarter) };
-            let v1 = unsafe { *kv_sh.add(stage_base + (2 * quad + 1) * KV8_SH_STRIDE + d_quarter) };
-            let v2 = unsafe { *kv_sh.add(stage_base + (2 * quad + 8) * KV8_SH_STRIDE + d_quarter) };
-            let v3 = unsafe { *kv_sh.add(stage_base + (2 * quad + 9) * KV8_SH_STRIDE + d_quarter) };
-            let e0 = ((v0 >> shift8) & 0xFF) as u16;
-            let e1 = ((v1 >> shift8) & 0xFF) as u16;
-            let e2 = ((v2 >> shift8) & 0xFF) as u16;
-            let e3 = ((v3 >> shift8) & 0xFF) as u16;
-            let b0 = cuda_device::convert::cvt_rn_f16x2_e4m3x2(e0 | (e1 << 8));
-            let b1 = cuda_device::convert::cvt_rn_f16x2_e4m3x2(e2 | (e3 << 8));
-            unsafe { cuda_device::wmma::mma_m16n8k16_f32_f16([0.0; 4], a, [b0, b1]) }
-        } else {
-            [0.0; 4]
+    fn fp8_value_frag(kv_sh: *const u32, dim: usize, quad: usize) -> [u32; 2] {
+        let shift = (dim & 3) * 8;
+        let byte = |token: usize| {
+            let word = unsafe { *kv_sh.add((PREFILL_KV_TILE + token) * KV8_SH_STRIDE + dim / 4) };
+            ((word >> shift) & 0xFF) as u16
         };
-        acc[0] = acc[0] * r_scales[0] + delta[0] * v_scales[0];
-        acc[1] = acc[1] * r_scales[0] + delta[1] * v_scales[0];
-        acc[2] = acc[2] * r_scales[1] + delta[2] * v_scales[1];
-        acc[3] = acc[3] * r_scales[1] + delta[3] * v_scales[1];
-        acc
+        let near = byte(2 * quad) | (byte(2 * quad + 1) << 8);
+        let far = byte(2 * quad + 8) | (byte(2 * quad + 9) << 8);
+        [
+            cuda_device::convert::cvt_rn_f16x2_e4m3x2(near),
+            cuda_device::convert::cvt_rn_f16x2_e4m3x2(far),
+        ]
+    }
+
+    #[device]
+    fn scaled_frag(acc: [f32; 4], scales: [f32; 2]) -> [f32; 4] {
+        [
+            acc[0] * scales[0],
+            acc[1] * scales[0],
+            acc[2] * scales[1],
+            acc[3] * scales[1],
+        ]
     }
 
     #[kernel]
@@ -5299,7 +5644,6 @@ pub mod kernels {
         static mut ROW_MAX8: SharedArray<f32, PREFILL8_Q_ROWS> = SharedArray::UNINIT;
         static mut ROW_SUM8: SharedArray<f32, PREFILL8_Q_ROWS> = SharedArray::UNINIT;
         static mut ROW_RESCALE8: SharedArray<f32, PREFILL8_Q_ROWS> = SharedArray::UNINIT;
-        static mut ROW_V_SCALE8: SharedArray<f32, PREFILL8_Q_ROWS> = SharedArray::UNINIT;
         static mut ROW_LIMIT8: SharedArray<u32, PREFILL8_Q_ROWS> = SharedArray::UNINIT;
 
         let block = thread::blockIdx_x() as usize;
@@ -5609,17 +5953,6 @@ pub mod kernels {
                         };
                         (s0 + s1 + s2 + s3) * k_scale_t
                     };
-                    let mut row_v_scale = if valid { v_scale_t } else { 0.0 };
-                    row_v_scale = row_v_scale.max(warp::shuffle_xor_f32(row_v_scale, 8));
-                    row_v_scale = row_v_scale.max(warp::shuffle_xor_f32(row_v_scale, 4));
-                    row_v_scale = row_v_scale.max(warp::shuffle_xor_f32(row_v_scale, 2));
-                    row_v_scale = row_v_scale.max(warp::shuffle_xor_f32(row_v_scale, 1));
-                    let rel_v = if row_v_scale > 0.0 {
-                        v_scale_t / row_v_scale
-                    } else {
-                        0.0
-                    };
-                    let other_rel_v = warp::shuffle_xor_f32(rel_v, 1);
                     let mut tmax = val;
                     tmax = tmax.max(warp::shuffle_xor_f32(tmax, 8));
                     tmax = tmax.max(warp::shuffle_xor_f32(tmax, 4));
@@ -5648,13 +5981,12 @@ pub mod kernels {
                             (&raw mut ROW_MAX8[r]).write(new_max);
                             (&raw mut ROW_SUM8[r]).write(old_sum * rescale + tsum);
                             (&raw mut ROW_RESCALE8[r]).write(rescale);
-                            (&raw mut ROW_V_SCALE8[r]).write(row_v_scale);
                         }
                     }
-                    let other_wt = warp::shuffle_xor_f32(wt, 1);
+                    let weight = wt * v_scale_t * VALUE_GAIN;
+                    let other_weight = warp::shuffle_xor_f32(weight, 1);
                     if (t_lane & 1) == 0 {
-                        let packed_p =
-                            cuda_device::convert::cvt_f16x2_f32(wt * rel_v, other_wt * other_rel_v);
+                        let packed_p = cuda_device::convert::cvt_f16x2_f32(weight, other_weight);
                         unsafe { (&raw mut P_SH8[r * 8 + t_lane / 2]).write(packed_p) };
                     }
                 }
@@ -5680,61 +6012,41 @@ pub mod kernels {
                     unsafe { cuda_device::async_copy::cp_async_commit_group() };
                 }
 
-                let stage1_base = PREFILL_KV_TILE * KV8_SH_STRIDE;
                 let d_base = d_group * 32 + group;
+                let v0 = fp8_value_frag(sh_const, d_base, quad);
+                let v1 = fp8_value_frag(sh_const, d_base + 8, quad);
+                let v2 = fp8_value_frag(sh_const, d_base + 16, quad);
+                let v3 = fp8_value_frag(sh_const, d_base + 24, quad);
                 let has_v = v_base != 0;
                 let mut rg = 0usize;
                 while rg < 4 {
                     let row0 = rg * 16 + group;
                     let row1 = row0 + 8;
-                    let r0_scale = unsafe { (&raw const ROW_RESCALE8[row0]).read() };
-                    let r1_scale = unsafe { (&raw const ROW_RESCALE8[row1]).read() };
-                    let a = [
-                        unsafe { (&raw const P_SH8[row0 * 8 + quad]).read() },
-                        unsafe { (&raw const P_SH8[row1 * 8 + quad]).read() },
-                        unsafe { (&raw const P_SH8[row0 * 8 + quad + 4]).read() },
-                        unsafe { (&raw const P_SH8[row1 * 8 + quad + 4]).read() },
-                    ];
-                    let r_scales = [r0_scale, r1_scale];
-                    let v_scales = [unsafe { (&raw const ROW_V_SCALE8[row0]).read() }, unsafe {
-                        (&raw const ROW_V_SCALE8[row1]).read()
+                    let scales = [unsafe { (&raw const ROW_RESCALE8[row0]).read() }, unsafe {
+                        (&raw const ROW_RESCALE8[row1]).read()
                     }];
-                    acc[rg][0] = fp8_pv_step(
-                        acc[rg][0],
-                        a,
-                        sh_const,
-                        [d_base, quad, stage1_base],
-                        r_scales,
-                        v_scales,
-                        has_v,
-                    );
-                    acc[rg][1] = fp8_pv_step(
-                        acc[rg][1],
-                        a,
-                        sh_const,
-                        [d_base + 8, quad, stage1_base],
-                        r_scales,
-                        v_scales,
-                        has_v,
-                    );
-                    acc[rg][2] = fp8_pv_step(
-                        acc[rg][2],
-                        a,
-                        sh_const,
-                        [d_base + 16, quad, stage1_base],
-                        r_scales,
-                        v_scales,
-                        has_v,
-                    );
-                    acc[rg][3] = fp8_pv_step(
-                        acc[rg][3],
-                        a,
-                        sh_const,
-                        [d_base + 24, quad, stage1_base],
-                        r_scales,
-                        v_scales,
-                        has_v,
-                    );
+                    if scales[0] != 1.0 || scales[1] != 1.0 {
+                        acc[rg][0] = scaled_frag(acc[rg][0], scales);
+                        acc[rg][1] = scaled_frag(acc[rg][1], scales);
+                        acc[rg][2] = scaled_frag(acc[rg][2], scales);
+                        acc[rg][3] = scaled_frag(acc[rg][3], scales);
+                    }
+                    if has_v {
+                        let p = [
+                            unsafe { (&raw const P_SH8[row0 * 8 + quad]).read() },
+                            unsafe { (&raw const P_SH8[row1 * 8 + quad]).read() },
+                            unsafe { (&raw const P_SH8[row0 * 8 + quad + 4]).read() },
+                            unsafe { (&raw const P_SH8[row1 * 8 + quad + 4]).read() },
+                        ];
+                        acc[rg][0] =
+                            unsafe { cuda_device::wmma::mma_m16n8k16_f32_f16(acc[rg][0], p, v0) };
+                        acc[rg][1] =
+                            unsafe { cuda_device::wmma::mma_m16n8k16_f32_f16(acc[rg][1], p, v1) };
+                        acc[rg][2] =
+                            unsafe { cuda_device::wmma::mma_m16n8k16_f32_f16(acc[rg][2], p, v2) };
+                        acc[rg][3] =
+                            unsafe { cuda_device::wmma::mma_m16n8k16_f32_f16(acc[rg][3], p, v3) };
+                    }
                     rg += 1;
                 }
                 thread::sync_threads();
@@ -5756,14 +6068,14 @@ pub mod kernels {
                     let dst = ((col * q_heads + q_head) * splits + split) * ATTN_SPLIT_STRIDE;
                     let ptr = unsafe { split_work.as_mut_ptr().add(dst) };
                     unsafe {
-                        *ptr.add(d0) = acc[rg][0][0];
-                        *ptr.add(d0 + 1) = acc[rg][0][1];
-                        *ptr.add(d0 + 8) = acc[rg][1][0];
-                        *ptr.add(d0 + 9) = acc[rg][1][1];
-                        *ptr.add(d0 + 16) = acc[rg][2][0];
-                        *ptr.add(d0 + 17) = acc[rg][2][1];
-                        *ptr.add(d0 + 24) = acc[rg][3][0];
-                        *ptr.add(d0 + 25) = acc[rg][3][1];
+                        *ptr.add(d0) = acc[rg][0][0] / VALUE_GAIN;
+                        *ptr.add(d0 + 1) = acc[rg][0][1] / VALUE_GAIN;
+                        *ptr.add(d0 + 8) = acc[rg][1][0] / VALUE_GAIN;
+                        *ptr.add(d0 + 9) = acc[rg][1][1] / VALUE_GAIN;
+                        *ptr.add(d0 + 16) = acc[rg][2][0] / VALUE_GAIN;
+                        *ptr.add(d0 + 17) = acc[rg][2][1] / VALUE_GAIN;
+                        *ptr.add(d0 + 24) = acc[rg][3][0] / VALUE_GAIN;
+                        *ptr.add(d0 + 25) = acc[rg][3][1] / VALUE_GAIN;
                     }
                     if d_group == 0 && quad == 0 {
                         unsafe {
@@ -5781,14 +6093,14 @@ pub mod kernels {
                     let dst = ((col * q_heads + q_head) * splits + split) * ATTN_SPLIT_STRIDE;
                     let ptr = unsafe { split_work.as_mut_ptr().add(dst) };
                     unsafe {
-                        *ptr.add(d0) = acc[rg][0][2];
-                        *ptr.add(d0 + 1) = acc[rg][0][3];
-                        *ptr.add(d0 + 8) = acc[rg][1][2];
-                        *ptr.add(d0 + 9) = acc[rg][1][3];
-                        *ptr.add(d0 + 16) = acc[rg][2][2];
-                        *ptr.add(d0 + 17) = acc[rg][2][3];
-                        *ptr.add(d0 + 24) = acc[rg][3][2];
-                        *ptr.add(d0 + 25) = acc[rg][3][3];
+                        *ptr.add(d0) = acc[rg][0][2] / VALUE_GAIN;
+                        *ptr.add(d0 + 1) = acc[rg][0][3] / VALUE_GAIN;
+                        *ptr.add(d0 + 8) = acc[rg][1][2] / VALUE_GAIN;
+                        *ptr.add(d0 + 9) = acc[rg][1][3] / VALUE_GAIN;
+                        *ptr.add(d0 + 16) = acc[rg][2][2] / VALUE_GAIN;
+                        *ptr.add(d0 + 17) = acc[rg][2][3] / VALUE_GAIN;
+                        *ptr.add(d0 + 24) = acc[rg][3][2] / VALUE_GAIN;
+                        *ptr.add(d0 + 25) = acc[rg][3][3] / VALUE_GAIN;
                     }
                     if d_group == 0 && quad == 0 {
                         unsafe {
@@ -5832,102 +6144,109 @@ pub mod kernels {
         unsafe { *cache.as_mut_ptr().add(at) = src[i] };
     }
 
+    #[device]
+    fn warp_sum(value: f32) -> f32 {
+        let mut sum = value;
+        let mut other = WARP_SIZE as u32 / 2;
+        while other > 0 {
+            sum += warp::shuffle_xor_f32(sum, other);
+            other /= 2;
+        }
+        sum
+    }
+
     #[kernel]
-    pub fn attend_ring_columns(
+    pub fn attend_ring_split(
         query: &[f32],
         keys: &[f32],
         values: &[f32],
         head_dim: u32,
         kv_width: u32,
         positions: &[u32],
-        mut out: DisjointSlice<f32>,
+        mut split_work: DisjointSlice<f32>,
     ) {
-        static mut QUERY_HEAD: SharedArray<f32, MAX_HEAD_DIM> = SharedArray::UNINIT;
-        static mut WEIGHTS: SharedArray<f32, SCORE_TILE> = SharedArray::UNINIT;
-        static mut LARGEST: SharedArray<f32, { RING_THREADS / WARP_SIZE }> = SharedArray::UNINIT;
-        static mut SUMS: SharedArray<f32, RING_THREADS> = SharedArray::UNINIT;
-        static mut TOTALS: SharedArray<f32, RING_THREADS> = SharedArray::UNINIT;
         let block = thread::blockIdx_x() as usize;
-        let thread_index = thread::threadIdx_x() as usize;
         let head_dim = head_dim as usize;
-        let kv_width = kv_width as usize;
+        let column = thread::threadIdx_x() as usize / WARP_SIZE;
+        let lane = warp::lane_id() as usize;
         let columns = positions.len();
+        let kv_width = kv_width as usize;
         let width = query.len() / columns;
         let heads = width / head_dim;
-        let column = block / heads;
-        let head = block % heads;
-        if column >= columns {
+        let head = block / RING_SPLITS;
+        let split = block % RING_SPLITS;
+        if column >= columns || head >= heads {
             return;
         }
-        let within = thread_index % head_dim;
-        let part = thread_index / head_dim;
-        let parts = RING_THREADS / head_dim;
-        let heads_per_kv = width / kv_width;
-        let kv_first = head / heads_per_kv * head_dim;
+        let kv_first = head / (width / kv_width) * head_dim;
+        let query_first = column * width + head * head_dim;
         let total_pos = positions[column] as usize + 1;
         let first_pos = total_pos.saturating_sub(DFLASH_WINDOW);
-        let count = total_pos - first_pos;
         let ring_slots = keys.len() / kv_width;
-        if part == 0 {
-            let value = query[column * width + head * head_dim + within];
-            unsafe { (&raw mut QUERY_HEAD[within]).write(value) };
-        }
-        thread::sync_threads();
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let mut largest = f32::NEG_INFINITY;
-        let mut local = thread_index;
-        while local < count {
-            let key_first = (first_pos + local) % ring_slots * kv_width + kv_first;
-            let mut dot: f32 = 0.0;
-            for d in 0..head_dim {
-                dot += unsafe { (&raw const QUERY_HEAD[d]).read() } * keys[key_first + d];
+        let mut q = [0.0f32; RING_HEAD_DIM / WARP_SIZE];
+        for (part, q_value) in q.iter_mut().enumerate() {
+            let dim = part * WARP_SIZE + lane;
+            if dim < head_dim {
+                *q_value = query[query_first + dim] * scale;
             }
-            let score = dot * scale;
-            unsafe { (&raw mut WEIGHTS[local]).write(score) };
-            largest = largest.max(score);
-            local += RING_THREADS;
         }
-        let warp_largest = warp::reduce_max_f32(largest);
-        if warp::lane_id() == 0 {
-            unsafe { (&raw mut LARGEST[thread_index / WARP_SIZE]).write(warp_largest) };
+        let mut core = [0.0f32; RING_HEAD_DIM / WARP_SIZE];
+        let mut largest = f32::NEG_INFINITY;
+        let mut total = 0.0f32;
+        let mut position = first_pos + split;
+        while position < total_pos {
+            let slot = position % ring_slots * kv_width + kv_first;
+            let mut dot = 0.0f32;
+            for (part, q_value) in q.iter().enumerate() {
+                let dim = part * WARP_SIZE + lane;
+                if dim < head_dim {
+                    dot += *q_value * keys[slot + dim];
+                }
+            }
+            let score = warp_sum(dot);
+            let new_largest = largest.max(score);
+            let keep = (largest - new_largest).exp();
+            let weight = (score - new_largest).exp();
+            for (part, core_value) in core.iter_mut().enumerate() {
+                let dim = part * WARP_SIZE + lane;
+                if dim < head_dim {
+                    *core_value = *core_value * keep + weight * values[slot + dim];
+                }
+            }
+            total = total * keep + weight;
+            largest = new_largest;
+            position += RING_SPLITS;
         }
-        thread::sync_threads();
-        for warp_index in 0..RING_THREADS / WARP_SIZE {
-            largest = largest.max(unsafe { (&raw const LARGEST[warp_index]).read() });
-        }
-        local = thread_index;
-        while local < count {
-            let score = unsafe { (&raw const WEIGHTS[local]).read() };
-            unsafe { (&raw mut WEIGHTS[local]).write((score - largest).exp()) };
-            local += RING_THREADS;
-        }
-        thread::sync_threads();
-        let mut total: f32 = 0.0;
-        let mut sum: f32 = 0.0;
-        local = part;
-        while local < count {
-            let weight = unsafe { (&raw const WEIGHTS[local]).read() };
-            let slot = (first_pos + local) % ring_slots;
-            total += weight;
-            sum += weight * values[slot * kv_width + kv_first + within];
-            local += parts;
-        }
-        unsafe { (&raw mut TOTALS[thread_index]).write(total) };
-        unsafe { (&raw mut SUMS[thread_index]).write(sum) };
-        thread::sync_threads();
-        if part != 0 {
+        let at = ((column * heads + head) * RING_SPLITS + split) * RING_SPLIT_STRIDE;
+        if at + RING_SPLIT_STRIDE > split_work.len() {
             return;
         }
-        total = 0.0;
-        sum = 0.0;
-        for other in 0..parts {
-            total += unsafe { (&raw const TOTALS[other * head_dim + within]).read() };
-            sum += unsafe { (&raw const SUMS[other * head_dim + within]).read() };
+        let split_work = unsafe { split_work.as_mut_ptr().add(at) };
+        for (part, core_value) in core.iter().enumerate() {
+            unsafe { split_work.add(part * WARP_SIZE + lane).write(*core_value) };
         }
-        let at = block * head_dim + within;
-        if at < out.len() {
-            unsafe { *out.as_mut_ptr().add(at) = sum / total };
+        if lane == 0 {
+            unsafe { split_work.add(RING_HEAD_DIM).write(largest) };
+            unsafe { split_work.add(RING_HEAD_DIM + 1).write(total) };
         }
+    }
+
+    #[kernel]
+    pub fn join_ring_splits(split_work: &[f32], head_dim: u32, mut out: DisjointSlice<f32>) {
+        let head_dim = head_dim as usize;
+        let i = thread::index_1d().get();
+        if i >= out.len() {
+            return;
+        }
+        let first = i / head_dim * RING_SPLITS * RING_SPLIT_STRIDE;
+        let value = joined_splits(
+            &split_work[first..],
+            RING_SPLIT_STRIDE,
+            RING_SPLITS,
+            i % head_dim,
+        );
+        unsafe { out.as_mut_ptr().add(i).write(value) };
     }
 
     #[kernel]
@@ -6016,6 +6335,7 @@ pub struct PlacementOptions {
     pub low_reserve: bool,
     pub spare_slots: usize,
     pub pin_all: bool,
+    pub live_slots: usize,
 }
 
 pub struct Gpu {
@@ -6026,6 +6346,7 @@ pub struct Gpu {
     experts: RefCell<HashMap<String, ExpertLayer>>,
     expert_order: Vec<(String, usize)>,
     expert_vram_generation: Cell<u64>,
+    homes_moved: Cell<bool>,
     placement: Placement,
     options: PlacementOptions,
     stand_in: DeviceBuffer<u32>,
@@ -6137,7 +6458,7 @@ struct ExpertLayer {
     gate_up_scales: DeviceBuffer<f32>,
     down_scales: DeviceBuffer<f32>,
     homes: DeviceBuffer<u32>,
-    homes_host: Vec<u32>,
+    live: DeviceBuffer<u32>,
     vram: Option<DeviceBuffer<u32>>,
     vram_numbers: Vec<usize>,
     pinned: Option<PinnedHostBuffer<u8>>,
@@ -6334,6 +6655,7 @@ impl Gpu {
             experts: RefCell::new(HashMap::new()),
             expert_order: Vec::new(),
             expert_vram_generation: Cell::new(0),
+            homes_moved: Cell::new(false),
             placement: Placement::default(),
             options: PlacementOptions::default(),
             stand_in,
@@ -6432,6 +6754,9 @@ impl Gpu {
                             .iter()
                             .map(|&(layer, number)| (group_names[layer].clone(), number))
                             .collect();
+                        for (group, layer) in self.experts.borrow_mut().iter_mut() {
+                            layer.live = self.live_table(group, &layer.vram_numbers);
+                        }
                         Ok(())
                     }
                     Err(reason) => Err(reason),
@@ -6742,13 +7067,48 @@ impl Gpu {
             gate_up_scales,
             down_scales,
             homes,
-            homes_host,
+            live: DeviceBuffer::zeroed(&self.stream, 1).expect("allocate an empty live table"),
             vram,
             vram_numbers,
             pinned,
             pinned_all,
         };
         self.experts.borrow_mut().insert(group.name, layer);
+    }
+
+    fn live_table(&self, group: &str, vram_numbers: &[usize]) -> DeviceBuffer<u32> {
+        let slot_of: HashMap<usize, usize> = vram_numbers
+            .iter()
+            .enumerate()
+            .map(|(slot, number)| (*number, slot))
+            .collect();
+        let least_used = self
+            .expert_order
+            .iter()
+            .rev()
+            .filter(|(name, number)| name == group && slot_of.contains_key(number))
+            .take(self.options.live_slots);
+        let mut table = vec![0];
+        for (age, (_, number)) in least_used.enumerate() {
+            table.extend([slot_of[number] as u32, *number as u32, age as u32]);
+        }
+        table[0] = (table.len() / LIVE_WORDS) as u32;
+        DeviceBuffer::from_host(&self.stream, &table).expect("upload the live table")
+    }
+
+    fn read_homes(&self, layer: &ExpertLayer) -> Vec<u32> {
+        layer
+            .homes
+            .to_host_vec(&self.stream)
+            .expect("copy the expert homes back")
+    }
+
+    pub fn note_homes_moved(&self) {
+        self.homes_moved.set(self.options.live_slots > 0);
+    }
+
+    pub fn take_homes_moved(&self) -> bool {
+        self.homes_moved.replace(false)
     }
 
     pub fn placement(&self) -> &Placement {
@@ -6792,14 +7152,15 @@ impl Gpu {
             if !layer.pinned_all || layer.vram_numbers == want {
                 continue;
             }
-            self.stream
-                .synchronize()
-                .expect("sync before rebalancing experts");
+            self.finish_vram_frees();
             let bytes = want.len() * layer.record_bytes;
             let both_fit = free_vram_bytes().is_ok_and(|free| free > bytes + KV_ROOM_MARGIN);
             let before = layer.vram.take().filter(|_| both_fit);
-            let count = layer.homes_host.len();
-            let mut homes: Vec<u32> = (0..count)
+            if before.is_none() {
+                self.finish_vram_frees();
+            }
+            let old_homes = self.read_homes(layer);
+            let mut homes: Vec<u32> = (0..old_homes.len())
                 .map(|expert| PINNED_HOME | expert as u32)
                 .collect();
             if !want.is_empty() {
@@ -6809,7 +7170,7 @@ impl Gpu {
                 for (slot, &expert) in want.iter().enumerate() {
                     homes[expert] = slot as u32;
                     let target = buffer.cu_deviceptr() + (slot * layer.record_bytes) as u64;
-                    let home = layer.homes_host[expert];
+                    let home = old_homes[expert];
                     let copied = match before.as_ref() {
                         Some(records) if home & PINNED_HOME == 0 => unsafe {
                             memcpy_dtod_async(
@@ -6840,15 +7201,27 @@ impl Gpu {
                 .homes
                 .copy_from_host(&self.stream, &homes)
                 .expect("upload the expert homes");
-            layer.homes_host = homes;
+            layer.live = self.live_table(&name, &want);
             layer.vram_numbers = want;
             changed += 1;
         }
         if changed > 0 {
+            self.finish_vram_frees();
             self.expert_vram_generation
                 .set(self.expert_vram_generation.get() + 1);
         }
         changed
+    }
+
+    fn finish_vram_frees(&self) {
+        for _ in 0..FREE_QUEUE_PASSES {
+            let (marker, passed) = mpsc::channel::<()>();
+            retain_until_complete(marker, &self.stream)
+                .expect("queue a marker behind the freed buffers");
+            passed
+                .recv()
+                .expect_err("the marker only closes its channel");
+        }
     }
 
     pub fn expert_vram_generation(&self) -> u64 {
@@ -6860,6 +7233,10 @@ impl Gpu {
             return;
         }
         let target = needed_bytes.saturating_add(KV_ROOM_MARGIN);
+        if free_vram_bytes().is_ok_and(|free| free >= target) {
+            return;
+        }
+        self.finish_vram_frees();
         while let Ok(free) = free_vram_bytes() {
             if free >= target {
                 break;
@@ -6891,6 +7268,7 @@ impl Gpu {
         if !self.options.pin_all {
             return;
         }
+        self.finish_vram_frees();
         let Ok(free) = free_vram_bytes() else {
             return;
         };
@@ -7259,7 +7637,10 @@ impl Gpu {
         };
         let mut counts = HashMap::new();
         for (group, layer) in self.experts.borrow().iter() {
-            match DeviceBuffer::<u32>::zeroed(&self.stream, 2 * layer.gate_up_scales.len()) {
+            match DeviceBuffer::<u32>::zeroed(
+                &self.stream,
+                COUNT_TABLES * layer.gate_up_scales.len(),
+            ) {
                 Ok(table) => {
                     counts.insert(group.clone(), table);
                 }
@@ -7284,10 +7665,17 @@ impl Gpu {
         })
     }
 
-    pub fn choose_experts(&self, group: &str, router: &DeviceBuffer<f32>, work: &mut ExpertWork) {
+    pub fn choose_experts(
+        &self,
+        group: &str,
+        router: &DeviceBuffer<f32>,
+        keeps_fetched: bool,
+        work: &mut ExpertWork,
+    ) {
         self.pick(
             group,
             router,
+            keeps_fetched,
             &mut work.plan,
             &mut work.factors,
             &mut work.counts,
@@ -7298,11 +7686,15 @@ impl Gpu {
         &self,
         group: &str,
         router: &DeviceBuffer<f32>,
+        keeps_fetched: bool,
         plan: &mut DeviceBuffer<u32>,
         factors: &mut DeviceBuffer<f32>,
         counts: &mut HashMap<String, DeviceBuffer<u32>>,
     ) {
-        let layer = self.expert_layer(group);
+        let mut experts = self.experts.borrow_mut();
+        let layer = experts
+            .get_mut(group)
+            .unwrap_or_else(|| panic!("no experts named {group} on the GPU"));
         round_columns(
             "the router scores",
             router.len(),
@@ -7314,11 +7706,13 @@ impl Gpu {
         unsafe {
             self.module.pick_experts(
                 &self.stream,
-                launch_blocks(1, BLOCK_THREADS),
+                launch_blocks(1, PICK_THREADS),
                 router,
                 &layer.gate_up_scales,
                 &layer.down_scales,
-                &layer.homes,
+                u32::from(keeps_fetched),
+                &mut layer.homes,
+                &mut layer.live,
                 plan,
                 factors,
                 counts,
@@ -7353,9 +7747,11 @@ impl Gpu {
             layer.pinned.as_ref(),
             layer.record_bytes,
         );
+        drop(layer);
         self.pick(
             group,
             router,
+            false,
             &mut work.picked_plan,
             &mut work.picked_factors,
             &mut work.counts,
@@ -7437,7 +7833,7 @@ impl Gpu {
                 let mut counts = table
                     .to_host_vec(&self.stream)
                     .expect("copy the expert picks back");
-                counts.truncate(counts.len() / 2);
+                counts.truncate(counts.len() / COUNT_TABLES);
                 counts
             })
             .collect();
@@ -7451,24 +7847,17 @@ impl Gpu {
             let counts = table
                 .to_host_vec(&self.stream)
                 .expect("copy the expert picks back");
-            let experts = counts.len() / 2;
-            let homes = layer
-                .homes
-                .to_host_vec(&self.stream)
-                .expect("copy the expert homes back");
-            for (number, home) in homes.iter().enumerate() {
-                let pick_count = u64::from(counts[number]);
-                let read_count = u64::from(counts[experts + number]);
-                if (*home & PINNED_HOME) == 0 {
-                    picks.vram += pick_count;
-                    picks.reads_vram += read_count;
-                    picks.vram_bytes += read_count * layer.record_bytes as u64;
-                } else {
-                    picks.pinned += pick_count;
-                    picks.reads_pinned += read_count;
-                    picks.pinned_bytes += read_count * layer.record_bytes as u64;
-                }
-            }
+            let tables: Vec<u64> = counts
+                .chunks(counts.len() / COUNT_TABLES)
+                .map(|table| table.iter().map(|count| u64::from(*count)).sum())
+                .collect();
+            let record_bytes = layer.record_bytes as u64;
+            picks.vram += tables[0] - tables[2];
+            picks.reads_vram += tables[1] - tables[3];
+            picks.vram_bytes += (tables[1] - tables[3]) * record_bytes;
+            picks.pinned += tables[2];
+            picks.reads_pinned += tables[3];
+            picks.pinned_bytes += tables[3] * record_bytes;
         }
         picks
     }

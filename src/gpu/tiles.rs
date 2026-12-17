@@ -1,6 +1,7 @@
-use super::kernels::TILE_VALUES;
+use super::kernels::{TILE_ROWS, TILE_VALUES};
 use super::{
-    BLOCK_THREADS, EXPERT_BLOCKS, ExpertWork, Gpu, MOST_DISTINCT, launch_blocks, round_columns,
+    DOWN_BLOCK_THREADS, DOWN_BLOCKS, ExpertWork, FETCH_BLOCKS, Gpu, MOST_DISTINCT,
+    TILE_BLOCK_THREADS, launch_blocks, round_columns,
 };
 use cuda_core::DeviceBuffer;
 
@@ -23,27 +24,49 @@ impl Gpu {
     }
 
     fn gate_up_tiles(&self, group: &str, x: &DeviceBuffer<f32>, work: &mut ExpertWork) {
-        let layer = self.expert_layer(group);
+        let mut experts = self.experts.borrow_mut();
+        let layer = experts
+            .get_mut(group)
+            .unwrap_or_else(|| panic!("no experts named {group} on the GPU"));
         let pinned = layer
             .pinned
             .as_ref()
             .map(|records| self.pinned_view(records));
         let pinned_records = pinned.as_ref().unwrap_or(&self.stand_in);
-        let vram_records = layer.vram.as_ref().unwrap_or(&self.stand_in);
-        unsafe {
-            self.module.experts_gate_up_tiles(
-                &self.stream,
-                launch_blocks(EXPERT_BLOCKS, BLOCK_THREADS),
-                vram_records,
-                pinned_records,
-                x,
-                &work.plan,
-                &work.factors,
-                layer.record_bytes as u32,
-                &mut work.act,
-            )
+        let record_bytes = layer.record_bytes as u32;
+        let tiles = work.act.len() / TILE_ROWS;
+        if let Some(vram_records) = layer.vram.as_mut() {
+            unsafe {
+                self.module.fetch_and_gate_up_tiles(
+                    &self.stream,
+                    launch_blocks(FETCH_BLOCKS + tiles, TILE_BLOCK_THREADS),
+                    pinned_records,
+                    x,
+                    &work.plan,
+                    &work.factors,
+                    record_bytes,
+                    vram_records,
+                    &mut work.act,
+                )
+            }
+            .expect("launch fetch_and_gate_up_tiles");
         }
-        .expect("launch experts_gate_up_tiles");
+        if pinned.is_some() {
+            unsafe {
+                self.module.gate_up_fetched_tiles(
+                    &self.stream,
+                    launch_blocks(tiles, TILE_BLOCK_THREADS),
+                    layer.vram.as_ref().unwrap_or(&self.stand_in),
+                    pinned_records,
+                    x,
+                    &work.plan,
+                    &work.factors,
+                    record_bytes,
+                    &mut work.act,
+                )
+            }
+            .expect("launch gate_up_fetched_tiles");
+        }
     }
 
     fn down_tiles(&self, group: &str, work: &mut ExpertWork) {
@@ -57,7 +80,7 @@ impl Gpu {
         unsafe {
             self.module.experts_down_tiles(
                 &self.stream,
-                launch_blocks(EXPERT_BLOCKS, BLOCK_THREADS),
+                launch_blocks(DOWN_BLOCKS, DOWN_BLOCK_THREADS),
                 vram_records,
                 pinned_records,
                 &work.act,
@@ -82,7 +105,8 @@ mod tests {
         fraction, group_tensors, layer_group, matrix_times, quantize_experts, write_folder,
     };
     use crate::gpu::{
-        CHOSEN_EXPERTS, CODES_PER_BYTE, Gpu, MOST_DISTINCT, NVFP4_BLOCK, ROUND_WIDTH,
+        CHOSEN_EXPERTS, CODES_PER_BYTE, Gpu, MOST_DISTINCT, NVFP4_BLOCK, PINNED_HOME,
+        PlacementOptions, ROUND_WIDTH,
     };
     use crate::weights::{Dtype, NewTensor, WeightSet};
     use cuda_core::DeviceBuffer;
@@ -130,7 +154,7 @@ mod tests {
         let x_dev = DeviceBuffer::from_host(&gpu.stream, x).expect("upload x to the GPU");
         let router_dev =
             DeviceBuffer::from_host(&gpu.stream, router).expect("upload the router's scores");
-        gpu.choose_experts(group, &router_dev, &mut work);
+        gpu.choose_experts(group, &router_dev, true, &mut work);
         gpu.multiply_expert_tiles(group, &x_dev, &mut work);
         let act = work.act.to_host_vec(&gpu.stream).expect("copy act back");
         let out = work.out.to_host_vec(&gpu.stream).expect("copy out back");
@@ -229,7 +253,7 @@ mod tests {
             .expect("allocate the expert buffers");
         let router = DeviceBuffer::from_host(&gpu.stream, &router_of(CHOSEN_EXPERTS, &ORDER))
             .expect("upload the router's scores");
-        gpu.choose_experts(&group, &router, &mut work);
+        gpu.choose_experts(&group, &router, true, &mut work);
         let ones = vec![1.0f32; MOST_DISTINCT * inner];
         work.act = DeviceBuffer::from_host(&gpu.stream, &ones).expect("upload ones as act");
         gpu.down_tiles(&group, &mut work);
@@ -313,7 +337,7 @@ mod tests {
                 .expect("allocate the expert buffers");
             let router = DeviceBuffer::from_host(&gpu.stream, &router_of(CHOSEN_EXPERTS, &ORDER))
                 .expect("upload the router's scores");
-            gpu.choose_experts(&group, &router, &mut work);
+            gpu.choose_experts(&group, &router, true, &mut work);
             work.act = DeviceBuffer::from_host(&gpu.stream, &act).expect("upload act");
             gpu.down_tiles(&group, &mut work);
             let out = work.out.to_host_vec(&gpu.stream).expect("copy out back");
@@ -366,6 +390,63 @@ mod tests {
             assert_eq!(bits_of(&act), bits_of(&want_act), "act from the other home");
             assert_eq!(bits_of(&out), bits_of(&want_out), "out from the other home");
         }
+        std::fs::remove_dir_all(&dir).expect("remove the test folder");
+    }
+
+    #[test]
+    fn fetched_experts_stay_on_the_card_and_change_no_bit() {
+        let (inner, hidden) = SMALL_SHAPE;
+        let group = layer_group(2);
+        let tensors = group_tensors(&group, inner, hidden);
+        let (weights, dir) = expert_folder("local-llm-gpu-tiles-kept", ALL_EXPERTS, &tensors);
+        let in_vram = CHOSEN_EXPERTS + 2;
+        let record_bytes = inner * hidden * 27 / 16;
+        let options = PlacementOptions {
+            low_reserve: false,
+            spare_slots: 0,
+            pin_all: true,
+            live_slots: 4,
+        };
+        let all = Gpu::open_with_use(&weights, Some(usize::MAX), None).expect("open the GPU");
+        let some =
+            Gpu::open_with_options(&weights, Some(in_vram * record_bytes), None, None, options)
+                .expect("open the GPU");
+        let homes_of = || {
+            some.expert_layer(&group)
+                .homes
+                .to_host_vec(&some.stream)
+                .expect("copy the homes back")
+        };
+        let first_homes = homes_of();
+        for round in 0..12 {
+            let mut router = Vec::new();
+            let mut x = Vec::new();
+            for column in 0..1 + round % 3 {
+                let order: Vec<usize> = (0..CHOSEN_EXPERTS)
+                    .map(|rank| (round * 3 + column + rank) % ALL_EXPERTS)
+                    .collect();
+                router.extend(router_of(ALL_EXPERTS, &order));
+                x.extend(x_of(round + column, hidden));
+            }
+            let (_, want) = tiles_run(&all, &group, &router, &x, inner, hidden);
+            for pass in 0..2 {
+                let (_, got) = tiles_run(&some, &group, &router, &x, inner, hidden);
+                assert_eq!(bits_of(&got), bits_of(&want), "round {round}, pass {pass}");
+            }
+            let homes = homes_of();
+            let mut slots: Vec<u32> = Vec::new();
+            for (number, home) in homes.iter().enumerate() {
+                if home & PINNED_HOME == 0 {
+                    slots.push(*home);
+                } else {
+                    assert_eq!(*home, PINNED_HOME | number as u32, "round {round}");
+                }
+            }
+            slots.sort_unstable();
+            let every_slot: Vec<u32> = (0..in_vram as u32).collect();
+            assert_eq!(slots, every_slot, "round {round}: one expert in each slot");
+        }
+        assert_ne!(homes_of(), first_homes, "no expert was kept");
         std::fs::remove_dir_all(&dir).expect("remove the test folder");
     }
 

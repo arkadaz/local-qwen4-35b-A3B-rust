@@ -1,6 +1,6 @@
 use super::BF16_BYTES;
+use crate::cpu::check::{SCORE_BLOCK, largest};
 use crate::formats::bf16_bytes_to_f32;
-use rayon::prelude::*;
 use std::cmp::Ordering;
 
 const STEP_CONFIDENCE_FLOOR: f32 = 0.20;
@@ -54,7 +54,7 @@ fn select_with_confidence(
     adaptive: bool,
 ) -> Vec<u32> {
     let candidates: Vec<Vec<(u32, f32)>> = logits
-        .par_iter()
+        .iter()
         .map(|row| top_candidates(row, top_k))
         .collect();
     let mut previous = anchor;
@@ -106,18 +106,24 @@ fn candidate_prob(options: &[(u32, f32)], target: u32) -> f32 {
 }
 
 pub fn top_candidates(row: &[f32], top_k: usize) -> Vec<(u32, f32)> {
-    let mut all: Vec<(u32, f32)> = row
-        .iter()
-        .enumerate()
-        .map(|(id, score)| (id as u32, *score))
-        .collect();
-    let count = top_k.min(all.len());
-    if count < all.len() {
-        all.select_nth_unstable_by(count, ranking);
-        all.truncate(count);
+    let count = top_k.min(row.len());
+    let (first, rest) = row.split_at(count);
+    let mut best: Vec<(u32, f32)> = (0..).zip(first.iter().copied()).collect();
+    best.sort_by(ranking);
+    for (number, block) in rest.chunks(SCORE_BLOCK).enumerate() {
+        if largest(block) <= best[count - 1].1 {
+            continue;
+        }
+        for (offset, score) in block.iter().enumerate() {
+            if *score > best[count - 1].1 {
+                let id = (count + number * SCORE_BLOCK + offset) as u32;
+                best.pop();
+                let place = best.partition_point(|(_, kept)| kept >= score);
+                best.insert(place, (id, *score));
+            }
+        }
     }
-    all.sort_by(ranking);
-    all
+    best
 }
 
 fn ranking(a: &(u32, f32), b: &(u32, f32)) -> Ordering {

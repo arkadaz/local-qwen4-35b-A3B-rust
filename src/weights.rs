@@ -4,8 +4,11 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 
+const PAGE_BYTES: usize = 4096;
+const RESIDENT_FLAG: u8 = 1;
 const HEADER_PREFIX_BYTES: usize = 8;
 const HEADER_ALIGN_BYTES: usize = 8;
 const METADATA_KEY: &str = "__metadata__";
@@ -15,6 +18,7 @@ const TO_END: i64 = 0;
 const READ_CHUNK_BYTES: usize = 8_388_608;
 
 unsafe extern "C" {
+    fn mincore(addr: *mut u8, length: usize, resident: *mut u8) -> i32;
     fn posix_fadvise(fd: i32, offset: i64, length: i64, advice: i32) -> i32;
 }
 
@@ -149,6 +153,25 @@ impl WeightFile {
         }
     }
 
+    fn page_in_memory(&self, page: usize) -> bool {
+        let mut resident = 0;
+        let address = unsafe { self.map.as_ptr().add(page * PAGE_BYTES) }.cast_mut();
+        let status = unsafe { mincore(address, 1, &raw mut resident) };
+        status == 0 && resident & RESIDENT_FLAG != 0
+    }
+
+    fn read_ahead(&self, start: usize, length: usize) -> Result<(), String> {
+        let first_page = start / PAGE_BYTES;
+        let last_page = (start + length - 1) / PAGE_BYTES;
+        if (first_page..=last_page).all(|page| self.page_in_memory(page)) {
+            return Ok(());
+        }
+        match self.map.advise_range(Advice::WillNeed, start, length) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(format!("{}: cannot read ahead: {error}", self.path)),
+        }
+    }
+
     pub fn read_through(&self, name: &str) -> Result<(), String> {
         let tensor = match self.tensor_named(name) {
             Some(tensor) => tensor,
@@ -194,6 +217,12 @@ impl WeightFile {
             _ => Err(format!("{}: posix_fadvise returned {status}", self.path)),
         }
     }
+}
+
+pub struct Span {
+    file: usize,
+    start: usize,
+    length: usize,
 }
 
 pub struct WeightSet {
@@ -244,6 +273,26 @@ impl WeightSet {
             Some((file_index, _)) => self.files[*file_index].bytes(name),
             None => Err(format!("no tensor named {name}")),
         }
+    }
+
+    pub fn span(&self, name: &str) -> Result<Span, String> {
+        let bytes = self.bytes(name)?;
+        let (file, _) = self.location_of[name];
+        let start = bytes.as_ptr() as usize - self.files[file].map.as_ptr() as usize;
+        let length = bytes.len();
+        Ok(Span {
+            file,
+            start,
+            length,
+        })
+    }
+
+    pub fn span_bytes(&self, span: &Span) -> &[u8] {
+        &self.files[span.file].map[span.start..span.start + span.length]
+    }
+
+    pub fn read_ahead(&self, span: &Span, part: Range<usize>) -> Result<(), String> {
+        self.files[span.file].read_ahead(span.start + part.start, part.len())
     }
 
     pub fn tensors(&self) -> Vec<&Tensor> {
@@ -468,12 +517,13 @@ fn tensor_end(start: usize, shape: &[usize], dtype: Dtype) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dtype, NewTensor, Tensor, WeightFile, WeightSet, header_bytes};
+    use super::{
+        Dtype, NewTensor, PAGE_BYTES, RESIDENT_FLAG, Tensor, WeightFile, WeightSet, header_bytes,
+        mincore,
+    };
     use safetensors::tensor::TensorView;
     use safetensors::{Dtype as CrateDtype, SafeTensors};
     use std::collections::HashMap;
-
-    const PAGE_BYTES: usize = 4096;
 
     fn temp_file(label: &str, bytes: &[u8]) -> String {
         let path = std::env::temp_dir().join(format!("local-llm-weights-{label}.safetensors"));
@@ -772,12 +822,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("remove the test folder");
     }
 
-    unsafe extern "C" {
-        fn mincore(addr: *mut u8, length: usize, vec: *mut u8) -> i32;
-    }
-
     fn resident_pages(bytes: &[u8]) -> usize {
-        const RESIDENT_FLAG: u8 = 1;
         let first_page = bytes.as_ptr() as usize & !(PAGE_BYTES - 1);
         let end = bytes.as_ptr() as usize + bytes.len();
         let pages = (end - first_page).div_ceil(PAGE_BYTES);

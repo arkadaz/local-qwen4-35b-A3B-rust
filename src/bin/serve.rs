@@ -10,6 +10,8 @@ use local_llm::answer::{
     open_model,
 };
 use local_llm::chat::{Tokenizers, load_tokenizers, too_long};
+use local_llm::gpu::model::{PrefixCheckpoint, load_checkpoints, save_checkpoints};
+use local_llm::sessions::Session;
 use local_llm::tool_calls::{
     ChatTurn, Qwen4StreamParser, StreamEvent, ToolCall, ToolCallFunction, ToolDef, closing_thought,
     encode_openai_prompt, normalize_reasoning_effort, parse_full_response, thinking_tokens,
@@ -32,6 +34,7 @@ const ADDRESS: [u8; 4] = [127, 0, 0, 1];
 const PORT: u16 = 8000;
 const MODEL_NAME: &str = "qwen4-35b-a3b-ours";
 const USAGE: &str = "usage: serve [--draft N]";
+const IDLE_BEFORE_SAVE: Duration = Duration::from_secs(60);
 const BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const SAFETY_HEADERS: [(&str, &str); 6] = [
     (
@@ -917,27 +920,27 @@ fn session_cache_path() -> Option<std::path::PathBuf> {
         .map(|h| std::path::PathBuf::from(h).join(".cache/local-llm/session-kv.ckpt"))
 }
 
-fn load_disk_checkpoint(
+fn load_disk_checkpoints(
     path: &Option<std::path::PathBuf>,
     label: &str,
     tag: &str,
-) -> Option<local_llm::gpu::model::PrefixCheckpoint> {
-    let p = match path.as_ref() {
-        Some(p) if p.exists() => p,
-        _ => return None,
+) -> Vec<PrefixCheckpoint> {
+    let path = match path.as_ref() {
+        Some(path) if path.exists() => path,
+        _ => return Vec::new(),
     };
-    match local_llm::gpu::model::PrefixCheckpoint::load_from_path(p, tag) {
-        Ok(ckpt) => {
+    match load_checkpoints(path, tag) {
+        Ok(checkpoints) => {
             eprintln!(
                 "loaded {label} cache: {} tokens ({})",
-                ckpt.tokens.len(),
-                p.display()
+                checkpoints.first().map_or(0, |first| first.tokens.len()),
+                path.display()
             );
-            Some(ckpt)
+            checkpoints
         }
-        Err(err) => {
-            eprintln!("{label} cache skipped: {err}");
-            None
+        Err(reason) => {
+            eprintln!("{label} cache skipped: {reason}");
+            Vec::new()
         }
     }
 }
@@ -945,9 +948,7 @@ fn load_disk_checkpoint(
 struct SaveJob {
     path: std::path::PathBuf,
     label: &'static str,
-    tag: String,
-    tokens: usize,
-    ckpt: local_llm::gpu::model::PrefixCheckpoint,
+    checkpoints: Vec<Arc<PrefixCheckpoint>>,
 }
 
 struct DiskWriter {
@@ -955,7 +956,7 @@ struct DiskWriter {
 }
 
 impl DiskWriter {
-    fn start(stream: Arc<cuda_core::Stream>) -> DiskWriter {
+    fn start(stream: Arc<cuda_core::Stream>, tag: String) -> DiskWriter {
         let state = Arc::new((Mutex::new(VecDeque::<SaveJob>::new()), Condvar::new()));
         let worker = Arc::clone(&state);
         thread::spawn(move || {
@@ -968,21 +969,14 @@ impl DiskWriter {
                     }
                     queue.pop_front().expect("a queued save")
                 };
-                let bytes = match job.ckpt.to_bytes(&job.tag, &stream) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        eprintln!("{} cache encode failed: {err}", job.label);
-                        continue;
-                    }
-                };
-                match write_checkpoint_bytes(&job.path, &bytes) {
+                match save_checkpoints(&job.path, &job.checkpoints, &tag, &stream) {
                     Ok(()) => eprintln!(
                         "saved {} cache: {} tokens ({})",
                         job.label,
-                        job.tokens,
+                        job.checkpoints[0].tokens.len(),
                         job.path.display()
                     ),
-                    Err(err) => eprintln!("{} cache save failed: {err}", job.label),
+                    Err(reason) => eprintln!("{} cache save failed: {reason}", job.label),
                 }
             }
         });
@@ -992,54 +986,55 @@ impl DiskWriter {
     fn queue(&self, job: SaveJob) {
         let (lock, cond) = &*self.state;
         let mut queue = lock.lock().expect("lock the save queue");
-        if let Some(pending) = queue.iter_mut().find(|pending| pending.path == job.path) {
-            *pending = job;
-        } else {
-            queue.push_back(job);
-        }
+        queue.retain(|waiting| waiting.path != job.path);
+        queue.push_back(job);
         cond.notify_one();
     }
 }
 
-fn write_checkpoint_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create cache dir: {e}"))?;
-    }
-    let tmp = path.with_extension("ckpt.tmp");
-    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("create {tmp:?}: {e}"))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("write {tmp:?}: {e}"))?;
-    file.flush().map_err(|e| format!("flush cache: {e}"))?;
-    drop(file);
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {tmp:?} -> {path:?}: {e}"))
+struct DiskCaches {
+    writer: DiskWriter,
+    prefix_path: Option<std::path::PathBuf>,
+    session_path: Option<std::path::PathBuf>,
+    saved_prefix: Option<Arc<PrefixCheckpoint>>,
+    saved_session: Option<Session>,
 }
 
-fn sync_disk_checkpoint(
-    path: &Option<std::path::PathBuf>,
-    label: &'static str,
-    tag: &str,
-    ckpt: Option<&local_llm::gpu::model::PrefixCheckpoint>,
-    saved_ptr: &mut usize,
-    saved_len: &mut usize,
-    writer: &DiskWriter,
-) {
-    let (p, c) = match (path.as_ref(), ckpt) {
-        (Some(p), Some(c)) => (p, c),
-        _ => return,
-    };
-    let ptr = std::ptr::from_ref(c) as usize;
-    let len = c.tokens.len();
-    if ptr != *saved_ptr || len != *saved_len {
-        *saved_ptr = ptr;
-        *saved_len = len;
-        writer.queue(SaveJob {
-            path: p.clone(),
-            label,
-            tag: tag.to_string(),
-            tokens: len,
-            ckpt: c.clone(),
+impl DiskCaches {
+    fn save_prefix(&mut self, engine: &GpuEngine) {
+        let (path, prefix) = match (&self.prefix_path, engine.static_checkpoint()) {
+            (Some(path), Some(prefix)) => (path, prefix),
+            _ => return,
+        };
+        if matches!(&self.saved_prefix, Some(saved) if Arc::ptr_eq(saved, prefix)) {
+            return;
+        }
+        self.saved_prefix = Some(Arc::clone(prefix));
+        self.writer.queue(SaveJob {
+            path: path.clone(),
+            label: "prefix",
+            checkpoints: vec![Arc::clone(prefix)],
         });
+    }
+
+    fn save_session(&mut self, engine: &mut GpuEngine) {
+        let path = match &self.session_path {
+            Some(path) => path,
+            None => return,
+        };
+        let session = match engine.park_live() {
+            Some(session) => session,
+            None => return,
+        };
+        if matches!(&self.saved_session, Some(saved) if saved.is_same(&session)) {
+            return;
+        }
+        self.writer.queue(SaveJob {
+            path: path.clone(),
+            label: "session",
+            checkpoints: session.checkpoints(),
+        });
+        self.saved_session = Some(session);
     }
 }
 
@@ -1061,7 +1056,7 @@ fn main() {
     let Tokenizers { plain, full } = load_tokenizers();
     let model = open_model().expect("open our model");
     let cache_tag = model.cache_tag();
-    let cache_path = prefix_cache_path();
+    let prefix_path = prefix_cache_path();
     let session_path = session_cache_path();
     let (queue, jobs) = mpsc::channel();
     let queued = Arc::new(AtomicUsize::new(0));
@@ -1072,28 +1067,26 @@ fn main() {
         queued: Arc::clone(&queued),
     });
     let mut engine = GpuEngine::with_drafts(&model, drafts);
-    if let Some(ckpt) = load_disk_checkpoint(&cache_path, "prefix", &cache_tag) {
-        engine.set_static_checkpoint(ckpt);
+    for prefix in load_disk_checkpoints(&prefix_path, "prefix", &cache_tag) {
+        engine.set_static_checkpoint(prefix);
     }
-    if let Some(ckpt) = load_disk_checkpoint(&session_path, "session", &cache_tag) {
-        engine.add_session_checkpoint(ckpt);
+    let saved_session =
+        Session::from_checkpoints(load_disk_checkpoints(&session_path, "session", &cache_tag));
+    if let Some(session) = &saved_session {
+        engine.add_session(session.clone());
     }
     eprintln!("ready: http://{address}/v1");
     let server = thread::spawn(move || serve(listener, app));
-    let mut saved_ckpt_ptr = engine
-        .static_checkpoint()
-        .map_or(0usize, |c| std::ptr::from_ref(c) as usize);
-    let mut saved_ckpt_len = engine.static_checkpoint().map_or(0, |c| c.tokens.len());
-    let mut saved_sess_ptr = engine
-        .latest_session_checkpoint()
-        .map_or(0usize, |c| std::ptr::from_ref(c) as usize);
-    let mut saved_sess_len = engine
-        .latest_session_checkpoint()
-        .map_or(0, |c| c.tokens.len());
     let save_stream = engine
         .checkpoint_stream()
         .expect("create the checkpoint stream");
-    let writer = DiskWriter::start(save_stream);
+    let mut caches = DiskCaches {
+        writer: DiskWriter::start(save_stream, cache_tag),
+        prefix_path,
+        session_path,
+        saved_prefix: engine.static_checkpoint().cloned(),
+        saved_session,
+    };
     let mut fresh: VecDeque<Job> = VecDeque::new();
     let mut waiting: VecDeque<Job> = VecDeque::new();
     loop {
@@ -1103,38 +1096,22 @@ fn main() {
         }
         let job = match fresh.pop_front().or_else(|| waiting.pop_front()) {
             Some(job) => job,
-            None => match jobs.recv() {
+            None => match jobs.recv_timeout(IDLE_BEFORE_SAVE) {
                 Ok(job) => {
                     job.queued.fetch_sub(1, Ordering::SeqCst);
                     job
                 }
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    caches.save_session(&mut engine);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             },
         };
         if let Some(paused) = run_job(job, |job| answer_job(&full, &mut engine, job)) {
-            engine.save_live_checkpoint();
             waiting.push_back(paused);
-        } else if waiting.is_empty() {
-            engine.unprotect_kv_checkpoints();
         }
-        sync_disk_checkpoint(
-            &cache_path,
-            "prefix",
-            &cache_tag,
-            engine.static_checkpoint(),
-            &mut saved_ckpt_ptr,
-            &mut saved_ckpt_len,
-            &writer,
-        );
-        sync_disk_checkpoint(
-            &session_path,
-            "session",
-            &cache_tag,
-            engine.latest_session_checkpoint(),
-            &mut saved_sess_ptr,
-            &mut saved_sess_len,
-            &writer,
-        );
+        caches.save_prefix(&engine);
     }
     server.join().expect("the server thread stopped");
 }
