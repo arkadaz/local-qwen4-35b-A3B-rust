@@ -6,3 +6,4 @@
 /target/
 /v18t1-*
 .pi/
+__pycache__/
